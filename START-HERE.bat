@@ -1,7 +1,10 @@
 @echo off
 rem Strata for Windows: the first run installs everything and starts the model; later runs just start it.
 rem Needs only an NVIDIA driver. Python is installed for your user account if it is missing (no admin needed).
-setlocal
+setlocal EnableExtensions
+set "STRATA_PAUSE_AT_END=1"
+if "%STRATA_NO_PAUSE%"=="1" set "STRATA_PAUSE_AT_END=0"
+set "STRATA_NO_PAUSE=1"
 title Strata
 cd /d "%~dp0"
 if exist ".venv\Scripts\python.exe" goto run
@@ -25,21 +28,24 @@ echo.
 echo  Python could not be installed automatically.
 echo  Install 64-bit Python 3.12 from https://www.python.org/downloads/ ("Add python.exe to PATH"),
 echo  then double-click START-HERE.bat again.
-pause
-exit /b 1
+set "STRATA_EXIT=1"
+goto :finish
 
 :venv
 rem a private environment inside this folder, so nothing is installed into the system Python
 %PY% -m venv .venv
 if exist ".venv\Scripts\python.exe" goto run
 echo  Could not create the Python environment in .venv
-pause
-exit /b 1
+set "STRATA_EXIT=1"
+goto :finish
 
 :run
 ".venv\Scripts\python.exe" setup.py %*
-if errorlevel 1 pause
-exit /b
+set "STRATA_EXIT=%errorlevel%"
+
+:finish
+if "%STRATA_PAUSE_AT_END%"=="1" pause
+exit /b %STRATA_EXIT%
 
 :findpy
 rem the py launcher first, then python on PATH (not the Microsoft Store stub), then the usual per-user folders

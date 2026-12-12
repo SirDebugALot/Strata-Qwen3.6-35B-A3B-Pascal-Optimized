@@ -47,6 +47,11 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
 //
 // The scratch `coupled_draft_sample` needs for `nv` logits (0: too wide for the split merge, coupled cannot run).
 size_t coupled_draft_scratch_bytes(int nv);
+
+struct RankedToken { int id; float logit; };
+// Scratch needs coupled_draft_scratch_bytes(nv). Output has k+1 entries,
+// with a non-finite error flag in the final entry.
+void qwen4_top_k(const float* logits,int nv,int k,void* scratch,RankedToken* output,void* stream);
 // A round's inputs: `*params` <- `*mapped_params`, ring[cap - h, cap) <- mapped_hist[cap - h, cap) with h =
 // coupled_hist_len(penalty_last_n, cap).  `mapped_*` are mapped host memory.
 void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapped_hist, SamplerParams* params,

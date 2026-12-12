@@ -206,6 +206,11 @@ class Telemetry:
             c = self.ps.disk_io_counters()
         except (OSError, RuntimeError):
             return None, None
+        # Windows can report no disk counters even when psutil imports.  Disk
+        # telemetry is optional, so keep the sampler alive and leave the two
+        # rates blank instead of dereferencing None.
+        if c is None:
+            return None, None
         t = time.time()
         prev, self._disk_prev = self._disk_prev, (t, c.read_bytes, c.write_bytes)
         if prev is None or t <= prev[0]:

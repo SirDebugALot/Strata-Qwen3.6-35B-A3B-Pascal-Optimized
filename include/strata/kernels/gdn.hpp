@@ -72,6 +72,37 @@ void gdn_step(float* state, const float* q, const float* k, const float* v, cons
 void gdn_conv_step(float* conv_state, const float* x, const float* kW, float* out, int64_t channels,
                    int64_t d_conv, void* stream);
 
+/// Batched causal GDN prefill primitives. They preserve token order and the scalar kernel arithmetic while
+/// replacing one launch per token with one launch per sequence tile. `qkv` is token-major
+/// [T, (2*h_k+h_v)*S] and is updated in place by the convolution and Q/K normalization stages.
+// 8192 channels, 4 convolution taps, 16 Q and K heads, 32 V heads.
+// For T>=32, history_scratch must contain ceil(T/16)*3*8192 floats
+// disjoint from input and output. T=1 needs no scratch. In-place is OK.
+void qwen4_conv_norm(float* state, const float* input, float* output, const float* weights,
+                     int tokens, float* history_scratch, float epsilon, float q_scale, void* stream);
+void gdn_conv_silu_sequence(float* conv_state, float* qkv, const float* kW, int tokens,
+                            int channels, int d_conv, void* stream);
+void gdn_qk_norm_sequence(float* qkv, int tokens, int channels, int h_k, int S,
+                          float epsilon, float q_scale, void* stream);
+void gdn_gate_beta_sequence(float* alpha, float* beta, const float* dt, const float* ssm_a,
+                            int tokens, int h_v, void* stream, bool precompute_decay = false);
+void gdn_step_sequence(float* state, const float* qkv, const float* gate, const float* beta,
+                       float* output, int tokens, const GdnShapes& shape, void* stream,
+                       bool gate_is_precomputed_decay = false);
+
+/// Experimental 32-token chunk scan for Qwen4 prefill on SM61. The FP32 math
+/// is algebraically equivalent to gdn_step_sequence but changes accumulation
+/// order; callers must keep it opt-in and validate output parity.
+void gdn_step_sequence_chunk32(float* state, const float* qkv, const float* gate, const float* beta,
+                               float* output, int tokens, const GdnShapes& shape,
+                               float* gcum, float* A, float* P, void* stream);
+// Qwen4 32 heads x 128 channels. Emits one MMQ D4 block per head,
+// in [head,token] order. Only valid for a Q6_K output projection.
+void gdn_out_norm_q8(const float* o, const float* z, const float* norm, void* q8,
+                     int tokens, float eps, void* stream);
+void gdn_out_norm_sequence(const float* o, const float* z, const float* ssm_norm, float* y,
+                           int tokens, int64_t h_v, int64_t S, float epsilon, void* stream);
+
 /// `build_gdn_l2_norm`: `x / sqrt(sum(x^2) + eps)`, over the LAST axis.
 ///
 /// The `+ eps` is an absolute floor on the SQUARED NORM, not on the mean - so the sum is formed first and

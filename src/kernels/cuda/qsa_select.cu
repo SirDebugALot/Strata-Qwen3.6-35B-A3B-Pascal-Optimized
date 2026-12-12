@@ -306,8 +306,8 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
 // ---- the same top-k with each query's keys read once: 1,024 threads hold up to TK_PER consecutive blocks' keys in
 // registers (contexts up to 4 * 1024 * TK_PER cells), per-warp histograms, block-wide scans. The selection rule is
 // block_topk_kernel's (radix threshold, ties to the lowest index, cells ascending): identical ids.
-constexpr int TK_T = 1024;
-constexpr int TK_PER = 33;
+constexpr int DECODE_THREADS = 1024;
+constexpr int DECODE_KEYS = 33;
 
 __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -320,7 +320,7 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     if (lane == 31) s_warp[warp] = x;
     __syncthreads();
     if (warp == 0) {
-        int w = s_warp[lane];
+        int w = lane < (blockDim.x >> 5) ? s_warp[lane] : 0;
         int z = w;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
@@ -337,6 +337,7 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     return r;
 }
 
+template<int TK_T, int TK_PER>
 __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __restrict__ scores,
                                                               const int32_t* __restrict__ steps, int64_t max_blocks,
                                                               int64_t cap, int32_t* __restrict__ ids) {
@@ -381,7 +382,30 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
             hist[0][t] = s;
         }
         __syncthreads();
-        if (t == 0) {
+        if constexpr (TK_T == 256) {
+            // Prefill has many independent queries. Eight warps suffice.
+            // Warp zero scans the histogram high to low in 32 groups of
+            // eight digits. Only the group containing the threshold writes.
+            if (warp == 0) {
+                const int hi = 255 - 8 * lane;
+                int sum = 0;
+#pragma unroll
+                for (int j=0; j<8; ++j) sum += hist[0][hi-j];
+                int inclusive = sum;
+#pragma unroll
+                for (int off=1; off<32; off*=2) {
+                    int prev = __shfl_up_sync(0xffffffffu, inclusive, off);
+                    if (lane >= off) inclusive += prev;
+                }
+                int cum = above + inclusive - sum;
+                if (cum < width && cum + sum >= width) {
+                    int d = hi;
+                    while (d > hi-7 && cum + hist[0][d] < width) cum += hist[0][d--];
+                    s_digit = d;
+                    s_above = cum;
+                }
+            }
+        } else if (t == 0) {
             int cum = above, d = 255;
             for (; d > 0; --d) {
                 if (cum + hist[0][d] >= width) break;
@@ -565,7 +589,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     // the kernel that reads them from memory on every pass
     static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
     if (nq <= 0) return;
-    if (old || max_blocks > (int64_t) TK_T * TK_PER) {
+    if (old || max_blocks > (int64_t) DECODE_THREADS * DECODE_KEYS) {
         qsa_block_topk_ref(scores, steps, nq, max_blocks, cap, s, ids, stream);
         return;
     }
@@ -573,7 +597,16 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         std::fprintf(stderr, "qsa_block_topk: unsupported geometry or cap\n");
         std::exit(1);
     }
-    block_topk_reg_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    static const bool compact=[] {
+        const auto* v=std::getenv("STRATA_QWEN4_QSA_COMPACT_TOPK");
+        return v && v[0]=='1' && !v[1];
+    }();
+    if (compact && nq>=8 && max_blocks<=2048)
+        block_topk_reg_kernel<256,8><<<(unsigned)nq,256,0,(cudaStream_t)stream>>>(scores, steps, max_blocks, cap, ids);
+    else if (compact && nq>=8 && max_blocks<=4097)
+        block_topk_reg_kernel<256,17><<<(unsigned)nq,256,0,(cudaStream_t)stream>>>(scores, steps, max_blocks, cap, ids);
+    else
+        block_topk_reg_kernel<DECODE_THREADS,DECODE_KEYS><<<(unsigned)nq,DECODE_THREADS,0,(cudaStream_t)stream>>>(scores, steps, max_blocks, cap, ids);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }

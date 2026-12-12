@@ -67,11 +67,13 @@ __global__ void norm(const float* input, const float* __restrict__ gamma, float*
         output[col] = scale * input[col] * gamma[col];
 }
 __global__ void gate(const float* attn, const float* __restrict__ q_full, float* output,
-                     int n_head, int head_dim) {
+                     int n_head, int head_dim, int rows) {
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= std::size_t(n_head) * head_dim) return;
-    const std::size_t head = i / head_dim, channel = i % head_dim;
-    const float raw = q_full[head * 2 * head_dim + head_dim + channel];
+    const std::size_t row = std::size_t(n_head) * head_dim;
+    if (i >= row * rows) return;
+    const std::size_t token = i / row;
+    const std::size_t head = (i % row) / head_dim, channel = i % head_dim;
+    const float raw = q_full[token * row * 2 + head * 2 * head_dim + head_dim + channel];
     const float sigmoid = 1.0f / (1.0f + expf(-raw));
     output[i] = attn[i] * sigmoid;
 }
@@ -119,9 +121,14 @@ void native_qsa_rms_norm_weighted(const float* input, const float* gamma, float*
 }
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output,
                            int n_head, int head_dim, void* stream) {
-    const auto count = elements(head_dim, n_head);
+    native_qsa_gate_apply_multi(attn, q_full, output, n_head, head_dim, 1, stream);
+}
+void native_qsa_gate_apply_multi(const float* attn, const float* q_full, float* output,
+                                 int n_head, int head_dim, int rows, void* stream) {
+    const auto count = elements(head_dim, n_head * rows);
     buffers(attn, count * 4, q_full, count * 8, output, stream);
-    gate<<<unsigned((count + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(attn, q_full, output, n_head, head_dim);
+    gate<<<unsigned((count + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        attn, q_full, output, n_head, head_dim, rows);
     check_launch();
 }
 } // namespace strata::kernels

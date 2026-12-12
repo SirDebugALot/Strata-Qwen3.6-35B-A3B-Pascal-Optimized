@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace strata::core {
 
@@ -50,17 +51,34 @@ struct ModelGeometry {
 
     // MoE, on every layer
     int64_t n_expert = 512;
+    int64_t n_expert_used = 10;
     int64_t n_ff = 640;
+    int64_t n_ff_shexp = 640;
+    int64_t n_mtp_layers = 0;
+
+    // Empty means the legacy periodic map (layer % qsa_interval). New GGUF
+    // families can carry an explicit topology; this preserves the source of
+    // truth from metadata instead of guessing from layer count.
+    std::vector<uint8_t> recurrent_layers;
 
     int64_t hc_dim() const { return hc * n_embd; }
-    /// `layer % qsa_interval == qsa_interval - 1` is full attention.  Derived, not a second list.
-    int64_t n_qsa_layers() const { return n_layers / qsa_interval; }
+    /// Explicit GGUF topology when available; otherwise the legacy periodic full-attention schedule.
+    int64_t n_qsa_layers() const {
+        if (recurrent_layers.size() == static_cast<size_t>(n_layers)) {
+            int64_t count = 0;
+            for (uint8_t recurrent : recurrent_layers) count += recurrent == 0;
+            return count;
+        }
+        return n_layers / qsa_interval;
+    }
     int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
 };
 
 /// True for the full-attention layers.  `docs/semantics.md` gives this twice over - `full_attention_interval
 /// = 4` and an explicit `attention.compress_ratios` array - and this is the first of the two.
 inline bool is_qsa_layer(const ModelGeometry& g, int64_t layer) {
+    if (g.recurrent_layers.size() == static_cast<size_t>(g.n_layers))
+        return g.recurrent_layers[static_cast<size_t>(layer)] == 0;
     return layer % g.qsa_interval == g.qsa_interval - 1;
 }
 

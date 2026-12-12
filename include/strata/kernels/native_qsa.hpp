@@ -27,4 +27,8 @@ void native_qsa_rms_norm_weighted(const float* input, const float* gamma, float*
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output,
                            int n_head, int head_dim, void* stream);
 
+/// Multi-row form used by layer-major QSA prefill. Rows are token-major and output may alias attn.
+void native_qsa_gate_apply_multi(const float* attn, const float* q_full, float* output,
+                                 int n_head, int head_dim, int rows, void* stream);
+
 } // namespace strata::kernels

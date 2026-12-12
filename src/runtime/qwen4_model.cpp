@@ -1,0 +1,4894 @@
+// Experimental scalar Qwen4 executor. MTP diagnostics are available; prefill
+// tiling and speculative verification remain explicit experiments.
+#include "strata/runtime/engine.hpp"
+#include "strata/runtime/cpu_executor.hpp"
+#include "strata/runtime/mmq_backend.hpp"
+#include "strata/core/qwen4_layer_weights.hpp"
+#include "strata/core/layer.hpp"
+#include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/runtime/qwen4_ple.hpp"
+#include "strata/runtime/qwen4_tensor_views.hpp"
+#include "strata/runtime/qwen4_expert_transfer.hpp"
+#include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/sampler.hpp"
+#include "strata/kernels/gr.hpp"
+#include "strata/kernels/cvec.hpp"
+#include "strata/kernels/native_gdn.hpp"
+#include "strata/kernels/gdn.hpp"
+#include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/native_qsa_indexer.hpp"
+#include "strata/kernels/native_rope.hpp"
+#include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/shared_expert.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/router_top10.hpp"
+#include "strata/prefill/moe_mmq.hpp"
+#include "strata/prefill/gemm.hpp"
+#include "../../engines/gemma4/src/sampling.hpp"
+#include "../../engines/qwen35moe/src/cpu_moe.hpp"
+#include "../../engines/qwen35moe/src/native_iq/iq_avx2.hpp"
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <array>
+#include <fstream>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <condition_variable>
+#include <cstring>
+#include <exception>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <mutex>
+#include <numeric>
+#include <thread>
+#include <utility>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+// The unified engine already links Gemma's newer grouped-expert kernel, whose
+// final grid_groups parameter is absent from the older core header.
+namespace strata::kernels {
+void native_expert_grouped(const NativeExpertLayout&, const unsigned long long*, const int32_t*,
+    const int32_t*, const int32_t*, const int32_t*, int64_t, int64_t, const void*, void*, float*, void*, int64_t);
+}
+namespace strata::runtime {
+namespace {
+struct GgmlQ8KBlock { float d; int8_t qs[256]; int16_t bsums[16]; };
+static_assert(sizeof(GgmlQ8KBlock)==292);
+struct ExpertMemoryRange { const uint8_t* data; uint64_t bytes; };
+void convert_q8k(const void* src,int blocks,sq::Q8K* dst,bool natural_only=false) {
+    const auto* in=static_cast<const GgmlQ8KBlock*>(src);
+    for(int b=0;b<blocks;++b) {
+        std::copy_n(in[b].qs,256,dst[b].nat);
+        dst[b].d=in[b].d;
+        if(natural_only) continue; // IQ256 reads nat and d. K-quant dots also use pair and bsums.
+        std::copy_n(in[b].qs,32,dst[b].pair);
+        std::copy_n(in[b].qs+64,32,dst[b].pair+32);
+        std::copy_n(in[b].qs+32,32,dst[b].pair+64);
+        std::copy_n(in[b].qs+96,32,dst[b].pair+96);
+        std::copy_n(in[b].qs+128,32,dst[b].pair+128);
+        std::copy_n(in[b].qs+192,32,dst[b].pair+160);
+        std::copy_n(in[b].qs+160,32,dst[b].pair+192);
+        std::copy_n(in[b].qs+224,32,dst[b].pair+224);
+        std::copy_n(in[b].bsums,16,dst[b].bsums);
+    }
+}
+void ck(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); }
+struct PromptLayerProfile {
+    static constexpr int kLayers=40;
+    static constexpr int kStages=4;
+    static constexpr const char* kStageNames[kStages]={"mixer","ffn_route","experts","post"};
+    bool enabled=false;
+    cudaEvent_t begin[kStages][kLayers]{};
+    cudaEvent_t end[kStages][kLayers]{};
+    double route_wait_ms[kLayers]{};
+    explicit PromptLayerProfile(bool on):enabled(on) {
+        if(!enabled) return;
+        try {
+            for(int s=0;s<kStages;++s) for(int l=0;l<kLayers;++l) {
+                ck(cudaEventCreate(&begin[s][l]));
+                ck(cudaEventCreate(&end[s][l]));
+            }
+        } catch(...) { release(); throw; }
+    }
+    ~PromptLayerProfile() { release(); }
+    PromptLayerProfile(const PromptLayerProfile&)=delete;
+    PromptLayerProfile& operator=(const PromptLayerProfile&)=delete;
+    void release() noexcept {
+        for(int s=0;s<kStages;++s) for(int l=0;l<kLayers;++l) {
+            if(begin[s][l]) cudaEventDestroy(begin[s][l]);
+            if(end[s][l]) cudaEventDestroy(end[s][l]);
+            begin[s][l]=nullptr; end[s][l]=nullptr;
+        }
+    }
+    void mark_begin(int stage,int layer,void* stream) {
+        if(enabled) ck(cudaEventRecord(begin[stage][layer],static_cast<cudaStream_t>(stream)));
+    }
+    void mark_end(int stage,int layer,void* stream) {
+        if(enabled) ck(cudaEventRecord(end[stage][layer],static_cast<cudaStream_t>(stream)));
+    }
+    void add_route_wait(int layer,double ms) { if(enabled) route_wait_ms[layer]+=ms; }
+    void report(int tile) const {
+        if(!enabled) return;
+        double sum[kStages]={},route_wait=0.0;
+        std::fprintf(stderr,"Qwen4 PREFILL_LAYER_PROFILE tile=%d (stream elapsed ms; route_wait is host wall time):\n",tile);
+        for(int l=0;l<kLayers;++l) {
+            float ms[kStages]={};
+            for(int s=0;s<kStages;++s) {
+                if(cudaEventElapsedTime(&ms[s],begin[s][l],end[s][l])!=cudaSuccess) ms[s]=0.f;
+                sum[s]+=ms[s];
+            }
+            route_wait+=route_wait_ms[l];
+            std::fprintf(stderr,"  layer=%02d kind=%s mixer=%.3f ffn_route=%.3f experts=%.3f post=%.3f route_wait=%.3f\n",
+                l,l%4==3?"QSA":"GDN",ms[0],ms[1],ms[2],ms[3],route_wait_ms[l]);
+        }
+        std::fprintf(stderr,"  sum mixer=%.3f ffn_route=%.3f experts=%.3f post=%.3f route_wait=%.3f\n",
+            sum[0],sum[1],sum[2],sum[3],route_wait);
+    }
+};
+int qwen4_prefill_mmvq_columns() {
+    return 16;
+}
+// Match Strata's support-invariant Gumbel-max coupling: each token ID receives
+// the same deterministic noise at a given output position, even when top-k / p
+// leave different candidate sets for the target and the MTP drafter.
+int32_t gumbel_pick(const strata::poly::ProbabilityRow& row,uint64_t seed,uint64_t counter) {
+    row.validate();
+    int32_t best=row.ids.front();
+    double best_score=-std::numeric_limits<double>::infinity();
+    for(size_t i=0;i<row.ids.size();++i) {
+        const double p=row.probs[i];
+        if(!(p>0.0)) continue;
+        uint64_t z=seed^(counter*0x9E3779B97F4A7C15ull)^
+                   (static_cast<uint64_t>(static_cast<uint32_t>(row.ids[i]))*0xD1B54A32D192ED03ull);
+        z+=0x9E3779B97F4A7C15ull;
+        z=(z^(z>>30))*0xBF58476D1CE4E5B9ull;
+        z=(z^(z>>27))*0x94D049BB133111EBull;
+        z^=z>>31;
+        const double u=(static_cast<double>(z>>11)+0.5)*(1.0/9007199254740992.0);
+        const double score=std::log(p)-std::log(-std::log(u));
+        if(score>best_score) { best_score=score; best=row.ids[i]; }
+    }
+    return best;
+}
+class Qwen4Model final : public ModelExecutor {
+    strata::GgufModel model_;
+    Qwen4Ple ple_;
+    std::unique_ptr<strata::core::Qwen4Globals> globals_;
+    strata::core::ModelGeometry g_{};
+    cudaStream_t stream_{};
+    std::vector<void*> memory_;
+    std::array<strata::core::QsaState,10> qsa_{};
+    strata::core::GdnBuffers gdn_{};
+    strata::core::QsaBuffers qb_{};
+    strata::core::MoEBuffers moe_{};
+    strata::core::BlockBuffers block_{};
+    strata::core::PleRun pr_{};
+    strata::core::Doorbell decode_doorbell_{};
+    cudaEvent_t decode_route_ready_{};
+    cudaEvent_t profile_layer_begin_{};
+    cudaStream_t decode_graph_cpu_stream_{};
+    cudaEvent_t decode_graph_fork_{},decode_graph_join_{};
+    cudaGraphExec_t decode_graph_{};
+    void* decode_graph_parts_{};
+    struct DecodeGraphContext { Qwen4Model* owner=nullptr; int layer=0; };
+    std::array<DecodeGraphContext,40> decode_graph_contexts_{};
+    std::mutex decode_graph_error_mutex_;
+    std::exception_ptr decode_graph_error_;
+    bool decode_graph_requested_=false,decode_graph_enabled_=false,capturing_decode_graph_=false;
+    std::array<cudaGraphExec_t,40> gdn_route_graphs_{};
+    bool gdn_route_graph_enabled_=false,in_decode_phase_=false;
+    cudaStream_t cache_stream_{};
+    cudaEvent_t cache_branch_ready_{};
+    static constexpr int kCacheStageSlots=4;
+    cudaStream_t cache_upload_stream_{};
+    cudaEvent_t cache_upload_done_{};
+    cudaEvent_t transient_upload_ready_{};
+    std::array<void*,kCacheStageSlots> cache_staging_slots_{};
+    std::array<cudaEvent_t,kCacheStageSlots> cache_staging_free_{};
+    std::array<bool,kCacheStageSlots> cache_staging_busy_{};
+    int cache_staging_next_=0;
+    bool cache_uploads_pending_=false;
+    static constexpr int kTransientGpuSlots=2;
+    std::array<void*,kTransientGpuSlots> transient_gpu_experts_{};
+    int transient_gpu_slots_=0;
+    bool transient_spare_only_=false;
+    uint64_t transient_gpu_expert_count_=0,transient_gpu_bytes_=0;
+    bool decode_event_moe_=true;
+    float *states_=nullptr, *parts_dev_=nullptr, *cache_parts_dev_=nullptr, *emb_dev_=nullptr, *hist_=nullptr, *logits_dev_=nullptr, *emb_host_=nullptr;
+    int context_, pos_=0;
+    int32_t token_=0, prev_[2]={-1,-1};
+    std::vector<int32_t> history_;
+    std::vector<float> embed_, residual_, mixed_, parts_, logits_;
+    void* topk_scratch_=nullptr;
+    strata::kernels::RankedToken* topk_device_=nullptr;
+    std::array<strata::kernels::RankedToken,65> topk_host_{};
+    bool compact_logits_=false;
+    float* decode_parts_pinned_=nullptr;
+    float* decode_parts_mapped_=nullptr;
+    bool decode_direct_expert_parts_=false;
+    bool decode_fused_ffn_=false, cache_adapt_indexed_=false;
+    std::unique_ptr<CpuExecutor> cpu_;
+    std::mutex overlap_mutex_;
+    std::condition_variable overlap_cv_;
+    std::thread overlap_thread_;
+    std::function<void()> overlap_task_;
+    std::exception_ptr overlap_error_;
+    bool overlap_pending_=false,overlap_busy_=false,overlap_done_=false,overlap_stop_=false;
+    strata::poly::Sampler sampler_;
+    struct CacheEntry { int layer, expert; size_t bytes; void* device; uint64_t used; };
+    std::vector<CacheEntry> cache_;
+    std::array<int32_t,40*256> cache_index_{};
+    // Count routes before admitting weights. On a cache smaller than the model,
+    // one-shot experts should not displace an expert that the router revisits.
+    std::array<float,40*256> expert_frequency_{};
+    // All 40 trunk layers' dense weights, loaded once. Streaming them per token
+    // re-uploads ~2.1 GiB over PCIe and redoes the Q8_0->BF16 HC conversions on
+    // every step; residency removes that cost when the card can hold them.
+    std::vector<std::unique_ptr<strata::core::Qwen4LayerWeights>> resident_layers_;
+    uint16_t *hc_up_scratch_=nullptr,*hc_down_scratch_=nullptr;
+    bool direct_hc_up_decode_=false,direct_hc_down_decode_=false;
+    // GGUF shape/type resolution is immutable. Do it once at load instead of
+    // rebuilding names and rechecking the three expert tensors on every token.
+    // 40 trunk layers plus the optional in-file MTP block 40.
+    std::array<strata::runtime::Qwen4ExpertViews,41> expert_views_{};
+    std::array<strata::kernels::cpu::NativeFmt,41> expert_formats_{};
+    std::array<bool,40> layer_validated_{};
+    bool layers_resident_=false;
+    bool profile_=false;
+    bool prefill_profile_=false;
+    bool prefill_profile_detail_=false;
+    int64_t prefill_profile_tokens_=0;
+    uint64_t prefill_router_syncs_=0;
+    // The qwen35moe AVX2/VNNI row dots also cover Qwen4's IQ4_XS/Q5_K
+    // experts. They consume the exact GGML Q8_K activation bytes after a
+    // zero-copy layout conversion, avoiding ggml's per-row dispatch overhead.
+    bool fast_cpu_=false;
+    bool decode_iq_avx_=false;
+    // TP-1 schedule: the last gate/up row chunk quantizes its expert's hidden
+    // vector, removing the separate hidden-quant executor wave. This is exact
+    // and enabled by default; set STRATA_QWEN4_FUSE_HIDDEN_QUANT=0 to A/B the
+    // original separate-wave schedule.
+    bool fuse_hidden_quant_=true;
+    // Opt-in: split block_layer_pre at the router and time each half. This
+    // disables the fused GR fast path, so it is a relative breakdown only.
+    bool split_profile_=false;
+    // Opt-in: enable the per-stage CUDA-event timer that `block_layer_pre/post`
+    // already instrument. It prints one warmed-up token's GPU breakdown (the
+    // events read once at the end, so nothing serializes during the run).
+    bool stage_profile_=false;
+    int stage_tokens_=0;
+#ifdef _WIN32
+    bool working_set_changed_=false;
+    SIZE_T old_ws_min_=0,old_ws_max_=0;
+    DWORD old_ws_flags_=0;
+#endif
+    size_t cache_limit_=0, cache_prefill_limit_=0, cache_requested_=0, cache_bytes_=0, reserve_bytes_=0;
+    std::array<size_t,40> cache_layer_bytes_{};
+    uint16_t cache_min_hits_=2;
+    uint64_t cache_clock_=0, cache_hits_=0, cache_misses_=0;
+    bool cache_per_layer_=false;
+    const char* cache_stop_reason_="none";
+    size_t cache_stop_free_bytes_=0;
+    int cache_stop_cuda_error_=0;
+    bool cache_adapt_=false;
+    int cache_adapt_every_=8,cache_adapt_swaps_=4,cache_adapt_steps_=0;
+    float cache_adapt_decay_=0.92f,cache_adapt_gain_=1.5f;
+    bool cache_adapt_absolute_=false;
+    bool cache_cross_layer_=false;
+    bool cache_cost_=false;
+    std::array<float,40> miss_cost_us_{};
+    bool pipeline_cpu_experts_=false;
+    bool async_miss_=false;
+    bool ready_queue_=false;
+    bool ready_order_down_=false;
+    bool align_expert_rows_=false, split_down_rows_=false, pack_by_matrix_=false;
+    bool pair_iq_rows_=false;
+    bool vector_quant_decode_=false,iq_natural_only_=false;
+    bool slab_prompt_rows_=false, lazy_host_parts_=false;
+    bool reuse_qsa_tile_=false;
+    int qsa_workspace_rows(int capacity) const {
+        return reuse_qsa_tile_?std::min(capacity,qsa_prefill_tile_):capacity;
+    }
+    int mmq_pack_workers_=4,decode_expert_min_chunks_=1;
+    uint64_t cache_adapt_rounds_=0,cache_adapt_swaps_total_=0;
+    bool cache_overcommit_=false;
+    size_t cache_staging_bytes_=0;
+    void *expert_q_=nullptr,*expert_scratch_=nullptr,*expert_ptr_=nullptr,*expert_start_=nullptr,*expert_count_=nullptr,*expert_dst_=nullptr,*expert_token_=nullptr;
+    // Reused per-token scratch so the hot loop stops allocating. hq_bufs_ is
+    // indexed by expert slot; each slot is touched by exactly one worker.
+    std::vector<uint8_t> act_;
+    std::array<std::vector<uint8_t>,8> hq_bufs_;
+    // One gate/up output row-block per expert, filled in the row-split phase
+    // and consumed by the down phase (reused scratch, one slot per expert).
+    std::array<std::array<float,512>,8> ff_bufs_{};
+    std::array<std::array<sq::Q8K,2>,8> down_q8k_{};
+    std::array<sq::Q8K,8> act_q8k_{};
+    std::array<unsigned long long,8> hit_ptr_{};
+    std::array<int32_t,9> hit_start_{};
+    std::array<int32_t,8> hit_count_{},hit_dst_{},hit_tok_{};
+    // Overcommit: once cudaMalloc refuses an expert we stop admitting, so the
+    // cache can use whatever the driver grants beyond the reported free bytes.
+    bool cache_full_=false;
+    // ---- The in-file MTP drafter (blk.40 nextn tail). Its own full-attention block, KV state and
+    // expert views; it runs once per target position on the residual the target left behind.
+    bool mtp_enabled_=false;
+    bool mtp_diag_=false;
+    bool mtp_spec_=false;
+    bool prompt_lookup_=false;
+    bool lookup_pipeline_=false;
+    float* mapped_verify_parts_=nullptr;
+    bool compact_mtp_workspace_=false, verify_only_workspace_=false, adapt_verified_routes_=false;
+    bool mtp_profile_=false;
+    cudaEvent_t mtp_prof_post_begin_{},mtp_prof_post_end_{},mtp_prof_head_begin_{},mtp_prof_head_end_{},mtp_prof_copy_end_{};
+    bool mtp_spec_disabled_=false;
+    bool mtp_auto_disable_=false;
+    bool mtp_coupled_=false;
+    bool gumbel_sampling_=false;
+    bool gumbel_seed_ready_=false;
+    uint64_t gumbel_seed_=0;
+    int mtp_draft_depth_=1;
+    void* mtp_qsa_mem_=nullptr;
+    void* mtp_qsa_snapshot_=nullptr;
+    size_t mtp_qsa_bytes_=0;
+    bool journal_mtp_qsa_=false,mtp_avx_experts_=false;
+    float* mtp_R_snapshot_=nullptr;
+    int mtp_pos_snapshot_=0;
+    std::unique_ptr<strata::core::Qwen4LayerWeights> mtp_layer_;
+    strata::core::QsaState mtp_qsa_{};
+    strata::core::QsaBuffers mtp_qb_{};
+    strata::core::MoEBuffers mtp_moe_{};
+    strata::core::BlockBuffers mtp_block_{};
+    float* mtp_x4_=nullptr;          // device: eh_proj input, four [en; hn_c] columns
+    float* mtp_parts_dev_=nullptr;   // device: 8 x 2048 expert outputs
+    float* mtp_logits_dev_=nullptr;  // device: vocabulary logits for the draft head
+    int32_t* mtp_greedy_dev_=nullptr;
+    int32_t* mtp_greedy_host_=nullptr; // pinned one-token result for the greedy MTP path
+    void* mtp_q8_=nullptr;           // native Q8_1 scratch for a 4-column projection
+    float* prev_R_=nullptr;          // device: previous token's final residual stack
+    const float* mtp_enorm_host_=nullptr; // GGUF host mapping: the drafter normalizes on the CPU
+    const float* mtp_hnorm_host_=nullptr;
+    float* mtp_gpu_input_=nullptr; // embedding, embedding norm, HC norm
+    int mtp_pos_=0;                  // next MTP row position (one per target position)
+    std::vector<float> mtp_x4h_,mtp_Rh_,mtp_embh_,mtp_mixh_,mtp_partsh_,mtp_logitsh_;
+    std::array<int32_t,8> mtp_ids_{};
+    uint64_t mtp_steps_=0,mtp_draft_hits_=0;
+    // Engine request counters are delta-based; keep their source monotonic
+    // while the diagnostic/auto-disable counters above reset for each prompt.
+    uint64_t mtp_total_steps_=0,mtp_total_hits_=0;
+    void ensure_gumbel_seed(const Sampling& s,std::mt19937_64& rng) {
+        if(gumbel_seed_ready_) return;
+        gumbel_seed_=s.seed?s.seed:rng();
+        gumbel_seed_ready_=true;
+    }
+    // MTP verification stays at Strata's eight-row CUDA window. Prompt ingestion has
+    // a separate, larger tile and routes CPU expert work in groups of 32 rows.
+    static constexpr int kWinMax=8;
+    // GDN/QSA prompt projections have a separate 16-column MMVQ tile. The
+    // speculative verification window and its fixed-size row arrays stay 8.
+    static constexpr int kPrefillMax=2048;
+    static constexpr int kExpertGroupMax=32;
+    static constexpr int kMaxWindowExperts=256;
+    struct WindowExpertScratch {
+        int expert=-1, count=0;
+        std::array<int,kExpertGroupMax> token{}, slot{};
+        std::array<std::array<float,512>,kExpertGroupMax> ff{};
+        std::array<std::array<uint8_t,strata::kernels::cpu::kNativeHBytes>,kExpertGroupMax> hq{};
+        std::array<std::array<sq::Q8K,2>,kExpertGroupMax> hq_q8k{};
+    };
+    std::array<WindowExpertScratch,kMaxWindowExperts> window_expert_scratch_{};
+    std::array<std::array<uint8_t,strata::kernels::cpu::kNativeActBytes>,kExpertGroupMax> window_act_{};
+    std::array<std::array<sq::Q8K,8>,kExpertGroupMax> window_act_q8k_{};
+    int win_=0;                       // bounded layer-major window (prefill and verification)
+    int prompt_tile_=1;
+    int window_capacity_=0;
+    int window_allocated_capacity_=0;
+    int expert_group_rows_=kExpertGroupMax;
+    bool batch_gdn_=false;            // opt-in multi-column Qwen4 GDN projections in prompt windows
+    bool batch_gdn_sequence_=true;    // sequence kernels preserve causal state while spanning up to 512 prompt rows
+    bool batch_qsa_=false;            // opt-in multi-column Qwen4 QSA projections in prompt windows
+    bool batch_experts_=false;        // opt-in per-expert CPU batching across prompt rows
+    bool batch_expert_kernel_=false;  // opt-in AVX IQ row reuse using the Qwen3.6 Q8K ABI
+    bool batch_gpu_mmq_=false;        // Qwen3.6-style expert-sorted GPU MMQ for the complete prompt tile
+    std::array<bool,40> prompt_mmq_layer_{};
+    bool batch_gr_read_=false;         // experimental Qwen4 geometry-matched batched HC read
+    bool batch_mixer_gr_read_=false;   // batch mixer HC reads before causal GDN/QSA updates
+    bool batch_router_=false;          // Qwen3.6-style multi-row BF16 router and top-k
+    bool dense_router_logged_=false;
+    bool direct_routes_=false;
+    int gr_read_rows_=8;
+    int mmq_group_experts_=16;
+    static constexpr int kPromptMmqMaxExperts=32;
+    bool native_gdn_prefill_only_=false;
+    bool native_gr_mmvf_enabled_=false;
+    bool native_gr_mmvf_prefill_only_=false;
+    bool batch_shared_expert_=true;     // exact-native shared-expert multi-row projections
+    bool shared_mmq_logged_=false;
+    bool shared_fused_gu_logged_=false;
+    static int shared_prompt_rows() {
+        const char* enabled=std::getenv("STRATA_QWEN4_SHARED_MMQ");
+        if(!enabled || std::strcmp(enabled,"1")!=0) return 8;
+        const char* rows=std::getenv("STRATA_QWEN4_SHARED_MMQ_ROWS");
+        return rows && std::strcmp(rows,"256")==0 ? 256 : 128;
+    }
+    bool prefill_gr_batch_logged_=false;
+    int qkv_gemm_rows_=0;               // opt-in Q4_K GDN qkv SGEMM row tile: 128/256/512
+    int ssm_out_gemm_rows_=0;            // opt-in Q6_K GDN ssm_out FP32 SGEMM row tile: 128/256/512
+    static constexpr size_t kQkvGemmWeightScratchBytes=8192ull*2048ull*sizeof(float);
+    static constexpr size_t kQkvGemmWorkspaceBytes=32u<<20;
+    std::unique_ptr<strata::prefill::Gemm> qkv_gemm_;
+    float* qkv_gemm_weight_scratch_=nullptr;
+    void* qkv_gemm_workspace_=nullptr;
+    std::unique_ptr<strata::prefill::mmq::Context> prompt_mmq_;
+    void* gdn_mmq_q8_=nullptr;
+    strata::kernels::GrDensePrefill gr_dense_{};
+    std::unique_ptr<strata::prefill::Gemm> gr_dense_gemm_;
+    static constexpr size_t kGrBlasWorkspace=4u*1024*1024;
+    static size_t gr_expanded_up_bytes() {
+        const char* setting=std::getenv("STRATA_QWEN4_HC_REUSE_WEIGHTS");
+        return setting && std::strcmp(setting,"1")==0 ?
+            size_t(strata::kernels::kGrDenseWidth)*strata::kernels::kGrDenseRank*sizeof(float):0;
+    }
+    static int gr_dense_rows(int capacity) {
+        const char* setting=std::getenv("STRATA_QWEN4_HC_GEMM_ROWS");
+        const int requested=setting?std::atoi(setting):0;
+        const int rows=(requested==256 || requested==512)?requested:strata::kernels::kGrDenseRows;
+        return std::min(capacity,rows);
+    }
+    bool gr_dense_enabled(int capacity) const {
+        const char* enabled=std::getenv("STRATA_QWEN4_HC_GEMM");
+        return capacity>=32 && g_.n_embd==2048 && g_.hc==4 && g_.hc_lr==256 &&
+               enabled && std::strcmp(enabled,"1")==0;
+    }
+    std::unique_ptr<MmqBackend> gdn_mmq_;
+    bool gdn_mmq_logged_=false;
+    bool gdn_out_mmq_logged_=false;
+    bool qsa_out_mmq_logged_=false;
+    bool qsa_in_mmq_logged_=false;
+    int qsa_prefill_tile_=strata::core::kQsaPrefillTileDefault;
+    int gdn_prefill_tile_=strata::core::kGdnPrefillTileDefault;
+    bool hc_up_mmq_=false,hc_up_mmq_logged_=false;
+    bool hc_down_mmq_=false;
+    static bool hc_mmq_down(void* context,const void* weights,const float* x,float* out,int tokens,void* stream) {
+        auto& self=*static_cast<Qwen4Model*>(context);
+        constexpr int type=8, width=strata::kernels::kGrDenseWidth, rows=strata::kernels::kGrDenseRank;
+        if(!self.gdn_mmq_ || !self.mmq_gu_q_) return false;
+        int device=0;
+        ck(cudaGetDevice(&device));
+        if(!MmqBackend::fits_device(type,rows,device)) return false;
+        strata::prefill::mmq::quantize(x,nullptr,self.mmq_gu_q_,type,width,width,tokens,stream);
+        self.gdn_mmq_->run({weights,type,rows,width,0,1,self.mmq_gu_q_,nullptr,nullptr,tokens,tokens,tokens,out,rows},stream);
+        return true;
+    }
+    static bool hc_mmq_up(void* context,const void* weights,const float* x,float* out,int tokens,void* stream) {
+        auto& self=*static_cast<Qwen4Model*>(context);
+        constexpr int type=12, width=strata::kernels::kGrDenseRank, rows=strata::kernels::kGrDenseWidth;
+        if(!self.gdn_mmq_ || !self.mmq_gu_q_) return false;
+        int device=0;
+        ck(cudaGetDevice(&device));
+        if(!MmqBackend::fits_device(type,rows,device)) return false;
+        strata::prefill::mmq::quantize(x,nullptr,self.mmq_gu_q_,type,width,width,tokens,stream);
+        self.gdn_mmq_->run({weights,type,rows,width,0,1,self.mmq_gu_q_,nullptr,nullptr,tokens,tokens,tokens,out,rows},stream);
+        if(!self.hc_up_mmq_logged_) {
+            std::fprintf(stderr,"Qwen4 HC prefill: packed Q4_K up MMQ, %d rows\n",tokens);
+            self.hc_up_mmq_logged_=true;
+        }
+        return true;
+    }
+    bool sparse_qsa_prefill_tiles_=false;
+    bool qsa_in_mmq_enabled(int capacity) const {
+        const char* enabled=std::getenv("STRATA_QWEN4_QSA_IN_MMQ");
+        return batch_qsa_ && batch_gpu_mmq_ && capacity>=32 && enabled && std::strcmp(enabled,"1")==0;
+    }
+    bool qsa_out_mmq_enabled(int capacity) const {
+        const char* enabled=std::getenv("STRATA_QWEN4_QSA_OUT_MMQ");
+        return batch_qsa_ && batch_gpu_mmq_ && capacity>=32 && enabled && std::strcmp(enabled,"1")==0;
+    }
+    static bool qsa_mmq_projection(void* context,const strata::core::WeightRef& weight,
+                            const float* input,float* output,int tokens,int width,int rows,void* stream,bool reuse) {
+        auto& self=*static_cast<Qwen4Model*>(context);
+        int device=0;
+        ck(cudaGetDevice(&device));
+        const bool input_projection=width==2048;
+        if((!input_projection && (width!=4096 || rows!=2048)) ||
+           !MmqBackend::fits_device(weight.native_type,rows,device)) return false;
+        bool& logged=input_projection?self.qsa_in_mmq_logged_:self.qsa_out_mmq_logged_;
+        if(!logged) {
+            std::fprintf(stderr,"Qwen4 QSA prefill: packed %s MMQ (type=%d rows=%d)\n",
+                         input_projection?"input":"output",weight.native_type,tokens);
+            logged=true;
+        }
+        // The routed arena has eight 2048-wide rows per prompt row, and
+        // the QSA pass completes on the same stream before routed MMQ.
+        if(!reuse)
+            strata::prefill::mmq::quantize(input,nullptr,self.mmq_gu_q_,weight.native_type,width,width,tokens,stream);
+        self.gdn_mmq_->run({weight.native_data,weight.native_type,rows,width,0,1,self.mmq_gu_q_,
+                            nullptr,nullptr,tokens,tokens,tokens,output,rows},stream);
+        return true;
+    }
+    static void qsa_packed_out(void* context,const strata::core::WeightRef& weight,
+                               float* output,int tokens,void* stream) {
+        auto& self=*static_cast<Qwen4Model*>(context);
+        if(!self.qsa_out_mmq_logged_) {
+            std::fprintf(stderr,"Qwen4 QSA prefill: merge and gate directly to Q6_K MMQ (%d rows)\n",tokens);
+            self.qsa_out_mmq_logged_=true;
+        }
+        self.gdn_mmq_->run({weight.native_data,weight.native_type,2048,4096,0,1,self.mmq_gu_q_,
+                            nullptr,nullptr,tokens,tokens,tokens,output,2048},stream);
+    }
+    static bool qsa_mmq_out(void* context,const strata::core::WeightRef& weight,
+                            const float* input,float* output,int tokens,int width,int rows,void* stream) {
+        return qsa_mmq_projection(context,weight,input,output,tokens,width,rows,stream,false);
+    }
+    static bool qsa_mmq_in(void* context,const strata::core::WeightRef& weight,
+                           const float* input,float* output,int tokens,int width,int rows,void* stream,bool same_type) {
+        const char* setting=std::getenv("STRATA_QWEN4_QSA_REUSE_QUANT");
+        return qsa_mmq_projection(context,weight,input,output,tokens,width,rows,stream,
+                                 same_type && setting && std::strcmp(setting,"1")==0);
+    }
+    bool gdn_out_mmq_enabled(int capacity) const {
+        const char* enabled=std::getenv("STRATA_QWEN4_GDN_OUT_MMQ");
+        return batch_gdn_ && capacity>=32 && enabled && std::strcmp(enabled,"1")==0;
+    }
+    static bool gdn_norm_mmq(void* context,const strata::core::WeightRef& weight,
+                             const float* y,const float* z,const float* norm,float* output,
+                             int tokens,float eps,void* stream) {
+        constexpr int q6_k=14;
+        if(tokens<32 || weight.native_type!=q6_k) return false;
+        int device=0;
+        ck(cudaGetDevice(&device));
+        if(!MmqBackend::fits_device(q6_k,2048,device)) return false;
+        auto& self=*static_cast<Qwen4Model*>(context);
+        if(!self.gdn_out_mmq_logged_) {
+            std::fprintf(stderr,"Qwen4 GDN prefill: norm directly to Q6_K MMQ (%d tokens)\n",tokens);
+            self.gdn_out_mmq_logged_=true;
+        }
+        strata::kernels::gdn_out_norm_q8(y,z,norm,self.gdn_mmq_q8_,tokens,eps,stream);
+        self.gdn_mmq_->run({weight.native_data,q6_k,2048,4096,0,1,self.gdn_mmq_q8_,
+                            nullptr,nullptr,tokens,tokens,tokens,output,2048},stream);
+        return true;
+    }
+    static bool gdn_mmq_out(void* context,const strata::core::WeightRef& weight,
+                            const float* input,float* output,int tokens,int width,int rows,void* stream) {
+        namespace mmq=strata::prefill::mmq;
+        constexpr int q6_k=14;
+        if(tokens<32 || weight.native_type!=q6_k || width!=4096 || rows!=2048) return false;
+        int device=0;
+        ck(cudaGetDevice(&device));
+        if(!MmqBackend::fits_device(q6_k,rows,device)) return false;
+        auto& self=*static_cast<Qwen4Model*>(context);
+        if(!self.gdn_out_mmq_logged_) {
+            std::fprintf(stderr,"Qwen4 GDN prefill: Q6_K ssm_out dense MMQ (%d tokens)\n",tokens);
+            self.gdn_out_mmq_logged_=true;
+        }
+        mmq::quantize(input,nullptr,self.gdn_mmq_q8_,q6_k,width,width,tokens,stream);
+        self.gdn_mmq_->run({weight.native_data,q6_k,rows,width,0,1,self.gdn_mmq_q8_,
+                            nullptr,nullptr,tokens,tokens,tokens,output,rows},stream);
+        return true;
+    }
+    bool gdn_mmq_enabled(int capacity) const {
+        const char* enabled=std::getenv("STRATA_QWEN4_GDN_DENSE_MMQ");
+        return batch_gdn_ && capacity >= 32 && enabled && std::strcmp(enabled,"1")==0;
+    }
+    static bool gdn_mmq_pair(void* context, const strata::core::WeightRef& qkv,
+                             const strata::core::WeightRef& gate, const float* input, float* qkv_out,
+                             float* gate_out, int tokens, int width, int qkv_rows, int gate_rows, void* stream) {
+        namespace mmq = strata::prefill::mmq;
+        auto& self = *static_cast<Qwen4Model*>(context);
+        constexpr int q4_k = 12;
+        if (qkv.native_type != q4_k || gate.native_type != q4_k || width != 2048 ||
+            qkv_rows != 8192 || gate_rows != 4096) return false;
+        int device=0;
+        ck(cudaGetDevice(&device));
+        if (!MmqBackend::fits_device(q4_k, qkv_rows, device) ||
+            !MmqBackend::fits_device(q4_k, gate_rows, device)) return false;
+        if (!self.gdn_mmq_logged_) {
+            std::fprintf(stderr, "Qwen4 GDN prefill: Q4_K QKV/gate dense MMQ (%d tokens)\n", tokens);
+            self.gdn_mmq_logged_=true;
+        }
+        mmq::quantize(input, nullptr, self.gdn_mmq_q8_, q4_k, width, width, tokens, stream);
+        const auto submit = [&](const strata::core::WeightRef& weight, int rows, float* output) {
+            self.gdn_mmq_->run({weight.native_data, q4_k, rows, width, 0, 1, self.gdn_mmq_q8_,
+                                   nullptr, nullptr, tokens, tokens, tokens, output, rows}, stream);
+        };
+        submit(qkv, qkv_rows, qkv_out);
+        submit(gate, gate_rows, gate_out);
+        return true;
+    }
+    cudaStream_t mmq_copy_stream_{};
+    cudaEvent_t prompt_routes_ready_{};
+    bool overlap_shared_prompt_=false;
+    bool compact_mmq_grid_=false;
+    std::array<std::array<int,32>,40> likely_experts_{};
+    bool lookahead_=false;
+    int staged_prefix_=0;
+    void stage_predicted(int layer) {
+        // The previous layer may still own bank zero. Its consumer event
+        // protects device bytes, and the DMA completion protects host bytes.
+        ck(cudaEventSynchronize(mmq_host_free_[0]));
+        ck(cudaStreamWaitEvent(mmq_copy_stream_,mmq_consumed_[0],0));
+        const auto& v=expert_views_[layer];
+        const size_t h=v.gate.expert_bytes,d=v.down.expert_bytes;
+        const int n=std::min(32,mmq_group_experts_);
+        cpu_->run(n,[&](int i) {
+            int e=likely_experts_[layer][i];
+            std::memcpy(mmq_gu_host_+2*h*i,v.gate.expert_data(e),h);
+            std::memcpy(mmq_gu_host_+2*h*i+h,v.up.expert_data(e),h);
+            std::memcpy(mmq_down_host_+d*i,v.down.expert_data(e),d);
+        });
+        ck(cudaMemcpyAsync(mmq_gu_weights_,mmq_gu_host_,n*2*h,cudaMemcpyHostToDevice,mmq_copy_stream_));
+        ck(cudaMemcpyAsync(mmq_down_weights_,mmq_down_host_,n*d,cudaMemcpyHostToDevice,mmq_copy_stream_));
+        ck(cudaEventRecord(mmq_host_free_[0],mmq_copy_stream_));
+        staged_prefix_=n;
+    }
+    std::array<std::unique_ptr<uint8_t[]>,40> packed_host_gu_{};
+    void prepare_host_gu() {
+        size_t bytes=0;
+        for(int layer=0;layer<40;++layer) {
+            const auto& v=expert_views_[layer];
+            if(v.gate.expert_count!=256 || v.up.expert_count!=256 ||
+               v.gate.expert_bytes!=v.up.expert_bytes || v.gate.expert_bytes>2097152) return;
+            bytes+=size_t(v.gate.expert_bytes)*512;
+        }
+#ifdef _WIN32
+        MEMORYSTATUSEX m{}; m.dwLength=sizeof(m);
+        if(!GlobalMemoryStatusEx(&m) || std::min(m.ullAvailPhys,m.ullAvailPageFile)<bytes+(8ull<<30)) {
+            std::cerr<<"Qwen4 host prepack skipped (RAM or commit headroom)\n";
+            return;
+        }
+#endif
+        const auto begin=std::chrono::steady_clock::now();
+        try {
+            for(int layer=0;layer<40;++layer) {
+                const auto& v=expert_views_[layer];
+                const size_t size=v.gate.expert_bytes;
+                packed_host_gu_[layer].reset(new uint8_t[size*512]);
+                for(int e=0;e<256;++e) {
+                    auto* row=packed_host_gu_[layer].get()+size*2*e;
+                    std::memcpy(row,v.gate.expert_data(e),size);
+                    std::memcpy(row+size,v.up.expert_data(e),size);
+                }
+            }
+        } catch(const std::bad_alloc&) {
+            for(auto& p:packed_host_gu_) p.reset();
+            std::cerr<<"Qwen4 host prepack skipped (allocation failed)\n";
+            return;
+        }
+        std::cerr<<"Qwen4 host prepack: "<<bytes/1048576<<" MiB in "
+            <<std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count()<<" seconds\n";
+    }
+    std::array<cudaEvent_t,2> mmq_ready_{},mmq_consumed_{},mmq_gu_consumed_{};
+    bool split_mmq_transfer_=false,early_mmq_gu_bank_=false;
+    bool fused_swiglu_quant_=false;
+    bool shared_scale_tile_=false,shared_scale_logged_=false;
+    bool shared_swiglu_q8_=false,shared_swiglu_logged_=false;
+    bool gdn_norm_q8_=false,qsa_merge_q8_=false;
+    std::array<cudaEvent_t,4> mmq_host_free_{};
+    int mmq_host_banks_=2;
+    bool mmq_host_write_combined_=false;
+    float *wparts_flat_=nullptr,*wcache_parts_flat_=nullptr,*mmq_x_=nullptr,*mmq_gu_out_=nullptr,*mmq_h_=nullptr;
+    float *route_logits_=nullptr,*route_weights_=nullptr;
+    int32_t* route_ids_=nullptr;
+    void *mmq_gu_weights_=nullptr,*mmq_down_weights_=nullptr,*mmq_gu_q_=nullptr,*mmq_down_q_=nullptr;
+    void* mmq_token_gu_q_=nullptr;
+    bool reuse_mmq_gu_quant_=false;
+    void *shared_q8_1_=nullptr;
+    uint16_t* shared_x_bf16_=nullptr;
+    float *shared_gate_=nullptr,*shared_up_=nullptr,*shared_gate_scalar_=nullptr,*shared_out_=nullptr;
+    int32_t *mmq_route_tokens_=nullptr,*mmq_route_dst_=nullptr,*mmq_identity_=nullptr,*mmq_bounds_=nullptr;
+    int32_t *mmq_route_tokens_host_=nullptr,*mmq_route_dst_host_=nullptr,*mmq_bounds_host_=nullptr;
+    uint8_t *mmq_gu_host_=nullptr,*mmq_down_host_=nullptr;
+    size_t mmq_gu_host_bank_bytes_=0,mmq_down_host_bank_bytes_=0;
+    std::array<std::array<uint8_t,256>,40> prefill_seen_experts_{};
+    std::array<std::array<uint32_t,256>,40> prompt_route_counts_{};
+    bool seed_decode_cache_=false;
+    int seed_recent_rows_=0,seed_experts_per_layer_=2;
+    bool in_probe_=false;             // teacher-forced probe: skip the diagnostic MTP tail
+    // Per-layer divergence trace: STRATA_QWEN4_WIN_TRACE=1 prints, for every layer and token, a
+    // checksum of the FFN input (`mixed`) and of the residual stack on either path, including prompt
+    // ingestion. Running scalar and window prompts with the same trace localises the first mismatch.
+    bool win_trace_=false;
+    std::vector<float> trace_state_;
+    std::vector<float> trace_ple_;
+    void trace_layer(int layer,const char* path,int tok,double mixed_sum,double r_sum,const int32_t* ids) {
+        if(!win_trace_) return;
+        std::fprintf(stderr,"TRACE %s layer=%d tok=%d mixed=%.17g R=%.17g ids=",path,layer,tok,mixed_sum,r_sum);
+        for(int i=0;i<8;++i) std::fprintf(stderr,"%d%s",ids[i],i==7?"\n":",");
+    }
+    void trace_residual(int layer,const char* path,int tok,const float* device) {
+        if(!win_trace_) return;
+        float* host=path[0]=='s'?residual_.data():wresh_.data();
+        ck(cudaMemcpyAsync(host,device,8192*4,cudaMemcpyDeviceToHost,stream_));
+        ck(cudaStreamSynchronize(stream_));
+        uint64_t hash=1469598103934665603ull;
+        const auto* bytes=reinterpret_cast<const uint8_t*>(host);
+        for(size_t i=0;i<8192*sizeof(float);++i) { hash^=bytes[i]; hash*=1099511628211ull; }
+        std::fprintf(stderr,"TRACER %s layer=%d tok=%d R=%.17g hash=%016llx\n",path,layer,tok,
+                     checksum(host,8192),(unsigned long long)hash);
+    }
+    void trace_gdn_state(int layer,const char* path,int tok,const float* device) {
+        if(!win_trace_ || trace_state_.empty()) return;
+        ck(cudaMemcpyAsync(trace_state_.data(),device,trace_state_.size()*4,cudaMemcpyDeviceToHost,stream_));
+        ck(cudaStreamSynchronize(stream_));
+        uint64_t hash=1469598103934665603ull;
+        const auto* bytes=reinterpret_cast<const uint8_t*>(trace_state_.data());
+        for(size_t i=0;i<trace_state_.size()*sizeof(float);++i) { hash^=bytes[i]; hash*=1099511628211ull; }
+        std::fprintf(stderr,"TRACEG %s layer=%d tok=%d hash=%016llx\n",path,layer,tok,(unsigned long long)hash);
+    }
+    void trace_ple(int layer,const char* path,int tok,const strata::core::PleRun& p,
+                   const float* residual,const char* phase) {
+        if(!win_trace_ || !p.qwen4_table || trace_ple_.empty()) return;
+        auto hash_device=[&](const float* device,size_t n) {
+            float* host=trace_ple_.data();
+            ck(cudaMemcpyAsync(host,device,n*sizeof(float),cudaMemcpyDeviceToHost,stream_));
+            ck(cudaStreamSynchronize(stream_));
+            uint64_t hash=1469598103934665603ull;
+            const auto* bytes=reinterpret_cast<const uint8_t*>(host);
+            for(size_t i=0;i<n*sizeof(float);++i) { hash^=bytes[i]; hash*=1099511628211ull; }
+            return hash;
+        };
+        const auto hist=hash_device(p.hist,9*8192);
+        const auto emb=hash_device(p.emb_dev,2048);
+        const auto r=hash_device(residual,8192);
+        uint64_t host_emb=1469598103934665603ull;
+        const auto* host_bytes=reinterpret_cast<const uint8_t*>(p.emb_host);
+        for(size_t i=0;i<2048*sizeof(float);++i) { host_emb^=host_bytes[i]; host_emb*=1099511628211ull; }
+        const auto rows=p.qwen4_table->rows(*p.token,{p.prev[0],p.prev[1]});
+        std::array<float,2048> gathered{};
+        p.qwen4_table->gather(rows,gathered.data());
+        uint64_t expected_emb=1469598103934665603ull;
+        const auto* expected_bytes=reinterpret_cast<const uint8_t*>(gathered.data());
+        for(size_t i=0;i<gathered.size()*sizeof(float);++i) { expected_emb^=expected_bytes[i]; expected_emb*=1099511628211ull; }
+        uint64_t row_hash=1469598103934665603ull;
+        const auto* row_bytes=reinterpret_cast<const uint8_t*>(rows.data());
+        for(size_t i=0;i<rows.size()*sizeof(uint32_t);++i) { row_hash^=row_bytes[i]; row_hash*=1099511628211ull; }
+        std::fprintf(stderr,"TRACEPLE %s layer=%d tok=%d prev=%d,%d phase=%s hist=%016llx rows=%016llx host=%016llx expected=%016llx emb=%016llx R=%016llx hostptr=%p w0=%p w1=%p vals=%.9g,%.9g / %.9g,%.9g\n",
+            path,layer,tok,p.prev[0],p.prev[1],phase,(unsigned long long)hist,(unsigned long long)row_hash,
+            (unsigned long long)host_emb,(unsigned long long)expected_emb,(unsigned long long)emb,(unsigned long long)r,
+            (const void*)p.emb_host,(void*)wemb_host_[0],(void*)wemb_host_[1],p.emb_host[0],p.emb_host[1],gathered[0],gathered[1]);
+    }
+    static double checksum(const float* p,size_t n) {
+        double s=0; for(size_t i=0;i<n;++i) s+=(double)p[i]*(double)p[i]; return s;
+    }
+    std::vector<strata::core::BlockBuffers> wbb_;
+    std::vector<strata::core::MoEBuffers> wmoe_;
+    std::vector<float*> wemb_,wparts_,wemb_host_;
+    float* wemb_host_bulk_=nullptr;
+    bool bulk_ple_upload_=false;
+    bool batch_ple_key_=false;
+    bool batch_ple_value_=false;
+    bool fused_ffn_residual_=false;
+    void free_window_ple_host() noexcept {
+        if(wemb_host_bulk_) {
+            cudaFreeHost(wemb_host_bulk_);
+            wemb_host_bulk_=nullptr;
+            std::fill(wemb_host_.begin(),wemb_host_.end(),nullptr);
+        } else {
+            for(auto& p:wemb_host_) { if(p) cudaFreeHost(p); p=nullptr; }
+        }
+    }
+    std::vector<float*> wres_host_;
+    float* wres_compact_host_=nullptr;
+    bool compact_residual_upload_=false;
+    void free_window_residual_host() noexcept {
+        if(wres_compact_host_) cudaFreeHost(wres_compact_host_);
+        wres_compact_host_=nullptr;
+        for(auto& p:wres_host_) { if(p) cudaFreeHost(p); p=nullptr; }
+    }
+    // Pinned D2H staging for router outputs. The CPU expert path consumes these
+    // after a stream fence; pageable destinations make cudaMemcpyAsync silently
+    // stage synchronously and defeat the prompt-window transfer schedule.
+    float* wmixed_host_=nullptr;
+    int32_t* wids_host_=nullptr;
+    std::vector<void*> window_allocations_;
+    strata::core::GdnPrefillBuffers gdn_prefill_{};
+    strata::core::QsaPrefillBuffers qsa_prefill_{};
+    std::vector<strata::core::PleRun> wple_;
+    std::vector<int32_t> wtok_;
+    std::vector<std::array<int32_t,2>> wprev_;
+    std::vector<std::array<int32_t,8>> wids_;
+    std::vector<std::array<float,2048>> wmixed_;
+    float* wlogits_=nullptr;          // verifier rows, or one final-prompt row
+    std::vector<float> wembh_,wresh_,wlogitsh_;
+    float* wpartsh_=nullptr;
+    // Rollback: the whole sequence state before a window (GDN 30 layers, PLE history, QSA indexer).
+    float* gdn_snap_=nullptr;
+    bool lazy_verify_snapshots_=false;
+    bool vram_trace_=false;
+    bool inplace_mmq_swiglu_=false;
+    float* hist_snap_=nullptr;
+    std::array<void*,10> qsa_idx_snap_{};
+    size_t qsa_idx_snap_bytes_=0;
+    bool probe_mode_=false;
+    struct HostSnapshot { int pos=0; int32_t prev[2]={-1,-1}; size_t history=0; int mtp_pos=0; } snap_host_{};
+    static constexpr size_t state_floats=128*128*32+8192*3;
+    // Keep one chat checkpoint in host RAM. The resident KV pages before its
+    // position are immutable; only the recurrent state and indexer need copies.
+    std::vector<uint8_t> prompt_checkpoint_;
+    int prompt_checkpoint_pos_=0;
+    bool live_prefix_valid_=false;
+
+    bool prompt_cache_supported() const {
+        return !mtp_enabled_ && !probe_mode_ &&
+            std::all_of(qsa_.begin(),qsa_.end(),[](const auto& q) { return q.kv_mode==0; });
+    }
+
+    void transfer_prompt_checkpoint(bool save) {
+        const size_t state_bytes=30*state_floats*sizeof(float);
+        const size_t hist_bytes=9*8192*sizeof(float);
+        const size_t key_bytes=g_.idx_key_dim*sizeof(float);
+        size_t bytes=state_bytes+hist_bytes;
+        for(const auto& q:qsa_) bytes+=strata::core::qsa_indexer_bytes(g_,q)+key_bytes;
+        if(save) prompt_checkpoint_.resize(bytes);
+        size_t offset=0;
+        const auto copy=[&](void* device,size_t size) {
+            auto* host=prompt_checkpoint_.data()+offset;
+            if(save) ck(cudaMemcpyAsync(host,device,size,cudaMemcpyDeviceToHost,stream_));
+            else ck(cudaMemcpyAsync(device,host,size,cudaMemcpyHostToDevice,stream_));
+            offset+=size;
+        };
+        copy(states_,state_bytes);
+        copy(hist_,hist_bytes);
+        for(const auto& q:qsa_) {
+            const size_t pooled=q.idx_pooled_rows*key_bytes;
+            const size_t tail=strata::core::qsa_indexer_bytes(g_,q)-pooled-sizeof(int32_t);
+            copy(q.idx_tail,tail);
+            copy(q.idx_dead,key_bytes);
+            copy(q.idx_pooled,pooled);
+            copy(q.idx_block_pos,sizeof(int32_t));
+        }
+        ck(cudaStreamSynchronize(stream_));
+    }
+    void* alloc(size_t n) { void* p=nullptr; ck(cudaMalloc(&p,n)); try { memory_.push_back(p); } catch (...) { cudaFree(p); throw; } return p; }
+    void* alloc_window(size_t n) { void* p=alloc(n); try { window_allocations_.push_back(p); } catch (...) { memory_.pop_back(); cudaFree(p); throw; } return p; }
+    void start_overlap_worker() {
+        overlap_thread_=std::thread([this] {
+            std::unique_lock lock(overlap_mutex_);
+            for(;;) {
+                overlap_cv_.wait(lock,[&]{ return overlap_stop_ || overlap_pending_; });
+                if(overlap_stop_) return;
+                auto task=std::move(overlap_task_); overlap_pending_=false; overlap_busy_=true;
+                lock.unlock();
+                std::exception_ptr error;
+                try { task(); } catch(...) { error=std::current_exception(); }
+                lock.lock(); overlap_error_=error; overlap_busy_=false; overlap_done_=true;
+                overlap_cv_.notify_all();
+            }
+        });
+    }
+    void dispatch_cpu_overlap(std::function<void()> task) {
+        std::lock_guard lock(overlap_mutex_);
+        if(overlap_pending_ || overlap_busy_ || overlap_done_) throw std::logic_error("Qwen4 CPU overlap worker is busy");
+        overlap_task_=std::move(task); overlap_pending_=true; overlap_cv_.notify_all();
+    }
+    void wait_cpu_overlap() {
+        std::unique_lock lock(overlap_mutex_);
+        overlap_cv_.wait(lock,[&]{ return overlap_done_ || overlap_stop_; });
+        auto error=std::exchange(overlap_error_,{}); overlap_done_=false;
+        lock.unlock(); if(error) std::rethrow_exception(error);
+    }
+    void stop_overlap_worker() noexcept {
+        { std::lock_guard lock(overlap_mutex_); overlap_stop_=true; overlap_cv_.notify_all(); }
+        if(overlap_thread_.joinable()) overlap_thread_.join();
+    }
+    bool eager_verify_snapshot(int capacity) const {
+        return win_>0 && (!lazy_verify_snapshots_ || (mtp_spec_ && capacity<=win_));
+    }
+    size_t verify_snapshot_bytes() const {
+        size_t bytes=(30*state_floats+9*8192)*sizeof(float);
+        for(const auto& q:qsa_) bytes+=strata::core::qsa_indexer_bytes(g_,q);
+        return bytes;
+    }
+    void ensure_verify_snapshot() {
+        if(gdn_snap_) return;
+        gdn_snap_=static_cast<float*>(alloc_window(30*state_floats*4));
+        hist_snap_=static_cast<float*>(alloc_window(9*8192*4));
+        for(int i=0;i<10;++i) qsa_idx_snap_[i]=alloc_window(strata::core::qsa_indexer_bytes(g_,qsa_[i]));
+        qsa_idx_snap_bytes_=static_cast<size_t>(strata::core::qsa_indexer_bytes(g_,qsa_[0]));
+    }
+    size_t window_cuda_bytes(int capacity) const {
+        if(capacity<=0) return 0;
+        const size_t rows=static_cast<size_t>(capacity);
+        size_t bytes=rows*8*2048*4;
+        if(cache_requested_>0 && win_>0) bytes+=static_cast<size_t>(win_)*8*2048*4;
+        bytes+=rows*(row_arena_bytes(strata::core::block_buffers_bytes(g_))+
+                     row_arena_bytes(strata::core::moe_buffers_bytes(g_,8))+2048*4);
+        bytes+=static_cast<size_t>(std::max(1,win_))*vocabulary()*4;
+        if((batch_gdn_ || batch_qsa_) && !(verify_only_workspace_ && lookup_pipeline_)) {
+            bytes+=strata::core::gdn_prefill_buffers_bytes(g_,std::min(capacity,gdn_prefill_tile_));
+            bytes+=strata::core::qsa_prefill_buffers_bytes(g_,qsa_workspace_rows(capacity));
+        }
+        if(batch_gdn_ && (qkv_gemm_rows_>0 || ssm_out_gemm_rows_>0))
+            bytes+=kQkvGemmWeightScratchBytes+kQkvGemmWorkspaceBytes;
+        if(gdn_mmq_enabled(capacity) || gdn_out_mmq_enabled(capacity))
+            bytes+=strata::prefill::mmq::q8_bytes(std::min(capacity,gdn_prefill_tile_),
+                std::max(g_.n_embd,gdn_out_mmq_enabled(capacity)?g_.ssm_value_dim:g_.n_embd));
+        if(gr_dense_enabled(capacity))
+            bytes+=strata::kernels::gr_dense_floats(gr_dense_rows(capacity))*sizeof(float)+kGrBlasWorkspace+
+                gr_expanded_up_bytes();
+        if(qsa_out_mmq_enabled(capacity))
+            bytes+=size_t(std::min(capacity,qsa_prefill_tile_))*g_.n_head*g_.head_dim*sizeof(float);
+        if(batch_gpu_mmq_ && !verify_only_workspace_) {
+            const size_t groups=static_cast<size_t>((256+mmq_group_experts_-1)/mmq_group_experts_);
+            const size_t group_slots=static_cast<size_t>(mmq_group_experts_);
+            const size_t routes=rows*8;
+            size_t max_gu=0,max_down=0;
+            for(int layer=0;layer<40;++layer) {
+                const auto& v=expert_views_[static_cast<size_t>(layer)];
+                max_gu=std::max(max_gu,static_cast<size_t>(v.gate.expert_bytes)*2);
+                max_down=std::max(max_down,static_cast<size_t>(v.down.expert_bytes));
+            }
+            bytes+=strata::kernels::native_q8_1_bytes(static_cast<int>(g_.n_embd),8);
+            bytes+=static_cast<size_t>(8)*g_.n_embd*2;
+            bytes+=static_cast<size_t>(shared_prompt_rows())*g_.n_ff*4*2;
+            bytes+=static_cast<size_t>(8)*4;
+            bytes+=static_cast<size_t>(shared_prompt_rows())*g_.n_embd*4;
+            if(direct_routes_) bytes+=rows*g_.n_embd*sizeof(float);
+            bytes+=rows*2048*4+routes*1024*4;
+            if(!inplace_mmq_swiglu_) bytes+=routes*512*4;
+            bytes+=rows*g_.n_expert*4+rows*8*4+rows*8*4;
+            bytes+=2*group_slots*max_gu+2*group_slots*max_down;
+            bytes+=strata::prefill::mmq::q8_bytes(static_cast<int64_t>(routes),2048);
+            if(reuse_mmq_gu_quant_) bytes+=strata::prefill::mmq::q8_bytes(capacity,2048);
+            bytes+=strata::prefill::mmq::q8_bytes(static_cast<int64_t>(routes),512);
+            bytes+=routes*3*sizeof(int32_t)+groups*(group_slots+1)*sizeof(int32_t);
+        }
+        if(eager_verify_snapshot(capacity)) bytes+=verify_snapshot_bytes();
+        return bytes;
+    }
+    void update_prefill_cache_budget(size_t future_window_bytes) {
+        if(cache_requested_==0) return;
+        size_t free=0,total=0; ck(cudaMemGetInfo(&free,&total));
+        const size_t reserve=reserve_bytes_;
+        const size_t needed=reserve>std::numeric_limits<size_t>::max()-future_window_bytes
+            ? std::numeric_limits<size_t>::max() : reserve+future_window_bytes;
+        const size_t available=free>needed?free-needed:0;
+        const size_t total_available=cache_bytes_>std::numeric_limits<size_t>::max()-available
+            ? std::numeric_limits<size_t>::max() : cache_bytes_+available;
+        cache_prefill_limit_=cache_overcommit_?cache_requested_:std::min(cache_requested_,total_available);
+    }
+    void trim_prefill_cache_to_budget() {
+        if(cache_bytes_<=cache_prefill_limit_) return;
+        std::sort(cache_.begin(),cache_.end(),[](const CacheEntry& a,const CacheEntry& b){return a.used<b.used;});
+        while(cache_bytes_>cache_prefill_limit_ && !cache_.empty()) {
+            auto& e=cache_.front(); cudaFree(e.device); cache_bytes_-=e.bytes;
+            if(e.layer>=0 && e.layer<40) cache_layer_bytes_[static_cast<size_t>(e.layer)]-=e.bytes;
+            cache_.erase(cache_.begin());
+        }
+        rebuild_cache_index();
+        cache_full_=false;
+        cache_stop_reason_="none"; cache_stop_free_bytes_=0; cache_stop_cuda_error_=0;
+    }
+    void release_prompt_window() {
+        if(window_allocations_.empty()) return;
+        ck(cudaStreamSynchronize(stream_));
+        if(mmq_copy_stream_) ck(cudaStreamSynchronize(mmq_copy_stream_));
+        prompt_mmq_.reset();
+        gdn_mmq_.reset();
+        gdn_mmq_q8_=nullptr;
+        qkv_gemm_.reset();
+        gr_dense_gemm_.reset();
+        gr_dense_={};
+        qkv_gemm_weight_scratch_=nullptr;
+        qkv_gemm_workspace_=nullptr;
+        for(void* p:window_allocations_) {
+            auto it=std::find(memory_.begin(),memory_.end(),p);
+            if(it!=memory_.end()) { cudaFree(*it); memory_.erase(it); }
+        }
+        window_allocations_.clear();
+        window_allocated_capacity_=0;
+        free_window_ple_host();
+        free_window_residual_host();
+        wbb_.clear(); wmoe_.clear();
+        wemb_.clear(); wparts_.clear(); wple_.clear(); wtok_.clear(); wprev_.clear(); wids_.clear(); wmixed_.clear();
+        wemb_host_.clear(); wres_host_.clear(); wlogits_=nullptr; gdn_prefill_={};
+        strata::core::qsa_prefill_buffers_free(qsa_prefill_);
+        gdn_snap_=nullptr; hist_snap_=nullptr; qsa_idx_snap_.fill(nullptr); qsa_idx_snap_bytes_=0;
+        if(wpartsh_) cudaFreeHost(wpartsh_); wpartsh_=nullptr;
+        mapped_verify_parts_=nullptr;
+        if(wmixed_host_) cudaFreeHost(wmixed_host_); wmixed_host_=nullptr;
+        if(wids_host_) cudaFreeHost(wids_host_); wids_host_=nullptr;
+        if(mmq_gu_host_) cudaFreeHost(mmq_gu_host_); mmq_gu_host_=nullptr;
+        if(mmq_down_host_) cudaFreeHost(mmq_down_host_); mmq_down_host_=nullptr;
+        if(mmq_route_tokens_host_) cudaFreeHost(mmq_route_tokens_host_); mmq_route_tokens_host_=nullptr;
+        if(mmq_route_dst_host_) cudaFreeHost(mmq_route_dst_host_); mmq_route_dst_host_=nullptr;
+        if(mmq_bounds_host_) cudaFreeHost(mmq_bounds_host_); mmq_bounds_host_=nullptr;
+        wembh_.clear(); wresh_.clear(); wlogitsh_.clear();
+        wparts_flat_=wcache_parts_flat_=mmq_x_=mmq_gu_out_=mmq_h_=nullptr;
+        route_logits_=route_weights_=nullptr; route_ids_=nullptr;
+        mmq_gu_weights_=mmq_down_weights_=mmq_gu_q_=mmq_down_q_=nullptr;
+        mmq_token_gu_q_=nullptr;
+        mmq_route_tokens_=mmq_route_dst_=mmq_identity_=mmq_bounds_=nullptr;
+        mmq_gu_host_bank_bytes_=mmq_down_host_bank_bytes_=0;
+        trace_state_.clear(); trace_ple_.clear(); win_trace_=false;
+        if(cache_requested_>0) {
+            size_t free=0,total=0; ck(cudaMemGetInfo(&free,&total));
+            const size_t free_for_cache=free>reserve_bytes_ ? free-reserve_bytes_ : 0;
+            const size_t total_available=cache_bytes_>std::numeric_limits<size_t>::max()-free_for_cache
+                ? std::numeric_limits<size_t>::max() : cache_bytes_+free_for_cache;
+            const size_t previous_limit=cache_limit_;
+            // cudaMemGetInfo reports only the unallocated remainder. Existing
+            // resident experts are already part of the cache budget and must
+            // remain usable on the next request even when no new VRAM is free.
+            cache_limit_=cache_overcommit_ ? cache_requested_ : std::min(cache_requested_,total_available);
+            if(cache_limit_>previous_limit) {
+                cache_full_=false;
+                cache_stop_reason_="none"; cache_stop_free_bytes_=0; cache_stop_cuda_error_=0;
+            }
+            if(profile_ || vram_trace_) std::fprintf(stderr,"VRAM cache after prefill workspace release: free=%zu MiB limit=%zu MiB\n",
+                free/1048576,cache_limit_/1048576);
+        }
+    }
+    size_t row_arena_bytes(size_t bytes) const {
+        return slab_prompt_rows_ ? (bytes+255)&~size_t(255) : bytes;
+    }
+    void prepare_host_expert_parts() {
+        if(wpartsh_) return;
+        const size_t bytes=size_t(window_capacity_)*8*2048*sizeof(float);
+        const bool mapped=lookup_pipeline_ && verify_only_workspace_;
+        ck(cudaHostAlloc(&wpartsh_,bytes,mapped?cudaHostAllocMapped:cudaHostAllocDefault));
+        if(mapped) ck(cudaHostGetDevicePointer(&mapped_verify_parts_,wpartsh_,0));
+        std::memset(wpartsh_,0,bytes);
+    }
+    void ensure_window_buffers() {
+        if(window_capacity_<=0 || !window_allocations_.empty()) return;
+        if(cache_bytes_>cache_prefill_limit_) {
+            std::sort(cache_.begin(),cache_.end(),[](const CacheEntry& a,const CacheEntry& b){ return a.used<b.used; });
+            while(cache_bytes_>cache_prefill_limit_ && !cache_.empty()) {
+                auto& e=cache_.front(); cudaFree(e.device); cache_bytes_-=e.bytes;
+                if(e.layer>=0 && e.layer<40) cache_layer_bytes_[static_cast<size_t>(e.layer)]-=e.bytes;
+                cache_.erase(cache_.begin());
+            }
+            rebuild_cache_index();
+            cache_full_=false;
+            cache_stop_reason_="none"; cache_stop_free_bytes_=0; cache_stop_cuda_error_=0;
+        }
+        // A prior decode may have hit the temporary VRAM floor. This new prompt
+        // phase can reclaim cache bytes and must be allowed to retry admissions.
+        cache_full_=false;
+        cache_stop_reason_="none"; cache_stop_free_bytes_=0; cache_stop_cuda_error_=0;
+        if(cache_requested_>0) cache_limit_=cache_prefill_limit_;
+        wparts_flat_=static_cast<float*>(alloc_window(static_cast<size_t>(window_capacity_)*8*2048*4));
+        if(cache_requested_>0 && win_>0)
+            wcache_parts_flat_=static_cast<float*>(alloc_window(static_cast<size_t>(win_)*8*2048*4));
+        wbb_.resize(static_cast<size_t>(window_capacity_));
+        wmoe_.resize(static_cast<size_t>(window_capacity_));
+        wemb_.assign(static_cast<size_t>(window_capacity_),nullptr);
+        wparts_.assign(static_cast<size_t>(window_capacity_),nullptr);
+        wemb_host_.assign(static_cast<size_t>(window_capacity_),nullptr);
+        wres_host_.assign(static_cast<size_t>(window_capacity_),nullptr);
+        wple_.resize(static_cast<size_t>(window_capacity_));
+        wtok_.resize(static_cast<size_t>(window_capacity_));
+        wprev_.resize(static_cast<size_t>(window_capacity_));
+        wids_.resize(static_cast<size_t>(window_capacity_));
+        wmixed_.resize(static_cast<size_t>(window_capacity_));
+        float* bulk_device=nullptr;
+        if(compact_residual_upload_)
+            ck(cudaHostAlloc(&wres_compact_host_,size_t(window_capacity_)*2048*sizeof(float),cudaHostAllocDefault));
+        if(bulk_ple_upload_) {
+            const size_t bytes=static_cast<size_t>(window_capacity_)*2048*sizeof(float);
+            bulk_device=static_cast<float*>(alloc_window(bytes));
+            ck(cudaHostAlloc(&wemb_host_bulk_,bytes,cudaHostAllocDefault));
+        }
+        const int slab_rows=slab_prompt_rows_?64:1;
+        const size_t block_stride=row_arena_bytes(strata::core::block_buffers_bytes(g_));
+        const size_t moe_stride=row_arena_bytes(strata::core::moe_buffers_bytes(g_,8));
+        uint8_t* blocks=nullptr;
+        uint8_t* moe_rows=nullptr;
+        for(int t=0;t<window_capacity_;++t) {
+            const int offset=t%slab_rows;
+            if(offset==0) {
+                const int rows=std::min(slab_rows,window_capacity_-t);
+                blocks=static_cast<uint8_t*>(alloc_window(rows*block_stride));
+                moe_rows=static_cast<uint8_t*>(alloc_window(rows*moe_stride));
+            }
+            strata::core::block_buffers_init(g_,blocks+offset*block_stride,wbb_[t]);
+            strata::core::moe_buffers_init(g_,8,moe_rows+offset*moe_stride,wmoe_[t]);
+            wemb_[t]=bulk_device?bulk_device+size_t(t)*2048:static_cast<float*>(alloc_window(2048*4));
+            wparts_[t]=wparts_flat_+size_t(t)*8*2048;
+            if(bulk_device) wemb_host_[t]=wemb_host_bulk_+size_t(t)*2048;
+            else ck(cudaHostAlloc(&wemb_host_[t],2048*4,cudaHostAllocDefault));
+            if(!compact_residual_upload_) ck(cudaHostAlloc(&wres_host_[t],8192*4,cudaHostAllocDefault));
+            wple_[t]=pr_; wple_[t].emb_dev=wemb_[t]; wple_[t].emb_host=wemb_host_[t];
+        }
+        wlogits_=static_cast<float*>(alloc_window((size_t)std::max(1,win_)*vocabulary()*4));
+        if(gr_dense_enabled(window_capacity_)) {
+            gr_dense_gemm_=std::make_unique<strata::prefill::Gemm>();
+            std::string error;
+            if (!gr_dense_gemm_->init_external(stream_,nullptr,0,alloc_window(kGrBlasWorkspace),kGrBlasWorkspace,error))
+                throw std::runtime_error(error);
+            gr_dense_.rows=gr_dense_rows(window_capacity_);
+            gr_dense_.scratch=static_cast<float*>(alloc_window(strata::kernels::gr_dense_floats(gr_dense_.rows)*sizeof(float)));
+            if(const size_t bytes=gr_expanded_up_bytes())
+                gr_dense_.expanded_up=static_cast<float*>(alloc_window(bytes));
+            gr_dense_.context=gr_dense_gemm_.get();
+            gr_dense_.split_injection=std::getenv("STRATA_QWEN4_HC_SPLIT_INJECTION") &&
+                std::strcmp(std::getenv("STRATA_QWEN4_HC_SPLIT_INJECTION"),"1")==0;
+            if(hc_down_mmq_) {
+                gr_dense_.packed_context=this;
+                gr_dense_.packed_down=&hc_mmq_down;
+            }
+            if(hc_up_mmq_) {
+                gr_dense_.packed_context=this;
+                gr_dense_.packed_up=&hc_mmq_up;
+            }
+            gr_dense_.gemm=[](void* context,const float* x,const float* w,float* out,int t,int n,int k) {
+                static_cast<strata::prefill::Gemm*>(context)->f32(x,w,out,t,n,k);
+            };
+            for (auto& bb:wbb_) bb.prompt_gr_dense=&gr_dense_;
+            std::fprintf(stderr,"Qwen4 HC prefill: %d-row FP32 GEMM workspace ready\n",gr_dense_.rows);
+        }
+        if((batch_gdn_ || batch_qsa_) && !(verify_only_workspace_ && lookup_pipeline_)) {
+            const int gdn_rows=std::min(window_capacity_,gdn_prefill_tile_);
+            const uint64_t gdn_bytes=strata::core::gdn_prefill_buffers_bytes(g_,gdn_rows);
+            strata::core::gdn_prefill_buffers_init(g_,gdn_rows,alloc_window(gdn_bytes),gdn_prefill_);
+            const int qsa_rows=qsa_workspace_rows(window_capacity_);
+            const uint64_t qsa_bytes=strata::core::qsa_prefill_buffers_bytes(g_,qsa_rows);
+            if(!strata::core::qsa_prefill_buffers_init(g_,qsa_rows,alloc_window(qsa_bytes),qsa_prefill_,window_capacity_))
+                throw std::runtime_error("Qwen4 QSA prefill host staging allocation failed");
+            if(qsa_out_mmq_enabled(window_capacity_)) {
+                const auto rows=std::min(window_capacity_,qsa_prefill_tile_);
+                qsa_prefill_.gated_tile=static_cast<float*>(alloc_window(size_t(rows)*g_.n_head*g_.head_dim*sizeof(float)));
+                qsa_prefill_.dense_out=&qsa_mmq_out;
+                qsa_prefill_.dense_context=this;
+            }
+            if(qsa_in_mmq_enabled(window_capacity_)) {
+                qsa_prefill_.dense_in=&qsa_mmq_in;
+                qsa_prefill_.dense_context=this;
+            }
+        }
+        if(gdn_mmq_enabled(window_capacity_) || gdn_out_mmq_enabled(window_capacity_)) {
+            const auto rows=std::min(window_capacity_,gdn_prefill_tile_);
+            const auto width=gdn_out_mmq_enabled(window_capacity_)?std::max(g_.n_embd,g_.ssm_value_dim):g_.n_embd;
+            gdn_mmq_q8_=alloc_window(strata::prefill::mmq::q8_bytes(rows,width));
+            gdn_mmq_=std::make_unique<MmqBackend>();
+            if(gdn_mmq_enabled(window_capacity_)) gdn_prefill_.dense_pair=&gdn_mmq_pair;
+            if(gdn_out_mmq_enabled(window_capacity_)) {
+                gdn_prefill_.dense_out=&gdn_mmq_out;
+                if(gdn_norm_q8_) gdn_prefill_.norm_out=&gdn_norm_mmq;
+            }
+            gdn_prefill_.dense_context=this;
+        }
+        if(batch_gdn_ && (qkv_gemm_rows_>0 || ssm_out_gemm_rows_>0)) {
+            // Prompt-only, phase-loaned buffers. release_prompt_window() returns these 96 MiB to
+            // the expert cache before decode begins. qkv and ssm_out reuse the same FP32 staging matrix.
+            qkv_gemm_weight_scratch_=static_cast<float*>(alloc_window(kQkvGemmWeightScratchBytes));
+            qkv_gemm_workspace_=alloc_window(kQkvGemmWorkspaceBytes);
+            qkv_gemm_=std::make_unique<strata::prefill::Gemm>();
+            std::string gemm_error;
+            if(!qkv_gemm_->init_external(stream_,nullptr,0,qkv_gemm_workspace_,kQkvGemmWorkspaceBytes,gemm_error)) {
+                qkv_gemm_.reset();
+                throw std::runtime_error("Qwen4 GDN FP32 SGEMM init failed: "+gemm_error);
+            }
+            std::fprintf(stderr,"Qwen4 GDN FP32 SGEMM experiments: qkv_rows=%d (Q4_K), ssm_out_rows=%d (Q6_K), shared prompt scratch=64 MiB + cuBLAS workspace=32 MiB\n",
+                         qkv_gemm_rows_,ssm_out_gemm_rows_);
+        }
+        wembh_.assign(2048,0.f); wresh_.assign(8192,0.f);
+        if(!lazy_host_parts_) prepare_host_expert_parts();
+        ck(cudaHostAlloc(&wmixed_host_,(size_t)window_capacity_*2048*sizeof(float),cudaHostAllocDefault));
+        ck(cudaHostAlloc(&wids_host_,(size_t)window_capacity_*8*sizeof(int32_t),cudaHostAllocDefault));
+        if(batch_gpu_mmq_ && !verify_only_workspace_) {
+            constexpr int shared_rows=8;
+            shared_q8_1_=alloc_window(strata::kernels::native_q8_1_bytes((int)g_.n_embd,shared_rows));
+            shared_x_bf16_=static_cast<uint16_t*>(alloc_window(static_cast<size_t>(shared_rows)*g_.n_embd*sizeof(uint16_t)));
+            shared_gate_=static_cast<float*>(alloc_window(static_cast<size_t>(shared_prompt_rows())*g_.n_ff*sizeof(float)));
+            shared_up_=static_cast<float*>(alloc_window(static_cast<size_t>(shared_prompt_rows())*g_.n_ff*sizeof(float)));
+            shared_gate_scalar_=static_cast<float*>(alloc_window(static_cast<size_t>(shared_rows)*sizeof(float)));
+            shared_out_=static_cast<float*>(alloc_window(static_cast<size_t>(shared_prompt_rows())*g_.n_embd*sizeof(float)));
+            if((shared_prompt_rows()>8 || qsa_out_mmq_enabled(window_capacity_) ||
+                qsa_in_mmq_enabled(window_capacity_) || hc_up_mmq_) && !gdn_mmq_)
+                gdn_mmq_=std::make_unique<MmqBackend>();
+            const size_t groups=static_cast<size_t>((256+mmq_group_experts_-1)/mmq_group_experts_);
+            const size_t routes=static_cast<size_t>(window_capacity_)*8;
+            size_t max_gu=0,max_down=0;
+            for(int layer=0;layer<40;++layer) {
+                const auto& v=expert_views_[static_cast<size_t>(layer)];
+                max_gu=std::max(max_gu,static_cast<size_t>(v.gate.expert_bytes)*2);
+                max_down=std::max(max_down,static_cast<size_t>(v.down.expert_bytes));
+            }
+            mmq_gu_host_bank_bytes_=static_cast<size_t>(mmq_group_experts_)*max_gu;
+            mmq_down_host_bank_bytes_=static_cast<size_t>(mmq_group_experts_)*max_down;
+            prompt_mmq_=std::make_unique<strata::prefill::mmq::Context>();
+            mmq_x_=static_cast<float*>(alloc_window(static_cast<size_t>(window_capacity_)*2048*4));
+            mmq_gu_out_=static_cast<float*>(alloc_window(routes*1024*4));
+            if(!inplace_mmq_swiglu_) mmq_h_=static_cast<float*>(alloc_window(routes*512*4));
+            route_logits_=static_cast<float*>(alloc_window(static_cast<size_t>(window_capacity_)*g_.n_expert*sizeof(float)));
+            route_ids_=static_cast<int32_t*>(alloc_window(static_cast<size_t>(window_capacity_)*8*sizeof(int32_t)));
+            route_weights_=static_cast<float*>(alloc_window(static_cast<size_t>(window_capacity_)*8*sizeof(float)));
+            if(direct_routes_) {
+                auto* shared=static_cast<float*>(alloc_window(static_cast<size_t>(window_capacity_)*g_.n_embd*sizeof(float)));
+                // Each row keeps its own eight entries. Batched top-k and
+                // per-row fallback now write the same prompt-only buffers.
+                for(int row=0;row<window_capacity_;++row) {
+                    wmoe_[row].ids=route_ids_+static_cast<size_t>(row)*8;
+                    wmoe_[row].weights=route_weights_+static_cast<size_t>(row)*8;
+                    wmoe_[row].shared=shared+static_cast<size_t>(row)*g_.n_embd;
+                }
+            }
+            mmq_gu_weights_=alloc_window(2*mmq_gu_host_bank_bytes_);
+            mmq_down_weights_=alloc_window(2*mmq_down_host_bank_bytes_);
+            const int gu_type=static_cast<int>(expert_views_[0].gate.type);
+            const int down_type=static_cast<int>(expert_views_[0].down.type);
+            mmq_gu_q_=alloc_window(strata::prefill::mmq::q8_bytes(static_cast<int64_t>(routes),2048));
+            if(qsa_merge_q8_ && qsa_prefill_.dense_out && gdn_mmq_) {
+                int device=0;
+                ck(cudaGetDevice(&device));
+                if(MmqBackend::fits_device(14,2048,device)) {
+                    // All input projections have consumed their Q8 rows before
+                    // attention, and the routed experts use this arena later.
+                    qsa_prefill_.packed_tile=mmq_gu_q_;
+                    qsa_prefill_.packed_out=&qsa_packed_out;
+                }
+            }
+            if(reuse_mmq_gu_quant_)
+                mmq_token_gu_q_=alloc_window(strata::prefill::mmq::q8_bytes(window_capacity_,2048));
+            mmq_down_q_=alloc_window(strata::prefill::mmq::q8_bytes(static_cast<int64_t>(routes),512));
+            (void)gu_type; (void)down_type;
+            mmq_route_tokens_=static_cast<int32_t*>(alloc_window(routes*sizeof(int32_t)));
+            mmq_route_dst_=static_cast<int32_t*>(alloc_window(routes*sizeof(int32_t)));
+            mmq_identity_=static_cast<int32_t*>(alloc_window(routes*sizeof(int32_t)));
+            mmq_bounds_=static_cast<int32_t*>(alloc_window(groups*(mmq_group_experts_+1)*sizeof(int32_t)));
+            const unsigned host_flags=mmq_host_write_combined_?cudaHostAllocWriteCombined:cudaHostAllocDefault;
+            ck(cudaHostAlloc(&mmq_gu_host_,mmq_host_banks_*mmq_gu_host_bank_bytes_,host_flags));
+            ck(cudaHostAlloc(&mmq_down_host_,mmq_host_banks_*mmq_down_host_bank_bytes_,host_flags));
+            ck(cudaHostAlloc(&mmq_route_tokens_host_,routes*sizeof(int32_t),cudaHostAllocDefault));
+            ck(cudaHostAlloc(&mmq_route_dst_host_,routes*sizeof(int32_t),cudaHostAllocDefault));
+            ck(cudaHostAlloc(&mmq_bounds_host_,groups*(mmq_group_experts_+1)*sizeof(int32_t),cudaHostAllocDefault));
+            if(!mmq_copy_stream_) ck(cudaStreamCreateWithFlags(&mmq_copy_stream_,cudaStreamNonBlocking));
+            if(overlap_shared_prompt_ && !prompt_routes_ready_)
+                ck(cudaEventCreateWithFlags(&prompt_routes_ready_,cudaEventDisableTiming));
+            for(int bank=0;bank<2;++bank) {
+                if(!mmq_ready_[bank]) ck(cudaEventCreateWithFlags(&mmq_ready_[bank],cudaEventDisableTiming));
+                if(!mmq_consumed_[bank]) ck(cudaEventCreateWithFlags(&mmq_consumed_[bank],cudaEventDisableTiming));
+                if(early_mmq_gu_bank_ && !mmq_gu_consumed_[bank])
+                    ck(cudaEventCreateWithFlags(&mmq_gu_consumed_[bank],cudaEventDisableTiming));
+            }
+            for(int bank=0;bank<mmq_host_banks_;++bank) {
+                if(!mmq_host_free_[bank]) ck(cudaEventCreateWithFlags(&mmq_host_free_[bank],cudaEventDisableTiming));
+            }
+            std::cerr << "Qwen4 prefill experts: GPU MMQ enabled, tile=" << window_capacity_
+                      << ", max experts/group=" << mmq_group_experts_
+                      << ", IQ/K weights remain packed, shared expert rows batched\n";
+        }
+        if(const char* trace=std::getenv("STRATA_QWEN4_WIN_TRACE"); trace && std::string(trace)=="1") {
+            win_trace_=true; trace_state_.resize(state_floats); trace_ple_.resize(9*8192);
+        }
+        if(eager_verify_snapshot(window_capacity_)) ensure_verify_snapshot();
+        const double snapshot_mib=gdn_snap_?30.0*state_floats*4+9.0*8192*4+10.0*(double)qsa_idx_snap_bytes_:0.0;
+        if(profile_ || vram_trace_) std::fprintf(stderr,"Qwen4 prompt workspace: capacity=%d, verify-window=%d, snapshot=%.1f MiB\n",
+            window_capacity_,win_,snapshot_mib/1048576.0);
+        window_allocated_capacity_=window_capacity_;
+        update_prefill_cache_budget(0);
+        trim_prefill_cache_to_budget();
+    }
+    bool prompt_mmq_layer_supported(int layer) const {
+        if(!strata::prefill::mmq::built()) return false;
+        const auto& v=expert_views_[static_cast<size_t>(layer)];
+        if(v.gate.type!=v.up.type || v.gate.expert_bytes!=v.up.expert_bytes) return false;
+        const int gt=static_cast<int>(v.gate.type),dt=static_cast<int>(v.down.type);
+        return strata::prefill::mmq::supported(gt) && strata::prefill::mmq::supported(dt) &&
+               strata::prefill::mmq::fits(gt,1024) && strata::prefill::mmq::fits(dt,2048) &&
+               strata::prefill::mmq::matrix_bytes(gt,512,2048)==v.gate.expert_bytes &&
+               strata::prefill::mmq::matrix_bytes(dt,2048,512)==v.down.expert_bytes;
+    }
+#ifdef _WIN32
+    void restore_working_set() noexcept {
+        if(working_set_changed_) {
+            SetProcessWorkingSetSizeEx(GetCurrentProcess(),old_ws_min_,old_ws_max_,old_ws_flags_);
+            working_set_changed_=false;
+        }
+    }
+    void warm_expert_pages() {
+        const char* setting=std::getenv("STRATA_QWEN4_WARM_EXPERTS");
+        if(setting && std::string(setting)=="0") return;
+        SYSTEM_INFO si{}; GetSystemInfo(&si);
+        const size_t page=si.dwPageSize;
+        if(!page) { std::cerr << "Qwen4: expert warmup skipped (invalid page size)\n"; return; }
+        MEMORYSTATUSEX mem{}; mem.dwLength=sizeof(mem);
+        if(!GlobalMemoryStatusEx(&mem)) { std::cerr << "Qwen4: expert warmup skipped (physical memory query failed)\n"; return; }
+        std::vector<ExpertMemoryRange> ranges;
+        ranges.reserve(128);
+        uint64_t expert_bytes=0;
+        for(int layer=0;layer<40;++layer) {
+            const auto& views=expert_views_[static_cast<size_t>(layer)];
+            const strata::runtime::Qwen4ExpertRoleView* roles[]{&views.gate,&views.up,&views.down};
+            for(const auto* role:roles) {
+                if(!role->all_experts || !role->expert_bytes ||
+                   role->expert_count>std::numeric_limits<uint64_t>::max()/role->expert_bytes) {
+                    std::cerr << "Qwen4: expert warmup skipped (invalid expert range)\n"; return;
+                }
+                const uint64_t bytes=role->expert_count*role->expert_bytes;
+                if(expert_bytes>UINT64_MAX-bytes) {
+                    std::cerr << "Qwen4: expert warmup skipped (expert range overflow)\n"; return;
+                }
+                ranges.push_back({role->all_experts,bytes});
+                expert_bytes+=bytes;
+            }
+        }
+        constexpr uint64_t headroom=8ull<<30;
+        if(mem.ullAvailPhys<expert_bytes+headroom) {
+            std::cerr << "Qwen4: expert warmup skipped (" << expert_bytes/(1ull<<30)
+                      << " GiB of experts needs 8 GiB host-RAM headroom; available "
+                      << mem.ullAvailPhys/(1ull<<30) << " GiB)\n";
+            return;
+        }
+        if(!GetProcessWorkingSetSizeEx(GetCurrentProcess(),&old_ws_min_,&old_ws_max_,&old_ws_flags_)) {
+            std::cerr << "Qwen4: expert warmup skipped (working-set query failed)\n"; return;
+        }
+        const uint64_t requested_max=expert_bytes+(6ull<<30);
+        const SIZE_T new_max=static_cast<SIZE_T>(std::min<uint64_t>(requested_max,mem.ullTotalPhys-(2ull<<30)));
+        if(new_max>=expert_bytes && SetProcessWorkingSetSizeEx(GetCurrentProcess(),old_ws_min_,new_max,old_ws_flags_))
+            working_set_changed_=true;
+        std::cerr << "Qwen4: warming " << expert_bytes/(1ull<<30)
+                  << " GiB of mapped expert pages in host RAM\n";
+        const auto started=std::chrono::steady_clock::now();
+        uint64_t checksum=0;
+        for(const auto& range:ranges) {
+            for(uint64_t offset=0;offset<range.bytes;offset+=page)
+                checksum+=range.data[offset];
+        }
+        const double seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
+        std::cerr << "Qwen4: warmed " << expert_bytes/(1ull<<30) << " GiB of mapped experts in "
+                  << seconds << " s (page checksum " << checksum << "); "
+                  << mem.ullAvailPhys/(1ull<<30) << " GiB RAM was available\n";
+    }
+#else
+    void warm_expert_pages() {}
+#endif
+    void prepare_expert_metadata() {
+        for(int layer=0;layer<(mtp_enabled_?41:40);++layer) {
+            auto& views=expert_views_[static_cast<size_t>(layer)];
+            auto& format=expert_formats_[static_cast<size_t>(layer)];
+            views=qwen4_expert_views(model_,layer);
+            std::string error;
+            if(views.gate.type!=views.up.type ||
+               !strata::kernels::cpu::native_fmt(views.gate.type,views.down.type,2048,512,format,error))
+                throw std::runtime_error("Qwen4 layer " + std::to_string(layer) +
+                                         " has an unsupported expert layout: " + error);
+        }
+    }
+    // Prepare one MTP position and run its layer-40 attention mixer. The MTP
+    // KV/indexer state advances here; the FFN and LM head are optional because
+    // accepted drafts need to advance state but do not need another prediction.
+    void mtp_input(const float* R_prev_dev,int32_t tok,int64_t pos,int half,std::string& error,
+                   const float* prompt_embedding=nullptr) {
+        const auto& t=mtp_layer_->table();
+        if(!prompt_embedding) strata::core::Qwen4Globals::embedding(model_,tok,mtp_embh_.data());
+        const float* embedding=prompt_embedding?prompt_embedding:mtp_embh_.data();
+        if(mtp_gpu_input_) {
+            ck(cudaMemcpyAsync(mtp_gpu_input_,embedding,2048*sizeof(float),cudaMemcpyHostToDevice,stream_));
+            if(!prompt_embedding) ck(cudaStreamSynchronize(stream_));
+            strata::kernels::qwen4_mtp_pack_input(mtp_gpu_input_,mtp_gpu_input_+2048,R_prev_dev,
+                                                   mtp_gpu_input_+4096,mtp_x4_,stream_);
+        } else {
+            // R_prev may have just been published on the nonblocking compute stream.
+            ck(cudaMemcpyAsync(mtp_Rh_.data(),R_prev_dev,8192*4,cudaMemcpyDeviceToHost,stream_));
+            ck(cudaStreamSynchronize(stream_));
+            auto rms=[&](const float* x,const float* w,size_t n,float* out) {
+                double sum=0; for(size_t i=0;i<n;++i) sum+=(double)x[i]*x[i];
+                const float inv=1.0f/std::sqrt(static_cast<float>(sum/static_cast<double>(n))+1e-6f);
+                for(size_t i=0;i<n;++i) out[i]=x[i]*inv*w[i];
+            };
+            rms(embedding,mtp_enorm_host_,2048,mtp_x4h_.data());
+            std::array<float,8192> hn{};
+            rms(mtp_Rh_.data(),mtp_hnorm_host_,8192,hn.data());
+            for(int c=0;c<4;++c) {
+                std::copy_n(mtp_x4h_.data(),2048,mtp_x4h_.data()+c*4096);
+                std::copy_n(hn.data()+c*2048,2048,mtp_x4h_.data()+c*4096+2048);
+            }
+            ck(cudaMemcpyAsync(mtp_x4_,mtp_x4h_.data(),mtp_x4h_.size()*4,cudaMemcpyHostToDevice,stream_));
+        }
+        const auto* eh=t.find("blk.40.nextn.eh_proj.weight");
+        if(!eh || !eh->native_data) throw std::runtime_error("Qwen4 MTP eh_proj is not a native projection");
+        strata::kernels::native_quantize_q8_1(mtp_x4_,mtp_q8_,4096,4,stream_);
+        strata::kernels::native_mmvq(eh->native_type,eh->native_data,mtp_q8_,mtp_block_.R,4096,2048,4,stream_);
+        if(!strata::core::block_layer_pre(t,mtp_geometry(),40,pos,0,gdn_,mtp_qsa_,mtp_qb_,mtp_moe_,8,
+                mtp_block_,stream_,error,nullptr,nullptr,half)) throw std::runtime_error(error);
+    }
+    // One drafter row predicts x_{p+1} from R_{p-1} and x_p.
+    int32_t mtp_step(const float* R_prev_dev,int32_t tok,int64_t pos,std::string& error,bool need_logits=true) {
+        const auto& t=mtp_layer_->table();
+        using Clock=std::chrono::steady_clock;
+        const auto total_begin=mtp_profile_?Clock::now():Clock::time_point{};
+        mtp_input(R_prev_dev,tok,pos,0,error);
+        const auto input_done=mtp_profile_?Clock::now():Clock::time_point{};
+        ck(cudaMemcpyAsync(mtp_mixh_.data(),mtp_block_.mixed,2048*4,cudaMemcpyDeviceToHost,stream_));
+        ck(cudaMemcpyAsync(mtp_ids_.data(),mtp_moe_.ids,8*4,cudaMemcpyDeviceToHost,stream_));
+        ck(cudaStreamSynchronize(stream_));
+        const auto route_done=mtp_profile_?Clock::now():Clock::time_point{};
+        for(int id:mtp_ids_) if(id<0 || id>=256) throw std::runtime_error("Qwen4 MTP router expert out of range");
+        cpu_experts(40,mtp_mixh_.data(),mtp_ids_.data(),mtp_partsh_.data());
+        const auto experts_done=mtp_profile_?Clock::now():Clock::time_point{};
+        if(mtp_profile_) ck(cudaEventRecord(mtp_prof_post_begin_,stream_));
+        ck(cudaMemcpyAsync(mtp_parts_dev_,mtp_partsh_.data(),8*2048*4,cudaMemcpyHostToDevice,stream_));
+        if(!strata::core::block_layer_post(t,mtp_geometry(),40,8,mtp_moe_,mtp_block_,mtp_parts_dev_,stream_,error))
+            throw std::runtime_error(error);
+        if(mtp_profile_) {
+            ck(cudaEventRecord(mtp_prof_post_end_,stream_));
+            ck(cudaEventRecord(mtp_prof_head_begin_,stream_));
+        }
+        if(!strata::core::lm_head(t,mtp_geometry(),mtp_block_,mtp_logits_dev_,stream_,error))
+            throw std::runtime_error(error);
+        if(mtp_profile_) ck(cudaEventRecord(mtp_prof_head_end_,stream_));
+        if(need_logits) {
+            ck(cudaMemcpyAsync(mtp_logitsh_.data(),mtp_logits_dev_,mtp_logitsh_.size()*4,cudaMemcpyDeviceToHost,stream_));
+        } else {
+            strata::kernels::SamplerParams greedy_params{};
+            greedy_params.greedy=true; greedy_params.temperature=0.0f;
+            strata::kernels::sample_tokens(mtp_logits_dev_,1,vocabulary(),nullptr,0,greedy_params,mtp_greedy_dev_,stream_);
+            ck(cudaMemcpyAsync(mtp_greedy_host_,mtp_greedy_dev_,sizeof(int32_t),cudaMemcpyDeviceToHost,stream_));
+        }
+        if(mtp_profile_) ck(cudaEventRecord(mtp_prof_copy_end_,stream_));
+        ck(cudaStreamSynchronize(stream_));
+        const auto head_done=mtp_profile_?Clock::now():Clock::time_point{};
+        int32_t best=0;
+        if(need_logits) {
+            for(int32_t i=1;i<static_cast<int32_t>(mtp_logitsh_.size());++i)
+                if(mtp_logitsh_[static_cast<size_t>(i)]>mtp_logitsh_[static_cast<size_t>(best)]) best=i;
+        } else best=*mtp_greedy_host_;
+        const auto scan_done=mtp_profile_?Clock::now():Clock::time_point{};
+        if(mtp_profile_) {
+            const auto ms=[](Clock::time_point a,Clock::time_point b) {
+                return std::chrono::duration<double,std::milli>(b-a).count();
+            };
+            float post_gpu_ms=0.f,head_gpu_ms=0.f,logits_d2h_ms=0.f;
+            ck(cudaEventElapsedTime(&post_gpu_ms,mtp_prof_post_begin_,mtp_prof_post_end_));
+            ck(cudaEventElapsedTime(&head_gpu_ms,mtp_prof_head_begin_,mtp_prof_head_end_));
+            ck(cudaEventElapsedTime(&logits_d2h_ms,mtp_prof_head_end_,mtp_prof_copy_end_));
+            std::fprintf(stderr,"MTP_PROFILE output=%s input_host=%.3f route_wait_gpu=%.3f cpu_experts=%.3f post_gpu=%.3f lm_head_gpu=%.3f output_d2h=%.3f argmax_cpu=%.3f total=%.3f ms\n",
+                need_logits?"full_logits":"greedy_id",
+                ms(total_begin,input_done),ms(input_done,route_done),ms(route_done,experts_done),
+                post_gpu_ms,head_gpu_ms,logits_d2h_ms,ms(head_done,scan_done),ms(total_begin,scan_done));
+        }
+        ++mtp_pos_;
+        return best;
+    }
+    void mtp_advance(const float* R_prev_dev,int32_t tok,int64_t pos,std::string& error,
+                     const float* prompt_embedding=nullptr) {
+        mtp_input(R_prev_dev,tok,pos,1,error,prompt_embedding);
+        ++mtp_pos_;
+    }
+    void save_mtp_draft_state() {
+        if(!mtp_qsa_snapshot_ || !mtp_R_snapshot_) throw std::logic_error("multi-draft MTP snapshot was not allocated");
+        if(journal_mtp_qsa_) strata::core::qsa_indexer_save(mtp_qsa_,g_,mtp_qsa_snapshot_,stream_);
+        else ck(cudaMemcpyAsync(mtp_qsa_snapshot_,mtp_qsa_mem_,mtp_qsa_bytes_,cudaMemcpyDeviceToDevice,stream_));
+        ck(cudaMemcpyAsync(mtp_R_snapshot_,mtp_block_.R,8192*4,cudaMemcpyDeviceToDevice,stream_));
+        ck(cudaStreamSynchronize(stream_));
+        mtp_pos_snapshot_=mtp_pos_;
+    }
+    void restore_mtp_draft_state() {
+        if(journal_mtp_qsa_) strata::core::qsa_indexer_restore(mtp_qsa_,g_,mtp_qsa_snapshot_,stream_);
+        else ck(cudaMemcpyAsync(mtp_qsa_mem_,mtp_qsa_snapshot_,mtp_qsa_bytes_,cudaMemcpyDeviceToDevice,stream_));
+        ck(cudaMemcpyAsync(mtp_block_.R,mtp_R_snapshot_,8192*4,cudaMemcpyDeviceToDevice,stream_));
+        ck(cudaStreamSynchronize(stream_));
+        mtp_pos_=mtp_pos_snapshot_;
+    }
+    // A geometry whose n_layers stops before the MTP block: `block_layer_pre` uses the index being
+    // outside the trunk to select the full-attention mixer for layer 40.
+    strata::core::ModelGeometry mtp_geometry() const { return g_; }
+    // The drafter uses all eight CPU slots. Target verification marks GPU-resident
+    // slots with -1 so the same row kernel computes only the remaining experts.
+    void cpu_experts(int layer,const float* mixed,const int32_t* ids,float* parts) {
+        const auto& views=expert_views_[static_cast<size_t>(layer)];
+        const auto& fmt=expert_formats_[static_cast<size_t>(layer)];
+        if(act_.size()<static_cast<size_t>(fmt.act_bytes)) act_.resize(fmt.act_bytes);
+        strata::kernels::cpu::native_quant_act(fmt,mixed,act_.data());
+        const bool vector_gu=mtp_avx_experts_ && fmt.gu_act==15 && strata::kernels::cpu::iq256_supported(fmt.gu_type);
+        const bool vector_down=mtp_avx_experts_ && fmt.d_act==15 && strata::kernels::cpu::iq256_supported(fmt.d_type);
+        if(vector_gu && !fast_cpu_) convert_q8k(act_.data(),8,act_q8k_.data(),true);
+        if(fast_cpu_) {
+            if(fmt.gu_act!=15 || fmt.d_act!=15) throw std::runtime_error("fast Qwen4 CPU path requires GGML Q8_K activations");
+            convert_q8k(act_.data(),8,act_q8k_.data());
+        }
+        const int pool=cpu_->threads();
+        const int chunks=std::max(1,pool/std::gcd(8,pool));
+        cpu_->run(8*chunks,[&](int t) {
+            const int i=t/chunks,c=t%chunks;
+            if(ids[i]==-1) return;
+            if(ids[i]<0 || ids[i]>=256) throw std::runtime_error("Qwen4 router expert out of range");
+            const int r0=512*c/chunks,r1=512*(c+1)/chunks;
+            if(fast_cpu_) {
+                const auto dot=sq::dot_fn(views.gate.type);
+                if(!dot) throw std::runtime_error("optimized CPU gate/up kernel missing for Qwen4");
+                const auto* gate=views.gate.expert_data(ids[i]); const auto* up=views.up.expert_data(ids[i]);
+                for(int r=r0;r<r1;++r) {
+                    const float g=dot(gate+size_t(r)*views.gate.row_bytes,act_q8k_.data(),8);
+                    const float u=dot(up+size_t(r)*views.up.row_bytes,act_q8k_.data(),8);
+                    ff_bufs_[i][r]=(g/(1.f+std::exp(-g)))*u;
+                }
+            } else if(vector_gu && strata::kernels::cpu::iq256_gu_separate(fmt.gu_type,
+                      views.gate.expert_data(ids[i]),views.up.expert_data(ids[i]),fmt.gu_row,
+                      static_cast<int>(fmt.n_embd),act_q8k_.data(),ff_bufs_[i].data(),r0,r1)) {
+                // The paired AVX2 pass includes the gate nonlinearity.
+            } else {
+                strata::kernels::cpu::native_gu_rows_mapped(fmt,views.gate.expert_data(ids[i]),
+                    views.up.expert_data(ids[i]),act_.data(),ff_bufs_[i].data(),r0,r1);
+            }
+        });
+        cpu_->run(8,[&](int i) {
+            if(ids[i]==-1) return;
+            if(ids[i]<0 || ids[i]>=256) throw std::runtime_error("Qwen4 router expert out of range");
+            auto& hq=hq_bufs_[i];
+            if(hq.size()<static_cast<size_t>(fmt.h_bytes)) hq.resize(fmt.h_bytes);
+            strata::kernels::cpu::native_quant_h(fmt,ff_bufs_[i].data(),hq.data());
+            if(fast_cpu_ || vector_down) convert_q8k(hq.data(),2,down_q8k_[i].data(),!fast_cpu_);
+        });
+        cpu_->run(8*chunks,[&](int t) {
+            const int i=t/chunks,c=t%chunks;
+            if(ids[i]==-1) return;
+            if(ids[i]<0 || ids[i]>=256) throw std::runtime_error("Qwen4 router expert out of range");
+            const int r0=2048*c/chunks,r1=2048*(c+1)/chunks;
+            if(fast_cpu_) {
+                const auto dot=sq::dot_fn(views.down.type);
+                if(!dot) throw std::runtime_error("optimized CPU down kernel missing for Qwen4");
+                const auto* down=views.down.expert_data(ids[i]);
+                for(int r=r0;r<r1;++r)
+                    parts[i*2048+r]=dot(down+size_t(r)*views.down.row_bytes,down_q8k_[i].data(),2);
+            } else if(vector_down) {
+                const void* activation=down_q8k_[i].data();
+                float* output=parts+i*2048;
+                strata::kernels::cpu::iq256_rows(fmt.d_type,views.down.expert_data(ids[i]),fmt.d_row,
+                    static_cast<int>(fmt.n_ff),&activation,1,&output,r0,r1);
+            } else {
+                strata::kernels::cpu::native_down_rows_mapped(fmt,views.down.expert_data(ids[i]),
+                    hq_bufs_[i].data(),parts+i*2048,r0,r1);
+            }
+        });
+    }
+    void cpu_experts_window(int layer,int first,int T) {
+        if(T<1 || T>kExpertGroupMax) throw std::runtime_error("Qwen4 batched expert group is outside 1..32 rows");
+        const auto& views=expert_views_[static_cast<size_t>(layer)];
+        const auto& fmt=expert_formats_[static_cast<size_t>(layer)];
+        std::array<int,256> expert_to_group{};
+        expert_to_group.fill(-1);
+        int ng=0;
+        for(int t=0;t<T;++t) for(int slot=0;slot<8;++slot) {
+            const int expert=wids_[first+t][slot];
+            if(expert<0 || expert>=256) throw std::runtime_error("Qwen4 router expert out of range");
+            int gi=expert_to_group[static_cast<size_t>(expert)];
+            if(gi<0) {
+                if(ng>=kMaxWindowExperts) throw std::runtime_error("Qwen4 expert tile has too many unique experts");
+                gi=ng++; expert_to_group[static_cast<size_t>(expert)]=gi;
+                auto& g=window_expert_scratch_[static_cast<size_t>(gi)];
+                g.expert=expert; g.count=0;
+            }
+            auto& g=window_expert_scratch_[static_cast<size_t>(gi)];
+            if(g.count>=T) throw std::runtime_error("Qwen4 router returned a duplicate expert in one token");
+            const int n=g.count++;
+            g.token[static_cast<size_t>(n)]=t;
+            g.slot[static_cast<size_t>(n)]=slot;
+        }
+        cpu_->run(T,[&](int t) {
+            strata::kernels::cpu::native_quant_act(fmt,wmixed_[first+t].data(),window_act_[t].data());
+            if(batch_expert_kernel_ && fmt.gu_act==15 && strata::kernels::cpu::iq256_supported(fmt.gu_type))
+                convert_q8k(window_act_[t].data(),8,window_act_q8k_[t].data());
+        });
+        const int pool=cpu_->threads();
+        const int chunks=std::max(1,pool/std::gcd(8,pool));
+        cpu_->run(ng*chunks,[&](int task) {
+            const int gi=task/chunks,c=task%chunks;
+            const auto& g=window_expert_scratch_[static_cast<size_t>(gi)];
+            const int r0=512*c/chunks,r1=512*(c+1)/chunks;
+            const auto* gate=views.gate.expert_data(g.expert);
+            const auto* up=views.up.expert_data(g.expert);
+            // The Qwen3.6 AVX helpers have a fixed eight-column ABI. Reuse each
+            // expert row across up to eight routed tokens, then continue the same
+            // expert group in bounded chunks.
+            for(int j0=0;j0<g.count;j0+=kWinMax) {
+                const int n=std::min(kWinMax,g.count-j0);
+                std::array<const void*,kWinMax> acts{};
+                std::array<float*,kWinMax> out{};
+                std::array<const void*,kWinMax> qacts{};
+                std::array<std::array<float,512>,kWinMax> up_rows{};
+                std::array<float*,kWinMax> up_out{};
+                for(int j=0;j<n;++j) {
+                    const int local=j0+j;
+                    const int token=g.token[static_cast<size_t>(local)];
+                    acts[static_cast<size_t>(j)]=window_act_[static_cast<size_t>(token)].data();
+                    out[static_cast<size_t>(j)]=window_expert_scratch_[static_cast<size_t>(gi)].ff[static_cast<size_t>(local)].data();
+                    qacts[static_cast<size_t>(j)]=window_act_q8k_[static_cast<size_t>(token)].data();
+                    up_out[static_cast<size_t>(j)]=up_rows[static_cast<size_t>(j)].data();
+                }
+                if(batch_expert_kernel_ && fmt.gu_act==15 && strata::kernels::cpu::iq256_supported(fmt.gu_type)) {
+                    // Qwen3.6 AVX consumes sq::Q8K (336 bytes), not GGML Q8_K (292 bytes).
+                    strata::kernels::cpu::iq256_rows(fmt.gu_type,gate,fmt.gu_row,(int)fmt.n_embd,
+                        qacts.data(),n,out.data(),r0,r1);
+                    strata::kernels::cpu::iq256_rows(fmt.gu_type,up,fmt.gu_row,(int)fmt.n_embd,
+                        qacts.data(),n,up_out.data(),r0,r1);
+                    for(int j=0;j<n;++j) for(int r=r0;r<r1;++r) {
+                        const float v=out[static_cast<size_t>(j)][r];
+                        out[static_cast<size_t>(j)][r]=(v/(1.f+std::exp(-v)))*up_rows[static_cast<size_t>(j)][static_cast<size_t>(r)];
+                    }
+                } else {
+                    strata::kernels::cpu::native_gu_rows_mapped_multi(fmt,gate,up,acts.data(),n,out.data(),r0,r1);
+                }
+            }
+        });
+        std::array<int,kMaxWindowExperts*kExpertGroupMax> pair_group{},pair_local{};
+        int pairs=0;
+        for(int gi=0;gi<ng;++gi) {
+            const auto& g=window_expert_scratch_[static_cast<size_t>(gi)];
+            for(int j=0;j<g.count;++j) { pair_group[static_cast<size_t>(pairs)]=gi; pair_local[static_cast<size_t>(pairs)]=j; ++pairs; }
+        }
+        cpu_->run(pairs,[&](int p) {
+            const int gi=pair_group[static_cast<size_t>(p)],j=pair_local[static_cast<size_t>(p)];
+            auto& g=window_expert_scratch_[static_cast<size_t>(gi)];
+            strata::kernels::cpu::native_quant_h(fmt,g.ff[static_cast<size_t>(j)].data(),g.hq[static_cast<size_t>(j)].data());
+            if(batch_expert_kernel_ && fmt.d_act==15 && strata::kernels::cpu::iq256_supported(fmt.d_type))
+                convert_q8k(g.hq[static_cast<size_t>(j)].data(),2,g.hq_q8k[static_cast<size_t>(j)].data());
+        });
+        cpu_->run(ng*chunks,[&](int task) {
+            const int gi=task/chunks,c=task%chunks;
+            const auto& g=window_expert_scratch_[static_cast<size_t>(gi)];
+            const int r0=2048*c/chunks,r1=2048*(c+1)/chunks;
+            const auto* down=views.down.expert_data(g.expert);
+            for(int j0=0;j0<g.count;j0+=kWinMax) {
+                const int n=std::min(kWinMax,g.count-j0);
+                std::array<const void*,kWinMax> hq{},qhq{};
+                std::array<float*,kWinMax> out{};
+                for(int j=0;j<n;++j) {
+                    const int local=j0+j;
+                    hq[static_cast<size_t>(j)]=window_expert_scratch_[static_cast<size_t>(gi)].hq[static_cast<size_t>(local)].data();
+                    qhq[static_cast<size_t>(j)]=window_expert_scratch_[static_cast<size_t>(gi)].hq_q8k[static_cast<size_t>(local)].data();
+                    const int t=g.token[static_cast<size_t>(local)],slot=g.slot[static_cast<size_t>(local)];
+                    out[static_cast<size_t>(j)]=wpartsh_+size_t(first+t)*8*2048+size_t(slot)*2048;
+                }
+                if(batch_expert_kernel_ && fmt.d_act==15 && strata::kernels::cpu::iq256_supported(fmt.d_type)) {
+                    strata::kernels::cpu::iq256_rows(fmt.d_type,down,fmt.d_row,(int)fmt.n_ff,
+                        qhq.data(),n,out.data(),r0,r1);
+                } else if(batch_expert_kernel_ && fmt.d_type==20 && fmt.d_act==8) {
+                    strata::kernels::cpu::iq4nl256_down_rows(down,fmt.d_row,(int)fmt.n_ff,
+                        hq.data(),n,out.data(),r0,r1);
+                } else {
+                    strata::kernels::cpu::native_down_rows_mapped_multi(fmt,down,hq.data(),n,out.data(),r0,r1);
+                }
+            }
+        });
+    }
+    // Qwen3.6's fast prompt path groups all routed rows of a layer by expert and
+    // issues one packed MMQ product for up to sixteen experts at once. Qwen4 keeps
+    // its causal GDN/QSA mixer order, then uses the same layer-wide grouping for
+    // the independent routed FFN rows. Weights stay in their GGUF quantization.
+    void shared_expert_prompt_window(const strata::core::WeightTable& tables,int layer,int first,int T) {
+        using namespace strata::core;
+        using namespace strata::kernels;
+        const int n_embd=(int)g_.n_embd,n_ff=(int)g_.n_ff;
+        LayerView view(tables,layer);
+        const WeightRef* ginp=view.get("ffn_gate_inp_shexp.weight");
+        const WeightRef* gate=view.get("ffn_gate_shexp.weight");
+        const WeightRef* up=view.get("ffn_up_shexp.weight");
+        const WeightRef* down=view.get("ffn_down_shexp.weight");
+        if(!ginp || !gate || !up || !down) throw std::runtime_error(view.name("shared expert weights")+" are missing");
+        if(ginp->kind!=WeightKind::Bf16InF32 || !ginp->data)
+            throw std::runtime_error(view.name("ffn_gate_inp_shexp.weight")+" is not resident BF16");
+        const bool can_batch=gate->native_data && up->native_data && down->native_data &&
+            native_mmvq_supported(gate->native_type) && native_mmvq_supported(up->native_type) &&
+            native_mmvq_supported(down->native_type);
+        if(!can_batch) {
+            for(int t=0;t<T;++t) {
+                std::string error;
+                if(!moe_shared(tables,g_,layer,wmoe_[static_cast<size_t>(first+t)],
+                        mmq_x_+static_cast<size_t>(t)*n_embd,stream_,error))
+                    throw std::runtime_error(error);
+            }
+            return;
+        }
+        NativeSharedWeights nw{};
+        nw.gate_type=gate->native_type; nw.gate_data=gate->native_data;
+        nw.up_type=up->native_type; nw.up_data=up->native_data;
+        nw.down_type=down->native_type; nw.down_data=down->native_data;
+        nw.q8_1=shared_q8_1_;
+        bool use_mmq=false;
+        int device=0;
+        if(T>=32 && shared_prompt_rows()>8) {
+            ck(cudaGetDevice(&device));
+            use_mmq=MmqBackend::fits_device(gate->native_type,n_ff,device) &&
+                MmqBackend::fits_device(up->native_type,n_ff,device) &&
+                MmqBackend::fits_device(down->native_type,n_embd,device);
+        }
+        if(use_mmq && !shared_mmq_logged_) {
+            std::fprintf(stderr,"Qwen4 shared expert prefill: packed MMQ (%d/%d/%d)\n",
+                         gate->native_type,up->native_type,down->native_type);
+            shared_mmq_logged_=true;
+        }
+        const int batch_max=use_mmq?shared_prompt_rows():8;
+        const char* fuse_setting=std::getenv("STRATA_QWEN4_SHARED_FUSED_GU");
+        const char* reuse_setting=std::getenv("STRATA_QWEN4_SHARED_REUSE_QUANT");
+        const bool reuse_quant=reuse_setting && std::strcmp(reuse_setting,"1")==0 &&
+            gate->native_type==up->native_type;
+        const bool fuse_gate_up=use_mmq && fuse_setting && std::strcmp(fuse_setting,"1")==0 &&
+            gate->native_type==up->native_type && 2*n_ff<=n_embd &&
+            MmqBackend::fits_device(gate->native_type,2*n_ff,device) &&
+            reinterpret_cast<uintptr_t>(up->native_data)==reinterpret_cast<uintptr_t>(gate->native_data)+
+                strata::prefill::mmq::matrix_bytes(gate->native_type,n_ff,n_embd);
+        if(fuse_gate_up && !shared_fused_gu_logged_) {
+            std::fprintf(stderr,"Qwen4 shared expert prefill: fused gate/up MMQ\n");
+            shared_fused_gu_logged_=true;
+        }
+        for(int offset=0;offset<T;offset+=batch_max) {
+            const int count=std::min(batch_max,T-offset);
+            const float* x=mmq_x_+static_cast<size_t>(offset)*n_embd;
+            float* shared_result=direct_routes_?wmoe_[static_cast<size_t>(first+offset)].shared:shared_out_;
+            if(use_mmq) {
+                namespace mmq=strata::prefill::mmq;
+                // Routed projections and this branch share the activation arena
+                // in compute-stream order. The expert copy stream never uses it.
+                const auto product=[&](const WeightRef& weight,float* output,int width,int rows) {
+                    gdn_mmq_->run({weight.native_data,weight.native_type,rows,width,0,1,mmq_gu_q_,
+                                   nullptr,nullptr,count,count,count,output,rows},stream_);
+                };
+                mmq::quantize(x,nullptr,mmq_gu_q_,gate->native_type,n_embd,n_embd,count,stream_);
+                bool down_packed=false;
+                if(fuse_gate_up) {
+                    product(*gate,shared_out_,n_embd,2*n_ff);
+                    // The input projection is done with mmq_gu_q_. Reuse it
+                    // immediately for the gated down input on the same stream.
+                    down_packed=shared_swiglu_q8_ && n_ff==512 &&
+                        MmqBackend::quantize_swiglu_512(shared_out_,mmq_gu_q_,down->native_type,count,stream_);
+                    if(!down_packed) mmq::swiglu(shared_out_,shared_gate_,count,n_ff,false,stream_);
+                    else if(!shared_swiglu_logged_) {
+                        std::fprintf(stderr,"Qwen4 shared expert: SwiGLU directly to Q8 (%d rows)\n",count);
+                        shared_swiglu_logged_=true;
+                    }
+                } else {
+                    product(*gate,shared_gate_,n_embd,n_ff);
+                    if(!reuse_quant)
+                        mmq::quantize(x,nullptr,mmq_gu_q_,up->native_type,n_embd,n_embd,count,stream_);
+                    product(*up,shared_up_,n_embd,n_ff);
+                    shared_expert_activate(shared_gate_,shared_up_,count*n_ff,stream_);
+                }
+                if(!down_packed)
+                    mmq::quantize(shared_gate_,nullptr,mmq_gu_q_,down->native_type,n_ff,n_ff,count,stream_);
+                product(*down,shared_result,n_ff,n_embd);
+                const bool scaled=shared_scale_tile_ && n_embd==2048 &&
+                    qwen4_shared_scale_tile(count,x,static_cast<const uint16_t*>(ginp->data),shared_result,stream_);
+                if(scaled && !shared_scale_logged_) {
+                    std::fprintf(stderr,"Qwen4 shared gate: fused BF16 conversion, dot and scale (%d rows)\n",count);
+                    shared_scale_logged_=true;
+                }
+                for(int row=0;!scaled && row<count;row+=8) {
+                    const int group=std::min(8,count-row);
+                    const float* group_x=x+static_cast<size_t>(row)*n_embd;
+                    f32_to_bf16_bulk(group_x,shared_x_bf16_,static_cast<int64_t>(group)*n_embd,stream_);
+                    shared_expert_scale(group,group_x,shared_x_bf16_,(const uint16_t*)ginp->data,
+                        shared_gate_scalar_,shared_result+static_cast<size_t>(row)*n_embd,n_embd,stream_);
+                }
+            } else {
+                f32_to_bf16_bulk(x,shared_x_bf16_,static_cast<int64_t>(count)*n_embd,stream_);
+                shared_expert_multi(count,x,shared_x_bf16_,nw,(const uint16_t*)ginp->data,
+                    shared_gate_,shared_up_,shared_gate_scalar_,shared_result,n_embd,n_ff,stream_);
+            }
+            for(int t=0;!direct_routes_ && t<count;++t)
+                ck(cudaMemcpyAsync(wmoe_[static_cast<size_t>(first+offset+t)].shared,
+                    shared_out_+static_cast<size_t>(t)*n_embd,static_cast<size_t>(n_embd)*sizeof(float),
+                    cudaMemcpyDeviceToDevice,stream_));
+        }
+    }
+    bool batched_ffn_route_window(const strata::core::WeightTable& tables,int layer,int T,bool& mmq_x_preloaded) {
+        using namespace strata::core;
+        using namespace strata::kernels;
+        mmq_x_preloaded=false;
+        const strata::kernels::GrShapes shapes{g_.n_embd,g_.hc,g_.hc_lr};
+        if(!batch_gr_read_ || T<2 || !strata::kernels::gr_read_multi_supported(shapes,std::min(T,gr_read_rows_))) return false;
+        LayerView view(tables,layer);
+        const WeightRef* router=view.get("ffn_gate_inp.weight");
+        const WeightRef* norm=view.get("hc_ffn_norm.weight");
+        const WeightRef* down=view.get("hc_ffn_down.weight");
+        const WeightRef* up=view.get("hc_ffn_up.weight");
+        const WeightRef* inject=view.get("hc_ffn_inject.weight");
+        if(!router || !norm || !down || !up || !inject || norm->kind!=WeightKind::F32 ||
+           down->kind!=WeightKind::Bf16InF32 || up->kind!=WeightKind::Bf16InF32 ||
+           inject->kind!=WeightKind::Bf16InF32) return false;
+        const bool route_multi=batch_router_ && router->kind==WeightKind::Bf16InF32 &&
+            router->ne0==g_.n_embd && router->ne1==g_.n_expert && router->data &&
+            route_logits_ && route_ids_ && route_weights_ && mmq_x_;
+        if(!prefill_gr_batch_logged_) {
+            std::cerr << "Qwen4 prefill FFN: geometry-matched GR reads batched in up to " << gr_read_rows_ << " rows"
+                      << (batch_router_ ? "; router multi-row requested" : "") << "\n";
+            prefill_gr_batch_logged_=true;
+        }
+        const bool dense=gr_dense_.scratch && T>=32;
+        const char* router_setting=std::getenv("STRATA_QWEN4_ROUTER_GEMM");
+        const bool dense_router=dense && route_multi && router_setting && std::strcmp(router_setting,"1")==0;
+        const int tile=dense ? gr_dense_.rows : gr_read_rows_;
+        const int chunks=(T+tile-1)/tile;
+        const int chunk_base=T/chunks,chunk_extra=T%chunks;
+        int first=0;
+        for(int chunk=0;chunk<chunks;++chunk) {
+            const int count=chunk_base+(chunk<chunk_extra?1:0);
+            const int chunk_first=first;
+            first+=count;
+            if(!dense && !gr_read_multi_supported(shapes,count)) return false;
+            std::array<GrReadMultiArgs,kGrDenseMaxRows> args{};
+            for(int t=0;t<count;++t) {
+                const auto& bb=wbb_[static_cast<size_t>(chunk_first+t)];
+                auto& a=args[static_cast<size_t>(t)];
+                // block_layer_post consumes bb.inject for the FFN GR write. inject2 is reserved
+                // for the fused Qwen3.6 GR path, which is not used by Qwen4's 2048/4/256 geometry.
+                a.R=bb.R; a.ws=bb.gr; a.mixed=bb.mixed; a.inject=bb.inject;
+                if(win_trace_) trace_ple(layer,"win",wtok_[chunk_first+t],wple_[chunk_first+t],bb.R,"before");
+            }
+            if (dense) gr_read_dense_prefill(args.data(),count,static_cast<const float*>(norm->data),
+                static_cast<const uint16_t*>(down->data),static_cast<const uint16_t*>(up->data),
+                static_cast<const uint16_t*>(inject->data),gr_dense_,stream_,
+                dense_router?mmq_x_+static_cast<size_t>(chunk_first)*g_.n_embd:nullptr,
+                up->native_type==12?up->native_data:nullptr,down->native_type==8?down->native_data:nullptr);
+            else strata::kernels::gr_read_multi(args.data(),count,static_cast<const float*>(norm->data),
+                static_cast<const uint16_t*>(down->data),static_cast<const uint16_t*>(up->data),
+                static_cast<const uint16_t*>(inject->data),1e-6f,shapes,stream_);
+            for(int t=0;t<count;++t) {
+                const int row=chunk_first+t;
+                if(layer==1 && win_trace_) trace_ple(layer,"win",wtok_[row],wple_[row],wbb_[row].R,"after");
+            }
+            if(route_multi) {
+                for(int t=0;!dense_router && t<count;++t) {
+                    const int row=chunk_first+t;
+                    ck(cudaMemcpyAsync(mmq_x_+static_cast<size_t>(row)*g_.n_embd,wbb_[static_cast<size_t>(row)].mixed,
+                        static_cast<size_t>(g_.n_embd)*sizeof(float),cudaMemcpyDeviceToDevice,stream_));
+                }
+            } else {
+            for(int t=0;t<count;++t) {
+                const int row=chunk_first+t;
+                std::string error;
+                if(!moe_route(tables,g_,layer,8,wmoe_[static_cast<size_t>(row)],wbb_[static_cast<size_t>(row)].mixed,
+                              stream_,error)) throw std::runtime_error(error);
+                if(!batch_shared_expert_ && layer_shared_early() &&
+                   !moe_shared(tables,g_,layer,wmoe_[static_cast<size_t>(row)],wbb_[static_cast<size_t>(row)].mixed,
+                              stream_,error)) throw std::runtime_error(error);
+                ck(cudaMemcpyAsync(wids_host_+static_cast<size_t>(row)*8,wmoe_[static_cast<size_t>(row)].ids,
+                                   8*sizeof(int32_t),cudaMemcpyDeviceToHost,stream_));
+                if(win_trace_) ck(cudaMemcpyAsync(wmixed_host_+static_cast<size_t>(row)*g_.n_embd,
+                                   wbb_[static_cast<size_t>(row)].mixed,static_cast<size_t>(g_.n_embd)*sizeof(float),
+                                   cudaMemcpyDeviceToHost,stream_));
+            }
+            }
+        }
+        if(route_multi) {
+            if(dense_router) {
+                if(!dense_router_logged_) {
+                    std::fprintf(stderr,"Qwen4 prefill router: FP32 GEMM with direct HC output (%d rows)\n",T);
+                    dense_router_logged_=true;
+                }
+                gr_route_dense_prefill(mmq_x_,static_cast<const uint16_t*>(router->data),route_logits_,
+                    T,g_.n_embd,g_.n_expert,gr_dense_,stream_);
+            } else bf16_gemv_fp32_mmvf_multi(mmq_x_,g_.n_embd,static_cast<const uint16_t*>(router->data),
+                route_logits_,g_.n_expert,g_.n_embd,g_.n_expert,T,stream_);
+            router_top10(route_logits_,T,static_cast<int>(g_.n_expert),8,route_ids_,route_weights_,stream_);
+            for(int row=0;row<T;++row) {
+                if(!direct_routes_) {
+                    ck(cudaMemcpyAsync(wmoe_[static_cast<size_t>(row)].ids,route_ids_+static_cast<size_t>(row)*8,
+                    8*sizeof(int32_t),cudaMemcpyDeviceToDevice,stream_));
+                    ck(cudaMemcpyAsync(wmoe_[static_cast<size_t>(row)].weights,route_weights_+static_cast<size_t>(row)*8,
+                    8*sizeof(float),cudaMemcpyDeviceToDevice,stream_));
+                }
+                if(!batch_shared_expert_ && layer_shared_early()) {
+                    std::string error;
+                    if(!moe_shared(tables,g_,layer,wmoe_[static_cast<size_t>(row)],wbb_[static_cast<size_t>(row)].mixed,
+                                   stream_,error)) throw std::runtime_error(error);
+                }
+                if(win_trace_) ck(cudaMemcpyAsync(wmixed_host_+static_cast<size_t>(row)*g_.n_embd,
+                    wbb_[static_cast<size_t>(row)].mixed,static_cast<size_t>(g_.n_embd)*sizeof(float),
+                    cudaMemcpyDeviceToHost,stream_));
+            }
+            ck(cudaMemcpyAsync(wids_host_,route_ids_,static_cast<size_t>(T)*8*sizeof(int32_t),
+                               cudaMemcpyDeviceToHost,stream_));
+            mmq_x_preloaded=true;
+        }
+        return true;
+    }
+    void gpu_mmq_experts_window(const strata::core::WeightTable& tables,int layer,int first,int T,bool x_preloaded=false,bool shared_queued=false) {
+        const int group_max=mmq_group_experts_;
+        constexpr int group_count_max=256/8;
+        if(!prompt_mmq_ || !mmq_copy_stream_ || T<1 || first<0 || first+T>window_capacity_)
+            throw std::logic_error("Qwen4 GPU MMQ prompt workspace is unavailable");
+        const auto& views=expert_views_[static_cast<size_t>(layer)];
+        const int gu_type=static_cast<int>(views.gate.type),down_type=static_cast<int>(views.down.type);
+        if(views.gate.type!=views.up.type) throw std::runtime_error("Qwen4 MMQ requires matching gate/up quantization");
+        const bool detail=prefill_profile_detail_;
+        const auto host_total_start=detail?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+        double route_plan_ms=0.0,host_pack_ms=0.0,bank_wait_ms=0.0;
+        const int route_count=T*8;
+        std::array<int,257> count{};
+        for(int t=0;t<T;++t) for(int slot=0;slot<8;++slot) {
+            const int e=wids_[static_cast<size_t>(first+t)][static_cast<size_t>(slot)];
+            if(e<0 || e>=256) throw std::runtime_error("Qwen4 router expert out of range");
+            ++count[static_cast<size_t>(e+1)];
+        }
+        std::array<int,256> active{};
+        int nactive=0;
+        for(int e=0;e<256;++e) if(count[e+1]) active[nactive++]=e;
+        if(seed_decode_cache_) {
+            auto& tally=prompt_route_counts_[layer];
+            if(seed_recent_rows_>0) {
+                // Keep recent tiles relevant when a prompt crosses a workspace boundary.
+                // Cap the history and age it by the number of newly arrived rows.
+                const int keep=std::max(0,seed_recent_rows_-T);
+                for(auto& n:tally) n=n*keep/seed_recent_rows_;
+                for(int t=std::max(0,T-seed_recent_rows_);t<T;++t)
+                    for(int id:wids_[first+t]) ++tally[id];
+            } else for(int e=0;e<256;++e) tally[e]+=count[e+1];
+        }
+        const char* order=std::getenv("STRATA_QWEN4_MMQ_BALANCED_GROUPS");
+        if(order && (std::strcmp(order,"1")==0 || std::strcmp(order,"2")==0)) {
+            const bool ascending=std::strcmp(order,"2")==0;
+            // MMQ grids are sized by the busiest expert in each group.
+            // Group similar row counts so fewer CTAs exit without work.
+            std::stable_sort(active.begin(),active.begin()+nactive,[&](int a,int b) {
+                return ascending?count[a+1]<count[b+1]:count[a+1]>count[b+1];
+            });
+        } else if(order && (std::strcmp(order,"bucket16")==0 || std::strcmp(order,"bucket32")==0)) {
+            // Experts with the same number of column tiles can retain GGUF order.
+            // This increases host pack locality while keeping the MMQ grid compact.
+            const int tile=std::strcmp(order,"bucket16")==0?16:32;
+            std::stable_sort(active.begin(),active.begin()+nactive,[&](int a,int b) {
+                return (count[a+1]-1)/tile < (count[b+1]-1)/tile;
+            });
+        }
+        std::array<bool,32> predicted{};
+        if(staged_prefix_) {
+            int matched=0;
+            for(int q=0;q<std::min(staged_prefix_,nactive);++q) {
+                auto it=std::find(active.begin(),active.begin()+nactive,likely_experts_[layer][q]);
+                if(it!=active.begin()+nactive) {
+                    std::iter_swap(it,active.begin()+q);
+                    predicted[q]=true;
+                    ++matched;
+                }
+            }
+            std::fprintf(stderr,"Qwen4 lookahead layer=%d reused=%d/%d\n",layer,matched,staged_prefix_);
+            // Unmatched slots must be overwritten before this group runs.
+            ck(cudaEventSynchronize(mmq_host_free_[0]));
+        }
+        std::array<int,256> starts{};
+        int route_offset=0;
+        for(int i=0;i<nactive;++i) {
+            const int expert=active[i];
+            starts[expert]=route_offset;
+            route_offset+=count[expert+1];
+        }
+        std::array<int,256> cursor{};
+        cursor=starts;
+        for(int t=0;t<T;++t) for(int slot=0;slot<8;++slot) {
+            const int e=wids_[static_cast<size_t>(first+t)][static_cast<size_t>(slot)];
+            const size_t row=static_cast<size_t>(cursor[static_cast<size_t>(e)]++);
+            mmq_route_tokens_host_[row]=t;
+            mmq_route_dst_host_[row]=(first+t)*8+slot;
+        }
+        struct Group { int first_expert=0,n=0,first_route=0,rows=0,max_rows=0; };
+        int cross_tile_reuse=0;
+        for(int q=0;q<nactive;++q) {
+            const int e=active[static_cast<size_t>(q)];
+            auto& seen=prefill_seen_experts_[static_cast<size_t>(layer)][static_cast<size_t>(e)];
+            if(seen) ++cross_tile_reuse;
+            seen=1;
+        }
+        const int ngroups=(nactive+group_max-1)/group_max;
+        if(ngroups>group_count_max || !ngroups) throw std::runtime_error("Qwen4 MMQ route grouping is invalid");
+        std::array<Group,group_count_max> groups{};
+        std::fill_n(mmq_bounds_host_,static_cast<size_t>(ngroups)*(group_max+1),0);
+        for(int g=0;g<ngroups;++g) {
+            const int j0=g*group_max,j1=std::min(nactive,j0+group_max);
+            auto& group=groups[static_cast<size_t>(g)];
+            group.first_expert=j0; group.n=j1-j0;
+            group.first_route=starts[active[j0]];
+            const int last_expert=active[j1-1];
+            const int last_route=starts[last_expert]+count[last_expert+1];
+            group.rows=last_route-group.first_route;
+            int max_rows=0;
+            int* bounds=mmq_bounds_host_+static_cast<size_t>(g)*(group_max+1);
+            for(int q=0;q<group.n;++q) {
+                const int e=active[static_cast<size_t>(j0+q)];
+                const int lo=starts[e],hi=lo+count[e+1];
+                bounds[q]=lo-group.first_route;
+                max_rows=std::max(max_rows,hi-lo);
+            }
+            bounds[group.n]=group.rows;
+            group.max_rows=max_rows;
+        }
+        if(detail) route_plan_ms=std::chrono::duration<double,std::milli>(
+            std::chrono::steady_clock::now()-host_total_start).count();
+        ck(cudaMemcpyAsync(mmq_route_tokens_,mmq_route_tokens_host_,static_cast<size_t>(route_count)*sizeof(int32_t),
+                           cudaMemcpyHostToDevice,stream_));
+        ck(cudaMemcpyAsync(mmq_route_dst_,mmq_route_dst_host_,static_cast<size_t>(route_count)*sizeof(int32_t),
+                           cudaMemcpyHostToDevice,stream_));
+        ck(cudaMemcpyAsync(mmq_bounds_,mmq_bounds_host_,static_cast<size_t>(ngroups)*(group_max+1)*sizeof(int32_t),
+                           cudaMemcpyHostToDevice,stream_));
+        strata::prefill::mmq::iota(mmq_identity_,route_count,stream_);
+        if(!x_preloaded) for(int t=0;t<T;++t)
+            ck(cudaMemcpyAsync(mmq_x_+static_cast<size_t>(t)*2048,wbb_[static_cast<size_t>(first+t)].mixed,
+                               2048*sizeof(float),cudaMemcpyDeviceToDevice,stream_));
+        if(!shared_queued && batch_shared_expert_ && strata::core::layer_shared_early()) shared_expert_prompt_window(tables,layer,first,T);
+
+        const size_t gu_half=static_cast<size_t>(views.gate.expert_bytes);
+        const size_t gu_stride=2*gu_half;
+        const size_t down_stride=static_cast<size_t>(views.down.expert_bytes);
+        const char* pack_setting=std::getenv("STRATA_QWEN4_PARALLEL_MMQ_PACK");
+        const bool parallel_pack=pack_setting && std::strcmp(pack_setting,"1")==0;
+        const char* quantize_setting=std::getenv("STRATA_QWEN4_MMQ_EARLY_QUANTIZE");
+        const bool early_quantize=parallel_pack || (quantize_setting && std::strcmp(quantize_setting,"1")==0);
+        constexpr int gu_width=2048;
+        constexpr int mmq_block_width=128;
+        constexpr int gu_blocks=gu_width/mmq_block_width;
+        const int block_bytes=mmq_token_gu_q_?static_cast<int>((
+            strata::prefill::mmq::q8_bytes(2,gu_width)-strata::prefill::mmq::q8_bytes(1,gu_width))/gu_blocks):0;
+        if(mmq_token_gu_q_)
+            strata::prefill::mmq::quantize(mmq_x_,nullptr,mmq_token_gu_q_,gu_type,gu_width,gu_width,T,stream_);
+        const auto quantize_group=[&](const Group& group) {
+            const int32_t* ids=mmq_route_tokens_+group.first_route;
+            if(mmq_token_gu_q_)
+                strata::kernels::qwen4_gather_mmq_activation(mmq_token_gu_q_,mmq_gu_q_,ids,
+                    T,group.rows,gu_blocks,block_bytes,stream_);
+            else
+                strata::prefill::mmq::quantize(mmq_x_,ids,mmq_gu_q_,gu_type,gu_width,gu_width,group.rows,stream_);
+        };
+        size_t host_upload_bytes=0,cache_copy_bytes=0;
+        const size_t host_gu_bank=mmq_gu_host_bank_bytes_,host_down_bank=mmq_down_host_bank_bytes_;
+        auto* gu_device=static_cast<uint8_t*>(mmq_gu_weights_);
+        auto* down_device=static_cast<uint8_t*>(mmq_down_weights_);
+        for(int g=0;g<ngroups;++g) {
+            const Group& group=groups[static_cast<size_t>(g)];
+            const int bank=g&1;
+            const int host_bank=g%mmq_host_banks_;
+            // Activations do not depend on the staged weights. Queue this
+            // before waiting for the host bank so the two streams can overlap.
+            if(early_quantize) quantize_group(group);
+            if(g>=2) {
+                const auto wait_start=detail?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+                if(g>=mmq_host_banks_) ck(cudaEventSynchronize(mmq_host_free_[host_bank]));
+                ck(cudaStreamWaitEvent(mmq_copy_stream_,early_mmq_gu_bank_?mmq_gu_consumed_[bank]:mmq_consumed_[bank],0));
+                if(detail) bank_wait_ms+=std::chrono::duration<double,std::milli>(
+                    std::chrono::steady_clock::now()-wait_start).count();
+            }
+            uint8_t* host_gu=mmq_gu_host_+static_cast<size_t>(host_bank)*host_gu_bank;
+            uint8_t* host_down=mmq_down_host_+static_cast<size_t>(host_bank)*host_down_bank;
+            uint8_t* bank_gu=gu_device+static_cast<size_t>(bank)*host_gu_bank;
+            uint8_t* bank_down=down_device+static_cast<size_t>(bank)*host_down_bank;
+            // Native Qwen4 stages packed weights itself; the generic gather
+            // kernel's smaller pointer-array limit does not apply here.
+            std::array<CacheEntry*,kPromptMmqMaxExperts> cached{};
+            std::array<int,kPromptMmqMaxExperts> misses{};
+            int miss_count=0;
+            const auto pack_start=detail?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+            for(int q=0;q<group.n;++q) {
+                const int e=active[static_cast<size_t>(group.first_expert+q)];
+                if(g==0 && q<staged_prefix_ && predicted[q]) continue;
+                cached[static_cast<size_t>(q)]=lookup(layer,e);
+                if(cached[static_cast<size_t>(q)]) {
+                    cache_copy_bytes+=gu_stride+down_stride;
+                    continue;
+                }
+                host_upload_bytes+=gu_stride+down_stride;
+                misses[miss_count++]=q;
+            }
+            const auto pack_one=[&](int q) {
+                const int e=active[static_cast<size_t>(group.first_expert+q)];
+                if(packed_host_gu_[layer]) {
+                    std::memcpy(host_gu+size_t(q)*gu_stride,packed_host_gu_[layer].get()+size_t(e)*gu_stride,gu_stride);
+                } else {
+                    std::memcpy(host_gu+static_cast<size_t>(q)*gu_stride,views.gate.expert_data(e),gu_half);
+                    std::memcpy(host_gu+static_cast<size_t>(q)*gu_stride+gu_half,views.up.expert_data(e),gu_half);
+                }
+                std::memcpy(host_down+static_cast<size_t>(q)*down_stride,views.down.expert_data(e),down_stride);
+            };
+            if(parallel_pack && miss_count>=4 && cpu_->threads()>1) {
+                const int workers=std::min({mmq_pack_workers_,cpu_->threads(),miss_count});
+                cpu_->run(workers,[&](int worker) {
+                    const int begin=miss_count*worker/workers;
+                    const int end=miss_count*(worker+1)/workers;
+                    if(pack_by_matrix_ && !packed_host_gu_[layer]) {
+                        // Finish one source tensor before moving to the
+                        // next. Limit concurrent reads to one GGUF range.
+                        for(int part=0;part<3;++part) {
+                            for(int i=begin;i<end;++i) {
+                                const int q=misses[i];
+                                const int e=active[static_cast<size_t>(group.first_expert+q)];
+                                if(part==2)
+                                    std::memcpy(host_down+size_t(q)*down_stride,views.down.expert_data(e),down_stride);
+                                else
+                                    std::memcpy(host_gu+size_t(q)*gu_stride+part*gu_half,
+                                        part?views.up.expert_data(e):views.gate.expert_data(e),gu_half);
+                            }
+                        }
+                    } else {
+                        for(int i=begin;i<end;++i) pack_one(misses[i]);
+                    }
+                });
+            } else {
+                for(int i=0;i<miss_count;++i) pack_one(misses[i]);
+            }
+            if(detail) host_pack_ms+=std::chrono::duration<double,std::milli>(
+                std::chrono::steady_clock::now()-pack_start).count();
+            const auto upload_group=[&](bool gate_up,bool down_weights) {
+              for(int q=0;q<group.n;) {
+                if(g==0 && q<staged_prefix_ && predicted[q]) { ++q; continue; }
+                if(cached[static_cast<size_t>(q)]) {
+                    const auto layout=strata::kernels::native_expert_layout(views.gate.type,views.down.type,2048,512);
+                    const auto* src=static_cast<const uint8_t*>(cached[static_cast<size_t>(q)]->device);
+                    if(gate_up) {
+                        ck(cudaMemcpyAsync(bank_gu+static_cast<size_t>(q)*gu_stride,src,gu_half,cudaMemcpyDeviceToDevice,mmq_copy_stream_));
+                        ck(cudaMemcpyAsync(bank_gu+static_cast<size_t>(q)*gu_stride+gu_half,src+layout.up_off,gu_half,cudaMemcpyDeviceToDevice,mmq_copy_stream_));
+                    }
+                    if(down_weights) ck(cudaMemcpyAsync(bank_down+static_cast<size_t>(q)*down_stride,src+layout.down_off,down_stride,cudaMemcpyDeviceToDevice,mmq_copy_stream_));
+                    ++q;
+                    continue;
+                }
+                const int start=q;
+                while(q<group.n && !cached[static_cast<size_t>(q)] &&
+                      !(g==0 && q<staged_prefix_ && predicted[q])) ++q;
+                const size_t n=static_cast<size_t>(q-start);
+                if(gate_up) ck(cudaMemcpyAsync(bank_gu+static_cast<size_t>(start)*gu_stride,
+                    host_gu+static_cast<size_t>(start)*gu_stride,n*gu_stride,cudaMemcpyHostToDevice,mmq_copy_stream_));
+                if(down_weights) ck(cudaMemcpyAsync(bank_down+static_cast<size_t>(start)*down_stride,
+                    host_down+static_cast<size_t>(start)*down_stride,n*down_stride,cudaMemcpyHostToDevice,mmq_copy_stream_));
+              }
+            };
+            upload_group(true,!split_mmq_transfer_);
+            ck(cudaEventRecord(mmq_ready_[bank],mmq_copy_stream_));
+            if(split_mmq_transfer_) {
+                if(early_mmq_gu_bank_ && g>=2) ck(cudaStreamWaitEvent(mmq_copy_stream_,mmq_consumed_[bank],0));
+                upload_group(false,true);
+            }
+            ck(cudaEventRecord(mmq_host_free_[host_bank],mmq_copy_stream_));
+            ck(cudaStreamWaitEvent(stream_,mmq_ready_[bank],0));
+            const int bounds_offset=g*(group_max+1);
+            const int32_t* bounds=mmq_bounds_+bounds_offset;
+            // Keep the PCIe batch intact. Subdivide only the compute grid
+            // into runs of equally many 32-column tiles. Bounds stay relative
+            // to the original packed activation slab, as do scatter IDs.
+            const auto launch_product=[&](const strata::prefill::mmq::Product& p) {
+                if(!compact_mmq_grid_) { prompt_mmq_->run(p,stream_); return; }
+                const int* offsets=mmq_bounds_host_+bounds_offset;
+                for(int lo=0;lo<p.n;) {
+                    int high=offsets[lo+1]-offsets[lo],end=lo+1;
+                    while(end<p.n) {
+                        const int len=offsets[end+1]-offsets[end];
+                        if((len-1)/32!=(high-1)/32) break;
+                        high=std::max(high,len);
+                        ++end;
+                    }
+                    auto part=p;
+                    part.w=static_cast<const unsigned char*>(p.w)+size_t(lo)*p.expert_bytes;
+                    part.bounds=p.bounds+lo;
+                    part.n=end-lo;
+                    part.max_rows=high;
+                    prompt_mmq_->run(part,stream_);
+                    lo=end;
+                }
+            };
+            if(!early_quantize) quantize_group(group);
+            strata::prefill::mmq::Product gu{};
+            gu.w=bank_gu; gu.type=gu_type; gu.w_rows=1024; gu.w_cols=2048;
+            gu.expert_bytes=gu_stride; gu.n=group.n; gu.xq=mmq_gu_q_; gu.bounds=bounds;
+            gu.ids=mmq_identity_; gu.total_rows=group.rows; gu.max_rows=group.max_rows;
+            gu.dst=mmq_gu_out_; gu.ld_dst=1024;
+            launch_product(gu);
+            if(early_mmq_gu_bank_) ck(cudaEventRecord(mmq_gu_consumed_[bank],stream_));
+            const bool fused_quant=fused_swiglu_quant_ && MmqBackend::quantize_swiglu_512(
+                mmq_gu_out_,mmq_down_q_,down_type,group.rows,stream_);
+            if(!fused_quant && inplace_mmq_swiglu_) {
+                strata::kernels::qwen4_swiglu_split_inplace(mmq_gu_out_,group.rows,stream_);
+                strata::prefill::mmq::quantize(mmq_gu_out_,nullptr,mmq_down_q_,down_type,512,1024,group.rows,stream_);
+            } else if(!fused_quant) {
+                strata::prefill::mmq::swiglu(mmq_gu_out_,mmq_h_,group.rows,512,false,stream_);
+                strata::prefill::mmq::quantize(mmq_h_,nullptr,mmq_down_q_,down_type,512,512,group.rows,stream_);
+            }
+            strata::prefill::mmq::Product down{};
+            down.w=bank_down; down.type=down_type; down.w_rows=2048; down.w_cols=512;
+            down.expert_bytes=down_stride; down.n=group.n; down.xq=mmq_down_q_; down.bounds=bounds;
+            down.ids=mmq_route_dst_+group.first_route; down.total_rows=group.rows;
+            down.destination_rows=static_cast<int64_t>(first+T)*8; down.max_rows=group.max_rows;
+            down.dst=wparts_flat_; down.ld_dst=2048;
+            if(split_mmq_transfer_) ck(cudaStreamWaitEvent(stream_,mmq_host_free_[host_bank],0));
+            launch_product(down);
+            ck(cudaEventRecord(mmq_consumed_[bank],stream_));
+        }
+        if(detail) {
+            const double host_total_ms=std::chrono::duration<double,std::milli>(
+                std::chrono::steady_clock::now()-host_total_start).count();
+            const double host_other_ms=std::max(0.0,host_total_ms-route_plan_ms-host_pack_ms-bank_wait_ms);
+            std::fprintf(stderr,"Qwen4 MMQ route reuse: layer=%d rows=%d routes=%d unique=%d cross_tile_unique=%d host_upload=%.2f MiB cache_copy=%.2f MiB groups=%d host_total=%.3fms route_plan=%.3fms host_pack=%.3fms bank_wait=%.3fms submit_other=%.3fms\n",
+                layer,T,route_count,nactive,cross_tile_reuse,host_upload_bytes/1048576.0,cache_copy_bytes/1048576.0,ngroups,
+                host_total_ms,route_plan_ms,host_pack_ms,bank_wait_ms,host_other_ms);
+        }
+    }
+    // Save/restore the sequence state a window may have to un-advance. KV cells need no rollback;
+    // the indexer tail/pooled keys do, and the GDN recurrence and PLE conv history are opaque.
+    void save_state() {
+        if(!gdn_snap_) {
+            update_prefill_cache_budget(verify_snapshot_bytes());
+            trim_prefill_cache_to_budget();
+            ensure_verify_snapshot();
+            update_prefill_cache_budget(0);
+            cache_limit_=cache_prefill_limit_;
+        }
+        ck(cudaMemcpyAsync(gdn_snap_,states_,30*state_floats*4,cudaMemcpyDeviceToDevice,stream_));
+        ck(cudaMemcpyAsync(hist_snap_,hist_,9*8192*4,cudaMemcpyDeviceToDevice,stream_));
+        for(int i=0;i<10;++i) strata::core::qsa_indexer_save(qsa_[i],g_,qsa_idx_snap_[i],stream_);
+        snap_host_={pos_,{prev_[0],prev_[1]},history_.size(),mtp_pos_};
+        ck(cudaStreamSynchronize(stream_));
+    }
+    void restore_state() {
+        if(gdn_snap_==nullptr) return;
+        ck(cudaMemcpyAsync(states_,gdn_snap_,30*state_floats*4,cudaMemcpyDeviceToDevice,stream_));
+        ck(cudaMemcpyAsync(hist_,hist_snap_,9*8192*4,cudaMemcpyDeviceToDevice,stream_));
+        for(int i=0;i<10;++i) strata::core::qsa_indexer_restore(qsa_[i],g_,qsa_idx_snap_[i],stream_);
+        pos_=snap_host_.pos; prev_[0]=snap_host_.prev[0]; prev_[1]=snap_host_.prev[1];
+        history_.resize(snap_host_.history); mtp_pos_=snap_host_.mtp_pos;
+        ck(cudaStreamSynchronize(stream_));
+    }
+    // Diagonal pipeline over (layer, row). Pre(r+1) uses its own residual
+    // and follows the causal mixer updates of pre(r), but needs no expert
+    // output from r. With at least two rows this also holds at layer wrap.
+    // All CUDA work uses the compute stream. The CPU only waits for routing.
+    void verify_lookup_rows(int T,std::vector<std::array<int32_t,8>>& routes,
+                            std::array<unsigned,kWinMax*40>& hit_masks) {
+        using namespace strata::core;
+        std::string error;
+        for(int row=0;row<T;++row) {
+            wbb_[row].packed_hc_up=block_.packed_hc_up;
+            wbb_[row].packed_hc_down=block_.packed_hc_down;
+        }
+        int previous=-1;
+        unsigned mask=0;
+        bool pending=false;
+        auto finish=[&] {
+            if(previous<0) return;
+            if(pending) { pending=false; wait_cpu_overlap(); }
+            auto& b=wbb_[previous];
+            auto& m=wmoe_[previous];
+            const size_t offset=size_t(previous)*8*2048;
+            strata::kernels::qwen4_fused_decode_ffn(mapped_verify_parts_+offset,
+                wcache_parts_flat_+offset,mask,{m.weights,m.shared,b.inject,b.R},stream_);
+        };
+        try {
+            for(int layer=0;layer<40;++layer) {
+                auto& w=*resident_layers_[layer];
+                if(hc_up_scratch_ || hc_down_scratch_)
+                    w.materialize_hc(stream_,block_.packed_hc_up,block_.packed_hc_down);
+                const bool q=layer%4==3;
+                QsaState unused{};
+                auto& qs=q?qsa_[layer/4]:unused;
+                if(!q) {
+                    gdn_.state=states_+(layer-layer/4)*state_floats;
+                    gdn_.conv_state=gdn_.state+128*128*32;
+                }
+                for(int row=0;row<T;++row) {
+                    if(!block_layer_pre(w.table(),g_,layer,pos_+row,0,gdn_,qs,qb_,wmoe_[row],
+                        8,wbb_[row],stream_,error,&decode_doorbell_,&wple_[row]))
+                        throw std::runtime_error(error);
+                    // Submit the dependent combine behind the next independent
+                    // pre. It precedes this residual's next use and host reuse.
+                    finish();
+                    ck(cudaEventSynchronize(decode_route_ready_));
+                    auto& ids=routes[size_t(row)*40+layer];
+                    std::copy_n(decode_doorbell_.h_ids,8,ids.data());
+                    std::array<void*,8> hits{};
+                    std::array<int,8> misses{};
+                    int count=0;
+                    mask=0;
+                    for(int k=0;k<8;++k) {
+                        if(ids[k]<0 || ids[k]>=256) throw std::runtime_error("lookup route out of range");
+                        if(auto* e=lookup(layer,ids[k],false)) {
+                            hits[k]=e->device;
+                            mask|=1u<<k;
+                        } else misses[count++]=k;
+                    }
+                    hit_masks[size_t(row)*40+layer]=mask;
+                    if(count) {
+                        std::copy_n(decode_doorbell_.h_x_f,2048,wmixed_[row].data());
+                        dispatch_cpu_overlap([this,layer,row,ids,misses,count] {
+                            double gu=0,hq=0;
+                            run_misses(layer,ids,misses,count,wmixed_[row].data(),
+                                wpartsh_+size_t(row)*8*2048,false,0,[](double&){},gu,hq);
+                        });
+                        pending=true;
+                    }
+                    if(mask) launch_cached_experts(layer,ids,hits,wbb_[row].mixed,
+                        wcache_parts_flat_+size_t(row)*8*2048,stream_);
+                    previous=row;
+                }
+            }
+            finish();
+        } catch(...) {
+            if(pending) { try { wait_cpu_overlap(); } catch(...) {} }
+            throw;
+        }
+    }
+
+    // A partial commit restores pre-window state and replays the accepted prefix.
+    // Lookup can request compact scores while retaining the last full row on device.
+    std::vector<float> window_forward(const int32_t* toks,int T,int keep,
+            const std::function<int(const std::vector<float>&)>& choose_keep={},int logits_mode=2,
+            int compact_k=0,strata::kernels::RankedToken* ranked=nullptr) {
+        if(window_capacity_<=0 || T<1 || T>window_capacity_) throw std::logic_error("Qwen4 prompt workspace is not enabled or too small");
+        if((choose_keep || keep<T || logits_mode==2) && T>win_)
+            throw std::logic_error("Qwen4 verify window exceeds its configured bound");
+        if(pos_+T>context_) throw std::runtime_error("Qwen4 context exhausted");
+        if(choose_keep) logits_mode=2;
+        if(logits_mode<0 || logits_mode>2) throw std::logic_error("Qwen4 window logits mode is outside 0..2");
+        if(!choose_keep) { if(keep<0) keep=0; if(keep>T) keep=T; }
+        const bool window_mmq=batch_gpu_mmq_ && !verify_only_workspace_ && T>1 && !choose_keep && keep==T && logits_mode!=2;
+        if(!window_mmq || batch_experts_) prepare_host_expert_parts();
+        const bool profile_prefill_detail=std::getenv("STRATA_QWEN4_PREFILL_PROFILE_DETAIL")!=nullptr;
+        PromptLayerProfile layer_profile(profile_prefill_detail && window_mmq);
+        double host_ple_stage_ms=0.0,host_embedding_ms=0.0,host_residual_fill_ms=0.0,host_residual_h2d_submit_ms=0.0;
+        const bool probe_was=in_probe_; in_probe_=true;   // a window is never a diagnostic-MTP step
+        std::string error;
+        if(choose_keep || keep<T) save_state();
+        std::vector<std::array<int32_t,8>> verify_route_ids;
+        if(choose_keep && cache_requested_>0)
+            verify_route_ids.resize(static_cast<size_t>(T)*40);
+        // ---- the window's PLE rows and residual-stack initial values
+        for(int t=0;t<T;++t) {
+            wtok_[t]=toks[t];
+            const int32_t last = history_.empty() ? -1 : history_.back();
+            const int32_t prev2 = history_.size()<2 ? -1 : history_[history_.size()-2];
+            wprev_[t][0] = t>=2 ? toks[t-2] : (t==1 ? last : prev2);
+            wprev_[t][1] = t>=1 ? toks[t-1] : last;
+            wple_[t]=pr_;
+            wple_[t].emb_dev=wemb_[t];
+            wple_[t].emb_host=wemb_host_[t];
+            wple_[t].token=&wtok_[t];
+            wple_[t].prev=wprev_[t].data();
+            wple_[t].qwen4_pending=false;
+            std::chrono::steady_clock::time_point host_phase;
+            if(profile_prefill_detail) host_phase=std::chrono::steady_clock::now();
+            if(bulk_ple_upload_) {
+                if(!strata::core::ple_issue_token(wple_[t],error)) throw std::runtime_error(error);
+                wple_[t].qwen4_pending=false;
+            } else if(!strata::core::ple_stage_token(wple_[t],stream_,error)) throw std::runtime_error(error);
+            if(profile_prefill_detail) {
+                host_ple_stage_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-host_phase).count();
+                host_phase=std::chrono::steady_clock::now();
+            }
+            strata::core::Qwen4Globals::embedding(model_,toks[t],
+                compact_residual_upload_?wres_compact_host_+size_t(t)*2048:wembh_.data());
+            if(profile_prefill_detail) {
+                host_embedding_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-host_phase).count();
+                host_phase=std::chrono::steady_clock::now();
+            }
+            if(!compact_residual_upload_)
+                for(int h=0;h<4;++h) std::copy(wembh_.begin(),wembh_.end(),wres_host_[t]+h*2048);
+            if(profile_prefill_detail) {
+                host_residual_fill_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-host_phase).count();
+                host_phase=std::chrono::steady_clock::now();
+            }
+            // Keep each asynchronous H2D source stable until the stream consumes it.
+            // Per-row pinned storage removes ambiguity around reusing a pageable source
+            // before the previous row's queued copy has completed.
+            if(profile_prefill_detail) host_phase=std::chrono::steady_clock::now();
+            if(!compact_residual_upload_)
+                ck(cudaMemcpyAsync(wbb_[t].R,wres_host_[t],8192*4,cudaMemcpyHostToDevice,stream_));
+            if(profile_prefill_detail)
+                host_residual_h2d_submit_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-host_phase).count();
+        }
+        if(compact_residual_upload_) {
+            // The expert output arena is unused until the first routed FFN.
+            ck(cudaMemcpyAsync(wparts_flat_,wres_compact_host_,size_t(T)*2048*sizeof(float),
+                               cudaMemcpyHostToDevice,stream_));
+            constexpr int tile=strata::kernels::kGrDenseRows;
+            for(int first=0;first<T;first+=tile) {
+                std::array<float*,tile> dst{};
+                const int count=std::min(tile,T-first);
+                for(int row=0;row<count;++row) dst[row]=wbb_[first+row].R;
+                strata::kernels::gr_seed_residual_rows(wparts_flat_+size_t(first)*2048,dst.data(),count,stream_);
+            }
+        }
+        if(bulk_ple_upload_)
+            ck(cudaMemcpyAsync(wemb_[0],wemb_host_bulk_,static_cast<size_t>(T)*2048*sizeof(float),
+                               cudaMemcpyHostToDevice,stream_));
+        if(profile_prefill_detail)
+            std::fprintf(stderr,"Qwen4 PREFILL_HOST_INPUT_PROFILE tokens=%d (host wall sums; async H2D submit is not transfer completion): PLE_hash_gather_upload=%.3f ms (%.3f ms/token) token_embedding=%.3f ms residual_4stream_fill=%.3f ms residual_H2D_submit=%.3f ms\n",
+                T,host_ple_stage_ms,T?host_ple_stage_ms/T:0.0,host_embedding_ms,host_residual_fill_ms,host_residual_h2d_submit_ms);
+        const bool light=lookup_pipeline_ && verify_only_workspace_ && choose_keep && T>=2;
+        std::array<unsigned,kWinMax*40> hit_masks;
+        if(light) verify_lookup_rows(T,verify_route_ids,hit_masks);
+        else for(int layer=0;layer<40;++layer) {
+            const bool use_gpu_mmq=window_mmq && prompt_mmq_layer_[layer];
+            const bool q=layer%4==3;
+            gr_dense_.prepared_down=nullptr; // Streamed layers can recycle device addresses.
+            std::unique_ptr<strata::core::Qwen4LayerWeights> streamed;
+            strata::core::Qwen4LayerWeights* w=nullptr;
+            if(layers_resident_) w=resident_layers_[static_cast<size_t>(layer)].get();
+            else {
+                streamed=q ? strata::core::Qwen4LayerWeights::load_qsa(model_,layer,hc_up_scratch_,hc_down_scratch_)
+                           : strata::core::Qwen4LayerWeights::load_gdn(model_,layer,hc_up_scratch_,hc_down_scratch_);
+                w=streamed.get();
+            }
+            if(hc_up_scratch_ || hc_down_scratch_) w->materialize_hc(stream_);
+            if(!layer_validated_[static_cast<size_t>(layer)]) {
+                if(!strata::core::check_layer(w->table(),g_,layer,error)) throw std::runtime_error(error);
+                layer_validated_[static_cast<size_t>(layer)]=true;
+            }
+            strata::core::QsaState unused{};
+            auto& qs=q?qsa_[layer/4]:unused;
+            if(!q) { int ordinal=layer-layer/4; gdn_.state=states_+ordinal*state_floats; gdn_.conv_state=gdn_.state+128*128*32;
+                trace_gdn_state(layer,"win",wtok_[0],gdn_.state); }
+            std::vector<uint8_t> mixer_prebatched(static_cast<size_t>(T),0);
+            layer_profile.mark_begin(0,layer,stream_);
+            if(layer==1 && T>=32 && use_gpu_mmq && batch_ple_key_ && bulk_ple_upload_ &&
+               pr_.hidden_size==2048 && pr_.w.key_bf16) {
+                // The routed output arena is still free. The ordered PLE
+                // epilogue consumes these rows before layer 1 expert MMQ.
+                constexpr int input_width=2048, key_width=4*input_width;
+                strata::kernels::bf16_gemv_fp32_mmvf_multi(wemb_[0],input_width,pr_.w.key_bf16,
+                    wparts_flat_,key_width,input_width,key_width,T,stream_);
+                for(int row=0;row<T;++row)
+                    wple_[row].projected_key=wparts_flat_+size_t(row)*key_width;
+                float* values=wparts_flat_+size_t(T)*key_width;
+                if(batch_ple_value_ && strata::kernels::ple_project_value_batch(wemb_[0],pr_.w.value_bf16,
+                       static_cast<uint16_t*>(mmq_gu_q_),values,T,stream_)) {
+                    for(int row=0;row<T;++row)
+                        wple_[row].projected_value=values+size_t(row)*input_width;
+                }
+            }
+            if((batch_gdn_ && !q) || (batch_qsa_ && q)) {
+                // GDN sequence tiles amortize causal state work across multiple rows;
+                // the quantized projection helpers still split their MMVQ work into <=16-row subtiles.
+                // Large QSA tiles use identity selection. Later sparse tiles
+                // retain the established small projection and attention path.
+                const bool qsa_large_tile=context_<=2051 ||
+                    (qsa_prefill_.dense_out && (pos_+T<=2048 || sparse_qsa_prefill_tiles_));
+                const int projection_tile=q ?
+                    (qsa_large_tile?qsa_prefill_tile_:qwen4_prefill_mmvq_columns()) :
+                    (!batch_gdn_sequence_?qwen4_prefill_mmvq_columns():gdn_prefill_tile_);
+                const int chunks=(T+projection_tile-1)/projection_tile;
+                const int chunk_base=T/chunks,chunk_extra=T%chunks;
+                int first=0;
+                for(int chunk=0;chunk<chunks;++chunk) {
+                    const int count=chunk_base+(chunk<chunk_extra?1:0);
+                    const int chunk_first=first;
+                    first+=count;
+                    if(count<2) continue;
+                    const bool eligible=!q ? strata::core::gdn_layer_prefill_eligible(w->table(),g_,layer,count)
+                                            : strata::core::qsa_layer_prefill_eligible(w->table(),layer,count);
+                    if(!eligible) continue;
+                    bool ok=false;
+                    if(!q) {
+                        ok=strata::core::block_gdn_prefill(w->table(),g_,layer,pos_+chunk_first,0,gdn_,qs,qb_,
+                            wmoe_.data()+chunk_first,8,wbb_.data()+chunk_first,wple_.data()+chunk_first,count,gdn_prefill_,stream_,error,batch_mixer_gr_read_,
+                            qkv_gemm_.get(),qkv_gemm_weight_scratch_,qkv_gemm_rows_,ssm_out_gemm_rows_);
+                    } else {
+                        // QSA's per-token pinned step/position mirrors are input
+                        // sources for async H2D copies. Give each prompt row its
+                        // own slot across <=16-column projection chunks, avoiding
+                        // a stream fence at every chunk boundary.
+                        auto qsa_chunk=qsa_prefill_;
+                        const int device_first=reuse_qsa_tile_?0:chunk_first;
+                        qsa_chunk.mixed += size_t(device_first)*g_.n_embd;
+                        qsa_chunk.qfull += size_t(device_first)*g_.n_head*2*g_.head_dim;
+                        qsa_chunk.k += size_t(device_first)*g_.n_head_kv*g_.head_dim;
+                        qsa_chunk.v += size_t(device_first)*g_.n_head_kv*g_.head_dim;
+                        const int qsa_stage=layer/g_.qsa_interval;
+                        if(qsa_stage<0 || qsa_stage>=qsa_prefill_.host_staging_layers)
+                            throw std::logic_error("Qwen4 QSA host staging layer is out of range");
+                        const size_t host_row=size_t(qsa_stage)*window_capacity_+chunk_first;
+                        qsa_chunk.host_step += host_row*(strata::kernels::kStepCount+1);
+                        qsa_chunk.host_pos += host_row*g_.n_head;
+                        qsa_chunk.host_pos_k += host_row*g_.n_head_kv;
+                        qsa_chunk.capacity -= device_first;
+                        ok=strata::core::block_qsa_prefill(w->table(),g_,layer,pos_+chunk_first,0,gdn_,qs,qb_,
+                            wmoe_.data()+chunk_first,8,wbb_.data()+chunk_first,wple_.data()+chunk_first,count,qsa_chunk,stream_,error,batch_mixer_gr_read_);
+                    }
+                    if(!ok) throw std::runtime_error(error);
+                    std::fill(mixer_prebatched.begin()+chunk_first,mixer_prebatched.begin()+chunk_first+count,1);
+                }
+            }
+            layer_profile.mark_end(0,layer,stream_);
+            auto pre_row=[&](int t,bool wait_for_router) {
+                if(layer==1) trace_ple(layer,"win",wtok_[t],wple_[t],wbb_[t].R,"before");
+                if(mixer_prebatched[static_cast<size_t>(t)]) {
+                    if(!strata::core::block_layer_pre(w->table(),g_,layer,pos_+t,0,gdn_,qs,qb_,wmoe_[t],8,
+                            wbb_[t],stream_,error,nullptr,&wple_[t],4,0,use_gpu_mmq && batch_shared_expert_ && strata::core::layer_shared_early())) throw std::runtime_error(error);
+                } else if(!strata::core::block_layer_pre(w->table(),g_,layer,pos_+t,0,gdn_,qs,qb_,wmoe_[t],8,
+                            wbb_[t],stream_,error,nullptr,&wple_[t],0,0,use_gpu_mmq && batch_shared_expert_ && strata::core::layer_shared_early())) throw std::runtime_error(error);
+                if(layer==1) trace_ple(layer,"win",wtok_[t],wple_[t],wbb_[t].R,"after");
+                if(!use_gpu_mmq || win_trace_)
+                    ck(cudaMemcpyAsync(wmixed_host_+size_t(t)*2048,wbb_[t].mixed,2048*4,cudaMemcpyDeviceToHost,stream_));
+                ck(cudaMemcpyAsync(wids_host_+size_t(t)*8,wmoe_[t].ids,8*4,cudaMemcpyDeviceToHost,stream_));
+                // Scalar QSA updates publish host_step/host_pos from a shared
+                // pinned staging area. Fence before the next row can overwrite
+                // it. The batched QSA projection path gives each row its own
+                // staging slice and does not need this per-row fence.
+                if(wait_for_router || (q && !mixer_prebatched[static_cast<size_t>(t)])) {
+                    ck(cudaStreamSynchronize(stream_));
+                    ++prefill_router_syncs_;
+                    if(!use_gpu_mmq || win_trace_) std::copy_n(wmixed_host_+size_t(t)*2048,2048,wmixed_[t].begin());
+                    std::copy_n(wids_host_+size_t(t)*8,8,wids_[t].begin());
+                    if(!use_gpu_mmq)
+                        trace_layer(layer,"win",wtok_[t],checksum(wmixed_[t].data(),2048),0.0,wids_[t].data());
+                }
+            };
+            std::vector<std::array<void*,8>> verify_cache_hits;
+            std::vector<int> verify_cache_groups;
+            if(choose_keep && cache_requested_>0) {
+                if(!wcache_parts_flat_) throw std::logic_error("Qwen4 MTP cache output workspace is unavailable");
+                verify_cache_hits.resize(static_cast<size_t>(T));
+                verify_cache_groups.assign(static_cast<size_t>(T),0);
+            }
+            auto post_rows=[&](int first,int count) {
+                const strata::kernels::GrShapes gs{g_.n_embd,g_.hc,g_.hc_lr};
+                if(use_gpu_mmq && fused_ffn_residual_ && g_.n_embd==2048 && g_.hc==4 &&
+                   !strata::core::layer_fused_gr() && !strata::kernels::cvec().covers(layer) &&
+                   strata::core::layer_shared_early() &&
+                   strata::kernels::moe_combine_multi_supported(g_.n_embd,8,2) &&
+                   std::none_of(wbb_.begin()+first,wbb_.begin()+first+count,
+                       [](const auto& row) { return row.dump!=nullptr; })) {
+                    constexpr int tile=strata::kernels::kQwen4FusedFfnRows;
+                    for(int base=first;base<first+count;base+=tile) {
+                        const int n=std::min(tile,first+count-base);
+                        std::array<strata::kernels::Qwen4FusedFfnRow,tile> rows{};
+                        for(int t=0;t<n;++t) rows[t]={wmoe_[base+t].weights,wmoe_[base+t].shared,
+                            wbb_[base+t].inject,wbb_[base+t].R};
+                        strata::kernels::qwen4_fused_ffn_residual(wparts_[base],rows.data(),n,stream_);
+                    }
+                    if(win_trace_)
+                        for(int t=first;t<first+count;++t) trace_residual(layer,"win",wtok_[t],wbb_[t].R);
+                    return;
+                }
+                const bool batch_write=!strata::core::layer_fused_gr() && !strata::kernels::cvec().covers(layer) &&
+                    strata::kernels::gr_write_multi_supported(gs,std::min(count,strata::kernels::kGrReadMultiMaxTokens));
+                const bool batch_combine=strata::core::layer_shared_early() &&
+                    strata::kernels::moe_combine_multi_supported(g_.n_embd,8,std::min(count,strata::kernels::kGrReadMultiMaxTokens));
+                for(int base=first;base<first+count;) {
+                    const int n=std::min(strata::kernels::kGrReadMultiMaxTokens,first+count-base);
+                    const bool defer_this_write=batch_write && n>1;
+                    for(int t=base;t<base+n;++t) {
+                        if(!use_gpu_mmq)
+                            ck(cudaMemcpyAsync(wparts_[t],wpartsh_+size_t(t)*8*2048,8*2048*4,cudaMemcpyHostToDevice,stream_));
+                        if(static_cast<size_t>(t)<verify_cache_groups.size() && verify_cache_groups[static_cast<size_t>(t)]>0)
+                            merge_cached_experts(wparts_[t],verify_cache_hits[static_cast<size_t>(t)],
+                                wcache_parts_flat_+size_t(t)*8*2048);
+                    }
+                    const bool combine_this=batch_combine && n>1;
+                    if(combine_this) {
+                        std::array<strata::kernels::MoeCombineMultiRow,strata::kernels::kGrReadMultiMaxTokens> rows{};
+                        for(int t=0;t<n;++t) rows[t]={wmoe_[base+t].weights,wmoe_[base+t].shared,wbb_[base+t].block_out};
+                        try { strata::kernels::moe_combine_multi(wparts_[base],rows.data(),g_.n_embd,8,n,stream_); }
+                        catch(const std::exception& e) { throw std::runtime_error(std::string("batched MoE combine: ")+e.what()); }
+                    }
+                    for(int t=base;t<base+n;++t) {
+                        if(!strata::core::block_layer_post(w->table(),g_,layer,8,wmoe_[t],wbb_[t],wparts_[t],stream_,error,defer_this_write,combine_this))
+                            throw std::runtime_error(error);
+                    }
+                    if(defer_this_write) {
+                        std::array<strata::kernels::GrWriteMultiArgs,strata::kernels::kGrReadMultiMaxTokens> args{};
+                        for(int t=0;t<n;++t) args[t]={wbb_[base+t].R,wbb_[base+t].block_out,wbb_[base+t].inject,wbb_[base+t].R};
+                        try { strata::kernels::gr_write_multi(args.data(),n,gs,stream_); }
+                        catch(const std::exception& e) { throw std::runtime_error(std::string("batched FFN GR write: ")+e.what()); }
+                    }
+                    for(int t=base;t<base+n;++t) trace_residual(layer,"win",wtok_[t],wbb_[t].R);
+                    base+=n;
+                }
+            };
+            if(use_gpu_mmq) {
+                layer_profile.mark_begin(1,layer,stream_);
+                bool mmq_x_preloaded=false;
+                const bool batched_ffn=batched_ffn_route_window(w->table(),layer,T,mmq_x_preloaded);
+                if(!batched_ffn) for(int t=0;t<T;++t) pre_row(t,false);
+                staged_prefix_=0;
+                if(lookahead_ && T>=512 && !win_trace_ && mmq_x_preloaded)
+                    stage_predicted(layer);
+                // The ID download is complete at this event. Shared weights only
+                // need mmq_x_. Routed MMQ reuses its scratch later on stream_.
+                const bool early=overlap_shared_prompt_ && mmq_x_preloaded && batch_shared_expert_ &&
+                    strata::core::layer_shared_early() && !win_trace_ && T>=32;
+                if(early) {
+                    ck(cudaEventRecord(prompt_routes_ready_,stream_));
+                    shared_expert_prompt_window(w->table(),layer,0,T);
+                }
+                const auto route_wait_begin=std::chrono::steady_clock::now();
+                if(early) ck(cudaEventSynchronize(prompt_routes_ready_));
+                else ck(cudaStreamSynchronize(stream_));
+                const double route_wait=std::chrono::duration<double,std::milli>(
+                    std::chrono::steady_clock::now()-route_wait_begin).count();
+                layer_profile.add_route_wait(layer,route_wait);
+                ++prefill_router_syncs_;
+                for(int t=0;t<T;++t) {
+                    std::copy_n(wids_host_+size_t(t)*8,8,wids_[t].begin());
+                    if(win_trace_)
+                        std::copy_n(wmixed_host_+size_t(t)*g_.n_embd,g_.n_embd,wmixed_[t].begin());
+                    trace_layer(layer,"win",wtok_[t],checksum(wmixed_[t].data(),2048),0.0,wids_[t].data());
+                }
+                layer_profile.mark_end(1,layer,stream_);
+                layer_profile.mark_begin(2,layer,stream_);
+                gpu_mmq_experts_window(w->table(),layer,0,T,mmq_x_preloaded,early);
+                layer_profile.mark_end(2,layer,stream_);
+                layer_profile.mark_begin(3,layer,stream_);
+                post_rows(0,T);
+                layer_profile.mark_end(3,layer,stream_);
+            } else if(batch_experts_ && (!batch_gpu_mmq_ || window_mmq) && T>1 && !choose_keep) {
+                // A speculative verify window is only 2–4 rows. Grouping its experts
+                // by token prevents the scalar event-MoE schedule from overlapping
+                // CPU misses with the next row's GPU mixer/shared-expert work. The
+                // group rarely reuses an expert at this width, so preserve the
+                // per-row CPU/GPU pipeline for MTP verification. Large prompt tiles
+                // still take the grouped CPU path above.
+                const int expert_tile=expert_group_rows_;
+                int previous_first=-1,previous_count=0;
+                for(int first=0;first<T;first+=expert_tile) {
+                    const int count=std::min(expert_tile,T-first);
+                    for(int t=first;t<first+count;++t) pre_row(t,false);
+                    // The recurrent mixer advances in token order on the CUDA stream. Drain the
+                    // route copies once per tile before dispatching grouped CPU expert work.
+                    ck(cudaStreamSynchronize(stream_));
+                    ++prefill_router_syncs_;
+                    for(int t=first;t<first+count;++t) {
+                        std::copy_n(wmixed_host_+size_t(t)*2048,2048,wmixed_[t].begin());
+                        std::copy_n(wids_host_+size_t(t)*8,8,wids_[t].begin());
+                        trace_layer(layer,"win",wtok_[t],checksum(wmixed_[t].data(),2048),0.0,wids_[t].data());
+                    }
+                    if(previous_first>=0) {
+                        wait_cpu_overlap();
+                        post_rows(previous_first,previous_count);
+                    }
+                    dispatch_cpu_overlap([&,first,count] { cpu_experts_window(layer,first,count); });
+                    previous_first=first; previous_count=count;
+                }
+                wait_cpu_overlap();
+                post_rows(previous_first,previous_count);
+            } else if(choose_keep) {
+                bool previous_cpu_pending=false;
+                for(int t=0;t<T;++t) {
+                    pre_row(t,true);
+                    if(t>0) {
+                        if(previous_cpu_pending) wait_cpu_overlap();
+                        post_rows(t-1,1);
+                        previous_cpu_pending=false;
+                    }
+                    const int row=t;
+                    std::array<int32_t,8> cpu_ids=wids_[row];
+                    std::array<void*,8> hits{};
+                    int cpu_misses=8;
+                    if(cache_requested_) {
+                        verify_route_ids[static_cast<size_t>(row)*40+static_cast<size_t>(layer)]=wids_[row];
+                        cpu_misses=0;
+                        for(int i=0;i<8;++i) {
+                            const int expert=wids_[row][i];
+                            if(expert<0 || expert>=256) throw std::runtime_error("Qwen4 router expert out of range");
+                            if(auto* entry=lookup(layer,expert,false)) {
+                                hits[i]=entry->device; cpu_ids[i]=-1;
+                            } else {
+                                ++cpu_misses;
+                            }
+                        }
+                    }
+                    if(cache_requested_) {
+                        const int groups=launch_cached_experts(layer,wids_[row],hits,wbb_[row].mixed,
+                            wcache_parts_flat_+size_t(row)*8*2048,stream_);
+                        verify_cache_hits[static_cast<size_t>(row)]=hits;
+                        verify_cache_groups[static_cast<size_t>(row)]=groups;
+                    }
+                    if(cpu_misses>0) {
+                        dispatch_cpu_overlap([&,row,cpu_ids] {
+                            cpu_experts(layer,wmixed_[row].data(),cpu_ids.data(),wpartsh_+size_t(row)*8*2048);
+                        });
+                        previous_cpu_pending=true;
+                    }
+                }
+                if(previous_cpu_pending) wait_cpu_overlap();
+                post_rows(T-1,1);
+            } else {
+                for(int t=0;t<T;++t) {
+                    pre_row(t,true);
+                    if(t>0) {
+                        wait_cpu_overlap();
+                        post_rows(t-1,1);
+                    }
+                    const int row=t;
+                    dispatch_cpu_overlap([&,row] {
+                        cpu_experts(layer,wmixed_[row].data(),wids_[row].data(),wpartsh_+size_t(row)*8*2048);
+                    });
+                }
+                wait_cpu_overlap();
+                post_rows(T-1,1);
+            }
+        }
+        if(layer_profile.enabled) {
+            ck(cudaStreamSynchronize(stream_));
+            layer_profile.report(T);
+        }
+        if(prefill_profile_detail_) strata::core::stage_timing_prefill_accumulate();
+        const int head_first=logits_mode==2?0:(logits_mode==1?T-1:T);
+        for(int t=head_first;t<T;++t) {
+            const size_t logits_row=logits_mode==1?0:size_t(t);
+            float* dst=compact_k && t==T-1 ? logits_dev_ : wlogits_+logits_row*vocabulary();
+            if(!strata::core::lm_head(globals_->table(),g_,wbb_[t],dst,stream_,error))
+                throw std::runtime_error(error);
+            if(compact_k) {
+                strata::kernels::qwen4_top_k(dst,vocabulary(),compact_k,topk_scratch_,topk_device_,stream_);
+                ck(cudaGetLastError());
+                ck(cudaMemcpyAsync(ranked+t*(compact_k+1),topk_device_,(compact_k+1)*sizeof(*ranked),
+                                   cudaMemcpyDeviceToHost,stream_));
+            }
+        }
+        std::vector<float> rows;
+        if(compact_k) {
+            ck(cudaStreamSynchronize(stream_));
+            for(int t=0;t<T;++t)
+                if(ranked[t*(compact_k+1)+compact_k].id!=0)
+                    throw std::runtime_error("Qwen4 verifier produced non-finite logits");
+        } else if(logits_mode==2) {
+            ck(cudaStreamSynchronize(stream_));
+            rows.resize((size_t)T*vocabulary());
+            for(int t=0;t<T;++t)
+                ck(cudaMemcpy(rows.data()+size_t(t)*vocabulary(),wlogits_+size_t(t)*vocabulary(),
+                    vocabulary()*4,cudaMemcpyDeviceToHost));
+        } else if(logits_mode==1) {
+            ck(cudaStreamSynchronize(stream_));
+            rows.resize(vocabulary());
+            ck(cudaMemcpy(rows.data(),wlogits_,vocabulary()*4,cudaMemcpyDeviceToHost));
+        }
+        if(choose_keep) keep=choose_keep(rows);
+        if(keep<0) keep=0; if(keep>T) keep=T;
+        // A speculative window can touch routes that are subsequently rolled
+        // back. Commit cache frequency/LRU/admission only when every row was
+        // accepted; a short window is replayed below through `evaluate`, which
+        // performs the ordinary per-token cache accounting itself.
+        if(choose_keep && keep==T && cache_requested_>0) {
+            for(int t=0;t<T;++t) for(int l=0;l<40;++l) {
+                const auto& ids=verify_route_ids[static_cast<size_t>(t)*40+static_cast<size_t>(l)];
+                for(int i=0;i<8;++i) {
+                    const int expert=ids[i];
+                    if(expert<0 || expert>=256) throw std::runtime_error("Qwen4 committed verifier route is out of range");
+                    auto& frequency=expert_frequency_[size_t(l)*256+size_t(expert)];
+                    if(frequency<65535.0f) frequency+=1.0f;
+                    // A prior commit in the same window can admit an expert
+                    // after this row already computed it on the CPU.
+                    const bool resident=lookup(l,expert)!=nullptr;
+                    const bool hit=light ? (hit_masks[t*40+l]&(1u<<i))!=0 : resident;
+                    if(hit) ++cache_hits_; else ++cache_misses_;
+                    if(!resident) cache_expert(expert_views_[static_cast<size_t>(l)],l,expert);
+                }
+            }
+        }
+        // Commit the accepted prefix. A full window already advanced the state; a short one restores
+        // the snapshot and replays it through the scalar path (which also redoes the PLE history).
+        if(keep<T) {
+            if(!gdn_snap_) throw std::logic_error("Qwen4 rollback requested without verify snapshots");
+            restore_state();
+            for(int t=0;t<keep;++t) {
+                evaluate(toks[t]);
+                if(adapt_verified_routes_ && choose_keep && !probe_was) adapt_expert_cache();
+            }
+            in_probe_=probe_was;
+            return rows;
+        }
+        pos_+=T;
+        history_.insert(history_.end(),toks,toks+T);
+        if(T>=2) { prev_[0]=toks[T-2]; prev_[1]=toks[T-1]; }
+        else { prev_[0]=history_.size()>=2?history_[history_.size()-2]:-1; prev_[1]=toks[0]; }
+        // block_.R is the scratch residual consumed by MTP on the next input. A
+        // successful window used separate per-row buffers, so publish its tail.
+        ck(cudaMemcpyAsync(block_.R,wbb_[T-1].R,8192*4,cudaMemcpyDeviceToDevice,stream_));
+        if(adapt_verified_routes_ && choose_keep && !probe_was)
+            for(int t=0;t<keep;++t) adapt_expert_cache();
+        in_probe_=probe_was;
+        return rows;
+    }
+    void cleanup() noexcept {
+        stop_overlap_worker();
+        if (stream_) cudaStreamSynchronize(stream_);
+        if (decode_graph_cpu_stream_) cudaStreamSynchronize(decode_graph_cpu_stream_);
+        if (cache_stream_) cudaStreamSynchronize(cache_stream_);
+        if (cache_upload_stream_) cudaStreamSynchronize(cache_upload_stream_);
+        if (mmq_copy_stream_) cudaStreamSynchronize(mmq_copy_stream_);
+        if(prompt_routes_ready_) cudaEventDestroy(prompt_routes_ready_);
+        prompt_routes_ready_=nullptr;
+        for(auto graph:gdn_route_graphs_) if(graph) cudaGraphExecDestroy(graph);
+        prompt_mmq_.reset();
+        if(cache_requested_>0) {
+            std::array<int,40> per_layer{};
+            for(const auto& e:cache_) if(e.layer>=0 && e.layer<40) ++per_layer[static_cast<size_t>(e.layer)];
+            const auto [lo,hi]=std::minmax_element(per_layer.begin(),per_layer.end());
+            size_t free_now=0,total_now=0;
+            const cudaError_t memory_status=cudaMemGetInfo(&free_now,&total_now);
+            if(memory_status!=cudaSuccess) { free_now=0; total_now=0; (void)cudaGetLastError(); }
+            std::fprintf(stderr,"Qwen4 expert cache: policy=%s resident=%zu bytes=%zu MiB limit=%zu MiB hits=%llu misses=%llu layer_experts=%d..%d adaptive_rounds=%llu swaps=%llu stop=%s stop_free=%zu MiB cuda_free=%zu/%zu MiB cuda_error=%d%s\n",
+                cache_per_layer_?"per-layer":"global",cache_.size(),cache_bytes_/1048576,cache_limit_/1048576,
+                (unsigned long long)cache_hits_,(unsigned long long)cache_misses_,*lo,*hi,
+                (unsigned long long)cache_adapt_rounds_,(unsigned long long)cache_adapt_swaps_total_,
+                cache_stop_reason_,cache_stop_free_bytes_/1048576,free_now/1048576,total_now/1048576,
+                cache_stop_cuda_error_,
+                cache_full_?" (VRAM full)":"");
+        }
+        if(transient_gpu_slots_>0)
+            std::fprintf(stderr,"Qwen4 transient GPU misses: slots=%d staged=%llu bytes=%llu (%.2f MiB)\n",
+                transient_gpu_slots_,(unsigned long long)transient_gpu_expert_count_,
+                (unsigned long long)transient_gpu_bytes_,transient_gpu_bytes_/1048576.0);
+        if (mtp_steps_) {
+            std::fprintf(stderr,"Qwen4 MTP: %llu/%llu draft tokens matched the target sampler (%.1f%%)\n",
+                (unsigned long long) mtp_draft_hits_,(unsigned long long) mtp_steps_,
+                mtp_steps_?100.0*(double)mtp_draft_hits_/(double)mtp_steps_:0.0);
+            if(mtp_spec_disabled_) std::fprintf(stderr,"Qwen4 MTP: speculation auto-disabled after low acceptance\n");
+        }
+#ifdef _WIN32
+        restore_working_set();
+#endif
+        resident_layers_.clear();
+        for(auto& e:cache_) cudaFree(e.device); cache_.clear();
+        for(auto& p:cache_staging_slots_) { if(p) cudaFreeHost(p); p=nullptr; }
+        for (auto& q:qsa_) { if(q.host_step) cudaFreeHost(q.host_step); if(q.host_pos) cudaFreeHost(q.host_pos); q.host_step=nullptr; q.host_pos=nullptr; }
+        if (emb_host_) cudaFreeHost(emb_host_); emb_host_=nullptr;
+        if(decode_parts_pinned_) cudaFreeHost(decode_parts_pinned_);
+        decode_parts_pinned_=nullptr;
+        decode_parts_mapped_=nullptr;
+        free_window_ple_host();
+        free_window_residual_host();
+        if(wpartsh_) cudaFreeHost(wpartsh_); wpartsh_=nullptr;
+        if(wmixed_host_) cudaFreeHost(wmixed_host_); wmixed_host_=nullptr;
+        if(wids_host_) cudaFreeHost(wids_host_); wids_host_=nullptr;
+        if(mmq_gu_host_) cudaFreeHost(mmq_gu_host_); mmq_gu_host_=nullptr;
+        if(mmq_down_host_) cudaFreeHost(mmq_down_host_); mmq_down_host_=nullptr;
+        if(mmq_route_tokens_host_) cudaFreeHost(mmq_route_tokens_host_); mmq_route_tokens_host_=nullptr;
+        if(mmq_route_dst_host_) cudaFreeHost(mmq_route_dst_host_); mmq_route_dst_host_=nullptr;
+        if(mmq_bounds_host_) cudaFreeHost(mmq_bounds_host_); mmq_bounds_host_=nullptr;
+        if(mtp_greedy_host_) cudaFreeHost(mtp_greedy_host_); mtp_greedy_host_=nullptr;
+        for(auto p:memory_) cudaFree(p); memory_.clear();
+        for(int bank=0;bank<2;++bank) {
+            if(mmq_ready_[bank]) cudaEventDestroy(mmq_ready_[bank]); mmq_ready_[bank]=nullptr;
+            if(mmq_consumed_[bank]) cudaEventDestroy(mmq_consumed_[bank]); mmq_consumed_[bank]=nullptr;
+            if(mmq_gu_consumed_[bank]) cudaEventDestroy(mmq_gu_consumed_[bank]); mmq_gu_consumed_[bank]=nullptr;
+        }
+        for(auto& event:mmq_host_free_) { if(event) cudaEventDestroy(event); event=nullptr; }
+        if(cache_branch_ready_) cudaEventDestroy(cache_branch_ready_); cache_branch_ready_=nullptr;
+        if(transient_upload_ready_) cudaEventDestroy(transient_upload_ready_); transient_upload_ready_=nullptr;
+        if(cache_stream_) cudaStreamDestroy(cache_stream_); cache_stream_=nullptr;
+        if(cache_upload_done_) cudaEventDestroy(cache_upload_done_); cache_upload_done_=nullptr;
+        for(auto& e:cache_staging_free_) { if(e) cudaEventDestroy(e); e=nullptr; }
+        if(cache_upload_stream_) cudaStreamDestroy(cache_upload_stream_); cache_upload_stream_=nullptr;
+        if(decode_graph_) cudaGraphExecDestroy(decode_graph_); decode_graph_=nullptr;
+        if(decode_graph_parts_) cudaFreeHost(decode_graph_parts_); decode_graph_parts_=nullptr;
+        if(decode_graph_fork_) cudaEventDestroy(decode_graph_fork_); decode_graph_fork_=nullptr;
+        if(decode_graph_join_) cudaEventDestroy(decode_graph_join_); decode_graph_join_=nullptr;
+        if(decode_graph_cpu_stream_) cudaStreamDestroy(decode_graph_cpu_stream_); decode_graph_cpu_stream_=nullptr;
+        if(profile_layer_begin_) cudaEventDestroy(profile_layer_begin_); profile_layer_begin_=nullptr;
+        if(decode_route_ready_) cudaEventDestroy(decode_route_ready_); decode_route_ready_=nullptr;
+        if(mtp_prof_post_begin_) cudaEventDestroy(mtp_prof_post_begin_); mtp_prof_post_begin_=nullptr;
+        if(mtp_prof_post_end_) cudaEventDestroy(mtp_prof_post_end_); mtp_prof_post_end_=nullptr;
+        if(mtp_prof_head_begin_) cudaEventDestroy(mtp_prof_head_begin_); mtp_prof_head_begin_=nullptr;
+        if(mtp_prof_head_end_) cudaEventDestroy(mtp_prof_head_end_); mtp_prof_head_end_=nullptr;
+        if(mtp_prof_copy_end_) cudaEventDestroy(mtp_prof_copy_end_); mtp_prof_copy_end_=nullptr;
+        strata::core::doorbell_free(decode_doorbell_);
+        if(mmq_copy_stream_) cudaStreamDestroy(mmq_copy_stream_); mmq_copy_stream_=nullptr;
+        if(stream_) cudaStreamDestroy(stream_); stream_=nullptr;
+    }
+    void rebuild_cache_index() {
+        cache_index_.fill(-1);
+        for(size_t i=0;i<cache_.size();++i) {
+            const auto& e=cache_[i];
+            if(e.layer>=0 && e.layer<40 && e.expert>=0 && e.expert<256)
+                cache_index_[static_cast<size_t>(e.layer)*256+static_cast<size_t>(e.expert)]=static_cast<int32_t>(i);
+        }
+    }
+    CacheEntry* lookup(int layer,int expert,bool touch=true) {
+        if(layer<0 || layer>=40 || expert<0 || expert>=256) return nullptr;
+        const size_t key=static_cast<size_t>(layer)*256+static_cast<size_t>(expert);
+        const int32_t index=cache_index_[key];
+        if(index<0 || static_cast<size_t>(index)>=cache_.size()) return nullptr;
+        auto& entry=cache_[static_cast<size_t>(index)];
+        if(entry.layer!=layer || entry.expert!=expert) return nullptr;
+        if(touch) entry.used=++cache_clock_;
+        return &entry;
+    }
+    void cache_expert(const Qwen4ExpertViews& views,int layer,int expert) {
+        if(!cache_limit_ || lookup(layer,expert)) return;
+        if(layer<0 || layer>=40 || expert<0 || expert>=256 || expert_frequency_[size_t(layer)*256+expert]<cache_min_hits_) return;
+        if(views.gate.type!=views.up.type || !strata::kernels::native_expert_supported(views.gate.type,views.down.type,2048,512)) return;
+        const auto layout=strata::kernels::native_expert_layout(views.gate.type,views.down.type,2048,512);
+        if(layout.bytes>cache_limit_ || layout.bytes>cache_staging_bytes_) return;
+        // Reserve an equal byte budget for every trunk layer. A global
+        // arrival-ordered fill can exhaust a small cache in early layers and
+        // leave later layers permanently CPU-only. This mirrors Strata's
+        // measured per-layer admission policy; retain a global opt-out for A/B.
+        if(cache_per_layer_) {
+            const size_t layer_index=static_cast<size_t>(layer);
+            const size_t layer_limit=cache_limit_/40+(layer_index<cache_limit_%40?1:0);
+            if(cache_layer_bytes_[layer_index]+layout.bytes>layer_limit) return;
+        }
+        if(cache_bytes_+layout.bytes>cache_limit_) {
+            cache_full_=true; cache_stop_reason_="configured-cache-limit"; return;
+        }
+        if(cache_full_) return;
+        // Overcommit: the reported "free" figure hides VRAM held by other
+        // applications that is not actively being used. Try the allocation and
+        // only stop once the driver actually refuses; a small guard keeps the
+        // compute stream and staging from starving.
+        size_t free=0,total=0; ck(cudaMemGetInfo(&free,&total));
+        if(free<32*1024*1024) {
+            cache_full_=true; cache_stop_reason_="32MiB-safety-floor"; cache_stop_free_bytes_=free; return;
+        }
+        int stage_slot=-1;
+        for(int n=0;n<kCacheStageSlots;++n) {
+            const int candidate=(cache_staging_next_+n)%kCacheStageSlots;
+            if(!cache_staging_busy_[static_cast<size_t>(candidate)]) { stage_slot=candidate; break; }
+            const cudaError_t status=cudaEventQuery(cache_staging_free_[static_cast<size_t>(candidate)]);
+            if(status==cudaSuccess) {
+                cache_staging_busy_[static_cast<size_t>(candidate)]=false;
+                stage_slot=candidate;
+                break;
+            }
+            if(status!=cudaErrorNotReady) ck(status);
+        }
+        if(stage_slot<0) {
+            stage_slot=cache_staging_next_;
+            ck(cudaEventSynchronize(cache_staging_free_[static_cast<size_t>(stage_slot)]));
+            cache_staging_busy_[static_cast<size_t>(stage_slot)]=false;
+        }
+        cache_staging_next_=(stage_slot+1)%kCacheStageSlots;
+        void* p=nullptr;
+        const cudaError_t allocation_status=cudaMalloc(&p,layout.bytes);
+        if(allocation_status!=cudaSuccess) {
+            (void)cudaGetLastError(); cache_full_=true; cache_stop_reason_="cudaMalloc-failed";
+            cache_stop_free_bytes_=free; cache_stop_cuda_error_=static_cast<int>(allocation_status); return;
+        }
+        try {
+            void* staging=cache_staging_slots_[static_cast<size_t>(stage_slot)];
+            if(stage_qwen4_expert(staging,cache_staging_bytes_,views,expert)!=layout.bytes) throw std::runtime_error("Qwen4 cache layout mismatch");
+            ck(upload_expert(p,layout.bytes,staging,layout.bytes,cache_upload_stream_));
+            ck(cudaEventRecord(cache_staging_free_[static_cast<size_t>(stage_slot)],cache_upload_stream_));
+            ck(cudaEventRecord(cache_upload_done_,cache_upload_stream_));
+            cache_staging_busy_[static_cast<size_t>(stage_slot)]=true;
+            cache_uploads_pending_=true;
+            const int32_t index=static_cast<int32_t>(cache_.size());
+            cache_.push_back({layer,expert,layout.bytes,p,++cache_clock_});
+            cache_index_[static_cast<size_t>(layer)*256+static_cast<size_t>(expert)]=index;
+            cache_bytes_+=layout.bytes; cache_layer_bytes_[static_cast<size_t>(layer)]+=layout.bytes;
+        } catch(...) { (void)cudaStreamSynchronize(cache_upload_stream_); cudaFree(p); throw; }
+    }
+    void seed_experts_from_prompt() {
+        if(!seed_decode_cache_ || !cache_limit_ || !cache_.empty() || probe_mode_ || mtp_enabled_) return;
+        for(int layer=0;layer<40;++layer) {
+            const auto& counts=prompt_route_counts_[layer];
+            std::array<int,256> ids{};
+            std::iota(ids.begin(),ids.end(),0);
+            std::partial_sort(ids.begin(),ids.begin()+seed_experts_per_layer_,ids.end(),[&](int a,int b) {
+                return counts[a]==counts[b]?a<b:counts[a]>counts[b];
+            });
+            for(int slot=0;slot<seed_experts_per_layer_;++slot) {
+                const int id=ids[slot];
+                if(counts[id]<2) break;
+                auto& frequency=expert_frequency_[static_cast<size_t>(layer)*256+static_cast<size_t>(id)];
+                frequency=std::max(frequency,static_cast<float>(cache_min_hits_));
+                cache_expert(expert_views_[layer],layer,id);
+            }
+        }
+        if(!cache_.empty()) std::fprintf(stderr,"Qwen4 decode expert cache seeded from prompt: %zu experts, %zu MiB\n",
+                                        cache_.size(),cache_bytes_/1048576);
+    }
+    int stage_transient_gpu_misses(int layer,const std::array<int32_t,8>& ids,
+                                   const Qwen4ExpertViews& views,std::array<void*,8>& hits,
+                                   std::array<int,8>& cpu_misses,int& cpu_miss_count) {
+        if(transient_gpu_slots_<=0 || cpu_miss_count<=0) return 0;
+        if(!strata::kernels::native_expert_supported(views.gate.type,views.down.type,2048,512)) return 0;
+        if(transient_spare_only_ && cpu_miss_count<5) return 0;
+        std::array<std::pair<float,int>,8> candidates{};
+        int candidate_count=0;
+        for(int n=0;n<cpu_miss_count;++n) {
+            const int i=cpu_misses[n];
+            const float frequency=expert_frequency_[static_cast<size_t>(layer)*256+static_cast<size_t>(ids[i])];
+            // Let recurrent misses reach the normal admission threshold; only
+            // transiently stream experts that have not earned residency yet.
+            if(frequency<cache_min_hits_) candidates[static_cast<size_t>(candidate_count++)]={frequency,i};
+        }
+        if(candidate_count==0) return 0;
+        std::sort(candidates.begin(),candidates.begin()+candidate_count,[](const auto& a,const auto& b) {
+            return a.first!=b.first ? a.first>b.first : a.second<b.second;
+        });
+        const auto layout=strata::kernels::native_expert_layout(views.gate.type,views.down.type,2048,512);
+        if(layout.bytes>cache_staging_bytes_) return 0;
+        int staged=0;
+        for(int slot=0;slot<std::min(candidate_count,transient_gpu_slots_);++slot) {
+            const int i=candidates[static_cast<size_t>(slot)].second;
+            int stage_slot=-1;
+            for(int n=0;n<kCacheStageSlots;++n) {
+                const int candidate=(cache_staging_next_+n)%kCacheStageSlots;
+                if(!cache_staging_busy_[static_cast<size_t>(candidate)]) { stage_slot=candidate; break; }
+                const cudaError_t status=cudaEventQuery(cache_staging_free_[static_cast<size_t>(candidate)]);
+                if(status==cudaSuccess) {
+                    cache_staging_busy_[static_cast<size_t>(candidate)]=false;
+                    stage_slot=candidate;
+                    break;
+                }
+                if(status!=cudaErrorNotReady) ck(status);
+            }
+            if(stage_slot<0) {
+                if(transient_spare_only_) break;
+                stage_slot=cache_staging_next_;
+                ck(cudaEventSynchronize(cache_staging_free_[static_cast<size_t>(stage_slot)]));
+                cache_staging_busy_[static_cast<size_t>(stage_slot)]=false;
+            }
+            cache_staging_next_=(stage_slot+1)%kCacheStageSlots;
+            void* staging=cache_staging_slots_[static_cast<size_t>(stage_slot)];
+            if(strata::runtime::stage_qwen4_expert(staging,cache_staging_bytes_,views,
+                                                   static_cast<uint64_t>(ids[i]))!=layout.bytes)
+                throw std::runtime_error("Qwen4 transient expert layout mismatch");
+            const cudaError_t upload=strata::runtime::upload_expert(transient_gpu_experts_[static_cast<size_t>(slot)],
+                cache_staging_bytes_,staging,layout.bytes,cache_upload_stream_);
+            if(upload!=cudaSuccess) { (void)cudaGetLastError(); continue; }
+            ck(cudaEventRecord(cache_staging_free_[static_cast<size_t>(stage_slot)],cache_upload_stream_));
+            cache_staging_busy_[static_cast<size_t>(stage_slot)]=true;
+            hits[static_cast<size_t>(i)]=transient_gpu_experts_[static_cast<size_t>(slot)];
+            transient_gpu_bytes_+=layout.bytes;
+            ++staged;
+        }
+        if(staged>0) {
+            ck(cudaEventRecord(transient_upload_ready_,cache_upload_stream_));
+            transient_gpu_expert_count_+=static_cast<uint64_t>(staged);
+            int kept=0;
+            for(int n=0;n<cpu_miss_count;++n) {
+                const int i=cpu_misses[static_cast<size_t>(n)];
+                if(!hits[static_cast<size_t>(i)]) cpu_misses[static_cast<size_t>(kept++)]=i;
+            }
+            cpu_miss_count=kept;
+        }
+        return staged;
+    }
+    // Optional Strata-style cache adaptation: periodically decay route counts,
+    // then replace a cold resident expert with a more frequently routed expert
+    // from the same layer. Reusing the existing allocation avoids cudaMalloc and
+    // preserves the fixed per-layer quantized layout.
+    void adapt_expert_cache() {
+        if(!cache_adapt_ || !cache_requested_ || !cache_full_ || cache_.empty()) return;
+        if(++cache_adapt_steps_%cache_adapt_every_!=0) return;
+        if(cache_uploads_pending_) ck(cudaEventSynchronize(cache_upload_done_));
+        for(auto& frequency:expert_frequency_) frequency*=cache_adapt_decay_;
+        ++cache_adapt_rounds_;
+        const auto hottest_miss=[&](int layer) {
+            const size_t offset=static_cast<size_t>(layer)*256;
+            int best=-1;
+            for(int expert=0;expert<256;++expert) {
+                const auto key=offset+static_cast<size_t>(expert);
+                if(cache_index_[key]>=0 || expert_frequency_[key]<static_cast<float>(cache_min_hits_)) continue;
+                if(best<0 || expert_frequency_[key]>expert_frequency_[offset+static_cast<size_t>(best)])
+                    best=expert;
+            }
+            return best;
+        };
+        std::array<int,40> hottest{};
+        if(cache_adapt_indexed_)
+            for(int layer=0;layer<40;++layer) hottest[layer]=hottest_miss(layer);
+        for(int swap=0;swap<cache_adapt_swaps_;++swap) {
+            std::array<int,40> source_layer{};
+            for(int l=0;l<40;++l) source_layer[l]=l;
+            if(cache_cross_layer_ && cache_adapt_indexed_ && !cache_per_layer_) {
+                // Equal formats and geometry guarantee identical packed slot sizes.
+                for(int l=0;l<40;++l) {
+                    float peak=-1.0f;
+                    for(int j=0;j<40;++j) {
+                        if(hottest[j]<0 || expert_views_[j].gate.type!=expert_views_[l].gate.type ||
+                           expert_views_[j].up.type!=expert_views_[l].up.type ||
+                           expert_views_[j].down.type!=expert_views_[l].down.type) continue;
+                        const float heat=expert_frequency_[size_t(j)*256+hottest[j]];
+                        if(heat>peak) { peak=heat; source_layer[l]=j; }
+                    }
+                }
+            }
+            int best_slot=-1,best_expert=-1,best_layer=-1;
+            float best_score=0.0f;
+            for(size_t slot=0;slot<cache_.size();++slot) {
+                const auto& victim=cache_[slot];
+                const int layer=source_layer[victim.layer];
+                const size_t layer_offset=static_cast<size_t>(layer)*256;
+                const float victim_heat=expert_frequency_[size_t(victim.layer)*256+victim.expert];
+                const int first=cache_adapt_indexed_?hottest[layer]:0;
+                if(first<0) continue;
+                const int last=cache_adapt_indexed_?first+1:256;
+                for(int expert=first;expert<last;++expert) {
+                    if(cache_index_[layer_offset+static_cast<size_t>(expert)]>=0) continue;
+                    const float candidate_heat=expert_frequency_[layer_offset+static_cast<size_t>(expert)];
+                    if(candidate_heat<static_cast<float>(cache_min_hits_)) continue;
+                    const float ratio=candidate_heat/std::max(victim_heat,0.25f);
+                    if(ratio<=cache_adapt_gain_) continue;
+                    float score=cache_adapt_absolute_?candidate_heat-victim_heat:ratio;
+                    // Rank eligible swaps by measured CPU pressure per MiB.
+                    // Do not displace a hotter layer solely for a cheap slot.
+                    if(cache_cost_) {
+                        const float incoming=50.f+miss_cost_us_[layer];
+                        const float outgoing=50.f+miss_cost_us_[victim.layer];
+                        score=(candidate_heat*incoming-victim_heat*outgoing)*
+                            (1048576.f/float(victim.bytes));
+                    }
+                    if(score>best_score) { best_score=score; best_slot=static_cast<int>(slot); best_expert=expert; best_layer=layer; }
+                }
+            }
+            if(best_slot<0 || best_expert<0) break;
+            auto& entry=cache_[static_cast<size_t>(best_slot)];
+            const int layer=best_layer,old_layer=entry.layer,old_expert=entry.expert;
+            const auto& views=expert_views_[static_cast<size_t>(layer)];
+            const auto layout=strata::kernels::native_expert_layout(views.gate.type,views.down.type,2048,512);
+            if(layout.bytes!=entry.bytes || layout.bytes>cache_staging_bytes_) break;
+            int stage_slot=-1;
+            for(int n=0;n<kCacheStageSlots;++n) {
+                const int candidate=(cache_staging_next_+n)%kCacheStageSlots;
+                if(!cache_staging_busy_[static_cast<size_t>(candidate)]) { stage_slot=candidate; break; }
+                const cudaError_t status=cudaEventQuery(cache_staging_free_[static_cast<size_t>(candidate)]);
+                if(status==cudaSuccess) {
+                    cache_staging_busy_[static_cast<size_t>(candidate)]=false;
+                    stage_slot=candidate;
+                    break;
+                }
+                if(status!=cudaErrorNotReady) ck(status);
+            }
+            if(stage_slot<0) {
+                stage_slot=cache_staging_next_;
+                ck(cudaEventSynchronize(cache_staging_free_[static_cast<size_t>(stage_slot)]));
+                cache_staging_busy_[static_cast<size_t>(stage_slot)]=false;
+            }
+            cache_staging_next_=(stage_slot+1)%kCacheStageSlots;
+            void* staging=cache_staging_slots_[static_cast<size_t>(stage_slot)];
+            if(stage_qwen4_expert(staging,cache_staging_bytes_,views,best_expert)!=entry.bytes)
+                throw std::runtime_error("Qwen4 adaptive cache layout mismatch");
+            ck(upload_expert(entry.device,entry.bytes,staging,entry.bytes,cache_upload_stream_));
+            ck(cudaEventRecord(cache_staging_free_[static_cast<size_t>(stage_slot)],cache_upload_stream_));
+            ck(cudaEventRecord(cache_upload_done_,cache_upload_stream_));
+            cache_staging_busy_[static_cast<size_t>(stage_slot)]=true;
+            cache_uploads_pending_=true;
+            cache_index_[static_cast<size_t>(old_layer)*256+static_cast<size_t>(old_expert)]=-1;
+            cache_index_[static_cast<size_t>(layer)*256+static_cast<size_t>(best_expert)]=best_slot;
+            cache_layer_bytes_[old_layer]-=entry.bytes;
+            cache_layer_bytes_[layer]+=entry.bytes;
+            entry.layer=layer;
+            entry.expert=best_expert;
+            if(cache_adapt_indexed_) hottest[layer]=hottest_miss(layer);
+            if(old_layer!=layer) hottest[old_layer]=hottest_miss(old_layer);
+            entry.used=++cache_clock_;
+            ++cache_adapt_swaps_total_;
+        }
+    }
+    // Try to keep every trunk layer resident. If a 4 GB card cannot fit them
+    // alongside the state and expert cache, fall back to the original per-token
+    // streaming path so low-VRAM configurations still run.
+    bool try_resident_layers() {
+        if(const char* force=std::getenv("STRATA_QWEN4_RESIDENT"); force && std::string(force)=="0") return false;
+        try {
+            resident_layers_.reserve(40);
+            for(int l=0;l<40;++l) {
+                resident_layers_.push_back(l%4==3
+                    ? strata::core::Qwen4LayerWeights::load_qsa(model_,l,hc_up_scratch_,hc_down_scratch_)
+                    : strata::core::Qwen4LayerWeights::load_gdn(model_,l,hc_up_scratch_,hc_down_scratch_));
+            }
+            if(profile_) {
+                size_t accounted=0;
+                for(const auto& layer:resident_layers_) accounted+=layer->bytes();
+                std::fprintf(stderr,"VRAM dense accounted=%zu MiB\n",accounted/1048576);
+            }
+            return true;
+        } catch(const std::exception& e) {
+            resident_layers_.clear();
+            (void)cudaGetLastError();
+            std::cerr << "Qwen4: dense residency unavailable (" << e.what() << "); streaming layers per token\n";
+            return false;
+        }
+    }
+    int launch_cached_experts(int layer,const std::array<int32_t,8>& ids,const std::array<void*,8>& hits,
+                              const float* mixed,float* output,cudaStream_t stream,bool wait_transient=false) {
+        const int groups=static_cast<int>(std::count_if(hits.begin(),hits.end(),[](void* p){return p!=nullptr;}));
+        if(groups==0) return 0;
+        if(cache_uploads_pending_) ck(cudaStreamWaitEvent(stream,cache_upload_done_,0));
+        if(wait_transient) ck(cudaStreamWaitEvent(stream,transient_upload_ready_,0));
+        auto* dptr=static_cast<unsigned long long*>(expert_ptr_);
+        auto* dstart=static_cast<int32_t*>(expert_start_);
+        auto* dcount=static_cast<int32_t*>(expert_count_);
+        auto* ddst=static_cast<int32_t*>(expert_dst_);
+        auto* dtok=static_cast<int32_t*>(expert_token_);
+        strata::kernels::quantize_q8_1_rows(mixed,1,2048,expert_q_,stream);
+        const auto& views=expert_views_[static_cast<size_t>(layer)];
+        const auto layout=strata::kernels::native_expert_layout(views.gate.type,views.down.type,2048,512);
+        int j=0;
+        for(int i=0;i<8;++i) if(hits[i]) {
+            if(ids[i]<0 || ids[i]>=256) throw std::runtime_error("Qwen4 router expert out of range");
+            hit_ptr_[j]=reinterpret_cast<unsigned long long>(hits[i]);
+            hit_start_[j]=j;
+            hit_dst_[j]=i; hit_tok_[j]=0; ++j;
+        }
+        hit_start_[j]=j;
+        hit_count_[0]=j;
+        ck(cudaMemcpyAsync(dptr,hit_ptr_.data(),size_t(j)*sizeof(hit_ptr_[0]),cudaMemcpyHostToDevice,stream));
+        ck(cudaMemcpyAsync(dstart,hit_start_.data(),size_t(j+1)*sizeof(hit_start_[0]),cudaMemcpyHostToDevice,stream));
+        ck(cudaMemcpyAsync(dcount,hit_count_.data(),sizeof(hit_count_[0]),cudaMemcpyHostToDevice,stream));
+        ck(cudaMemcpyAsync(ddst,hit_dst_.data(),size_t(j)*sizeof(hit_dst_[0]),cudaMemcpyHostToDevice,stream));
+        ck(cudaMemcpyAsync(dtok,hit_tok_.data(),size_t(j)*sizeof(hit_tok_[0]),cudaMemcpyHostToDevice,stream));
+        strata::kernels::native_expert_grouped(layout,dptr,dstart,dcount,ddst,dtok,
+            j,j,expert_q_,expert_scratch_,output,stream,0);
+        // On WDDM, submit this small branch before the host starts waiting on
+        // the CPU pool. This is a nonblocking query, matching Qwen3.6's measured
+        // event-MoE flush point and allowing the cached experts to run in parallel.
+        const cudaError_t submitted=cudaStreamQuery(stream);
+        if(submitted!=cudaSuccess && submitted!=cudaErrorNotReady) ck(submitted);
+        return j;
+    }
+    void merge_cached_experts(float* destination,const std::array<void*,8>& hits,const float* cached_parts) {
+        for(int i=0;i<8;++i) if(hits[i])
+            ck(cudaMemcpyAsync(destination+i*2048,cached_parts+i*2048,2048*sizeof(float),
+                               cudaMemcpyDeviceToDevice,stream_));
+    }
+    void decode_graph_cpu_layer(int layer) {
+        std::array<int32_t,8> ids{};
+        std::copy_n(decode_doorbell_.h_ids,ids.size(),ids.data());
+        const float* input=decode_doorbell_.h_x_f;
+        const auto& views=expert_views_[static_cast<size_t>(layer)];
+        const auto& fmt=expert_formats_[static_cast<size_t>(layer)];
+        if(act_.size()<static_cast<size_t>(fmt.act_bytes)) act_.resize(fmt.act_bytes);
+        strata::kernels::cpu::native_quant_act(fmt,input,act_.data());
+        if(fast_cpu_) {
+            if(fmt.gu_act!=15 || fmt.d_act!=15) throw std::runtime_error("fast Qwen4 CPU path requires GGML Q8_K activations");
+            convert_q8k(act_.data(),8,act_q8k_.data());
+        }
+        const int pool=cpu_->threads();
+        const int chunks=std::max(1,pool/std::gcd(8,pool));
+        cpu_->run(8*chunks,[&](int t) {
+            const int i=t/chunks,c=t%chunks;
+            if(ids[i]<0 || ids[i]>=256) throw std::runtime_error("Qwen4 graph router expert out of range");
+            const int r0=512*c/chunks,r1=512*(c+1)/chunks;
+            if(fast_cpu_) {
+                const auto dot=sq::dot_fn(views.gate.type);
+                if(!dot) throw std::runtime_error("optimized CPU gate/up kernel missing for Qwen4");
+                const auto* gate=views.gate.expert_data(ids[i]); const auto* up=views.up.expert_data(ids[i]);
+                for(int r=r0;r<r1;++r) {
+                    const float g=dot(gate+size_t(r)*views.gate.row_bytes,act_q8k_.data(),8);
+                    const float u=dot(up+size_t(r)*views.up.row_bytes,act_q8k_.data(),8);
+                    ff_bufs_[i][r]=(g/(1.f+std::exp(-g)))*u;
+                }
+            } else {
+                strata::kernels::cpu::native_gu_rows_mapped(fmt,views.gate.expert_data(ids[i]),
+                    views.up.expert_data(ids[i]),act_.data(),ff_bufs_[i].data(),r0,r1);
+            }
+        });
+        cpu_->run(8,[&](int i) {
+            auto& hq=hq_bufs_[i];
+            if(hq.size()<static_cast<size_t>(fmt.h_bytes)) hq.resize(fmt.h_bytes);
+            strata::kernels::cpu::native_quant_h(fmt,ff_bufs_[i].data(),hq.data());
+            if(fast_cpu_) convert_q8k(hq.data(),2,down_q8k_[i].data());
+        });
+        cpu_->run(8*chunks,[&](int t) {
+            const int i=t/chunks,c=t%chunks;
+            if(ids[i]<0 || ids[i]>=256) throw std::runtime_error("Qwen4 graph router expert out of range");
+            const int r0=2048*c/chunks,r1=2048*(c+1)/chunks;
+            if(fast_cpu_) {
+                const auto dot=sq::dot_fn(views.down.type);
+                if(!dot) throw std::runtime_error("optimized CPU down kernel missing for Qwen4");
+                const auto* down=views.down.expert_data(ids[i]);
+                for(int r=r0;r<r1;++r)
+                    static_cast<float*>(decode_graph_parts_)[i*2048+r]=
+                        dot(down+size_t(r)*views.down.row_bytes,down_q8k_[i].data(),2);
+            } else {
+                strata::kernels::cpu::native_down_rows_mapped(fmt,views.down.expert_data(ids[i]),
+                    hq_bufs_[i].data(),static_cast<float*>(decode_graph_parts_)+i*2048,r0,r1);
+            }
+        });
+    }
+    static void decode_graph_cpu_callback(void* opaque) {
+        const auto* context=static_cast<const DecodeGraphContext*>(opaque);
+        try {
+            context->owner->decode_graph_cpu_layer(context->layer);
+        } catch(...) {
+            auto& self=*context->owner;
+            std::lock_guard<std::mutex> lock(self.decode_graph_error_mutex_);
+            if(!self.decode_graph_error_) self.decode_graph_error_=std::current_exception();
+            std::fill_n(static_cast<float*>(self.decode_graph_parts_),8*2048,0.0f);
+        }
+    }
+    void capture_decode_graph() {
+        if(decode_graph_) return;
+        if(!decode_graph_enabled_ || !layers_resident_ || !decode_graph_cpu_stream_ || !decode_graph_parts_)
+            throw std::logic_error("Qwen4 decode graph prerequisites are not satisfied");
+        ck(cudaStreamSynchronize(stream_));
+        ck(cudaStreamSynchronize(decode_graph_cpu_stream_));
+        cudaGraph_t graph=nullptr;
+        capturing_decode_graph_=true;
+        strata::core::Doorbell graph_doorbell=decode_doorbell_;
+        graph_doorbell.ready_event=nullptr;
+        std::string error;
+        try {
+            ck(cudaStreamBeginCapture(stream_,cudaStreamCaptureModeThreadLocal));
+            for(int layer=0;layer<40;++layer) {
+                const bool q=layer%4==3;
+                auto* w=resident_layers_[static_cast<size_t>(layer)].get();
+                if(hc_up_scratch_ || hc_down_scratch_)
+                    w->materialize_hc(stream_,block_.packed_hc_up,block_.packed_hc_down);
+                if(!layer_validated_[static_cast<size_t>(layer)]) {
+                    if(!strata::core::check_layer(w->table(),g_,layer,error)) throw std::runtime_error(error);
+                    layer_validated_[static_cast<size_t>(layer)]=true;
+                }
+                strata::core::QsaState unused{};
+                auto& qs=q?qsa_[layer/4]:unused;
+                if(!q) {
+                    const int ordinal=layer-layer/4;
+                    gdn_.state=states_+ordinal*state_floats;
+                    gdn_.conv_state=gdn_.state+128*128*32;
+                }
+                if(!strata::core::block_layer_pre(w->table(),g_,layer,pos_,0,gdn_,qs,qb_,moe_,8,
+                        block_,stream_,error,&graph_doorbell,&pr_)) throw std::runtime_error(error);
+                ck(cudaEventRecord(decode_graph_fork_,stream_));
+                ck(cudaStreamWaitEvent(decode_graph_cpu_stream_,decode_graph_fork_,0));
+                ck(cudaLaunchHostFunc(decode_graph_cpu_stream_,&Qwen4Model::decode_graph_cpu_callback,
+                                      &decode_graph_contexts_[static_cast<size_t>(layer)]));
+                ck(cudaMemcpyAsync(parts_dev_,decode_graph_parts_,8*2048*sizeof(float),
+                                   cudaMemcpyHostToDevice,decode_graph_cpu_stream_));
+                ck(cudaEventRecord(decode_graph_join_,decode_graph_cpu_stream_));
+                ck(cudaStreamWaitEvent(stream_,decode_graph_join_,0));
+                if(!strata::core::block_layer_post(w->table(),g_,layer,8,moe_,block_,parts_dev_,stream_,error))
+                    throw std::runtime_error(error);
+            }
+            ck(cudaStreamEndCapture(stream_,&graph));
+            capturing_decode_graph_=false;
+        } catch(...) {
+            if(capturing_decode_graph_) {
+                (void)cudaStreamEndCapture(stream_,&graph);
+                capturing_decode_graph_=false;
+            }
+            if(graph) cudaGraphDestroy(graph);
+            throw;
+        }
+        size_t nodes=0;
+        ck(cudaGraphGetNodes(graph,nullptr,&nodes));
+        ck(cudaGraphInstantiate(&decode_graph_,graph,0));
+        ck(cudaGraphDestroy(graph));
+        std::fprintf(stderr,"Qwen4 decode graph: captured 40 layers, %zu nodes, CPU expert callbacks, cache off\n",nodes);
+    }
+    bool run_gdn_route_graph(const strata::core::WeightTable& table,int layer,std::string& error) {
+        auto& executable=gdn_route_graphs_[layer];
+        if(!executable) {
+            cudaGraph_t graph=nullptr;
+            cudaError_t status=cudaStreamBeginCapture(stream_,cudaStreamCaptureModeThreadLocal);
+            bool captured=false;
+            if(status==cudaSuccess) {
+                auto doorbell=decode_doorbell_;
+                doorbell.ready_event=nullptr;
+                try {
+                    strata::core::QsaState unused{};
+                    captured=strata::core::block_layer_pre(table,g_,layer,0,0,gdn_,unused,qb_,moe_,8,
+                        block_,stream_,error,&doorbell,nullptr,0,0,true);
+                } catch(const std::exception& exception) {
+                    error=exception.what();
+                }
+                status=cudaStreamEndCapture(stream_,&graph);
+                if(captured && status==cudaSuccess) status=cudaGraphInstantiate(&executable,graph,0);
+                if(graph) cudaGraphDestroy(graph);
+            }
+            if(!captured || status!=cudaSuccess) {
+                (void)cudaGetLastError();
+                gdn_route_graph_enabled_=false;
+                std::fprintf(stderr,"Qwen4 GDN route graph fallback: layer=%d CUDA=%s %s\n",
+                    layer,cudaGetErrorString(status),error.c_str());
+                error.clear();
+                return false;
+            }
+            if(layer==0) std::fprintf(stderr,"Qwen4 decode: GDN route graphs enabled with CPU/GPU expert overlap\n");
+        }
+        ck(cudaGraphLaunch(executable,stream_));
+        ck(cudaEventRecord(decode_route_ready_,stream_));
+        if(strata::core::layer_shared_early() &&
+           !strata::core::moe_shared(table,g_,layer,moe_,block_.mixed,stream_,error))
+            throw std::runtime_error(error);
+        return true;
+    }
+    // One implementation of the scalar expert scheduler for decode and lookup
+    // verification. No CPU workers share scratch with another token.
+    template<class Lap>
+    void run_misses(int layer,const std::array<int32_t,8>& ids,const std::array<int,8>& cpu_misses,
+                    int cpu_miss_count,const float* cpu_input,float* cpu_parts,bool event_moe,
+                    const int& cached_groups,const Lap& lap,double& t_cpu_gu,double& t_cpu_hq_work) {
+        using Clock=std::chrono::steady_clock;
+        const auto ms=[](Clock::time_point a,Clock::time_point b){ return std::chrono::duration<double,std::milli>(b-a).count(); };
+        const auto& views=expert_views_[layer];
+        const auto& fmt=expert_formats_[layer];
+        if(act_.size()<static_cast<size_t>(fmt.act_bytes)) act_.resize(fmt.act_bytes);
+        if(vector_quant_decode_ && fmt.gu_act==15)
+            strata::kernels::cpu::q8k_quant_avx2(cpu_input,act_.data(),fmt.n_embd);
+        else strata::kernels::cpu::native_quant_act(fmt,cpu_input,act_.data());
+        const bool sample_cost=cache_cost_ && event_moe && !in_probe_ && (pos_&3)==0;
+        const auto cost_start=sample_cost?Clock::now():Clock::time_point{};
+        const bool avx_gu=decode_iq_avx_ && fmt.gu_act==15 && strata::kernels::cpu::iq256_supported(fmt.gu_type);
+        const bool avx_down=decode_iq_avx_ && fmt.d_act==15 && strata::kernels::cpu::iq256_supported(fmt.d_type);
+        if(fast_cpu_ && (fmt.gu_act!=15 || fmt.d_act!=15))
+            throw std::runtime_error("fast Qwen4 CPU path requires GGML Q8_K activations");
+        if(fast_cpu_ || avx_gu) convert_q8k(act_.data(),8,act_q8k_.data(),iq_natural_only_ && !fast_cpu_);
+        // The row splits are exact, but dispatch only tasks for cache
+        // misses. The old fixed eight-expert grid submitted empty work
+        // for every GPU-cache hit three times per layer.
+        const int pool=cpu_->threads();
+        // Cache hits shrink this layer's CPU work to only a few experts.
+        // Keep enough row tasks to feed the worker pool instead of using
+        // the fixed eight-expert partition (which leaves most workers idle
+        // when only one or two experts missed the GPU cache).
+        const int chunks=std::max(decode_expert_min_chunks_,(pool+cpu_miss_count-1)/cpu_miss_count);
+        std::array<std::atomic<int>,8> gate_chunks_left{};
+        if(fuse_hidden_quant_) for(int m=0;m<cpu_miss_count;++m)
+            gate_chunks_left[static_cast<size_t>(cpu_misses[m])].store(chunks,std::memory_order_relaxed);
+        std::atomic<int64_t> quant_worker_ns{0};
+        const auto quant_hidden=[&](int i) {
+            const auto qbegin=profile_?Clock::now():Clock::time_point{};
+            auto& hq=hq_bufs_[i];
+            if(hq.size()<static_cast<size_t>(fmt.h_bytes)) hq.resize(fmt.h_bytes);
+            if(vector_quant_decode_ && fmt.d_act==15)
+                strata::kernels::cpu::q8k_quant_avx2(ff_bufs_[i].data(),hq.data(),fmt.n_ff);
+            else strata::kernels::cpu::native_quant_h(fmt,ff_bufs_[i].data(),hq.data());
+            if(fast_cpu_ || avx_down) convert_q8k(hq.data(),2,down_q8k_[i].data(),iq_natural_only_ && !fast_cpu_);
+            if(profile_) quant_worker_ns.fetch_add(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-qbegin).count(),
+                std::memory_order_relaxed);
+        };
+        std::array<std::atomic<int>,8> ready{};
+        const bool pipeline=pipeline_cpu_experts_ && fuse_hidden_quant_ && !profile_;
+        const bool dynamic=pipeline && ready_queue_ && cpu_miss_count>1;
+        // When one expert waits on a slow gate worker, give the
+        // next down tasks to experts that already have quantized rows.
+        const bool ordered=pipeline && ready_order_down_ && cpu_miss_count>1;
+        const int down_chunks=split_down_rows_ ? 2*chunks : chunks;
+        const auto boundary=[&](int n,int c,int count) {
+            return align_expert_rows_ ? 16*((n/16*c+count/2)/count) : n*c/count;
+        };
+        std::atomic<int> completed{0};
+        const auto gate_task=[&](int t) {
+            const int i=cpu_misses[t/chunks],c=t%chunks;
+            if(ids[i]<0 || ids[i]>=256) throw std::runtime_error("Qwen4 router expert out of range");
+            const int r0=boundary(512,c,chunks),r1=boundary(512,c+1,chunks);
+            if(fast_cpu_) {
+                const auto dot=sq::dot_fn(views.gate.type);
+                if(!dot) throw std::runtime_error("optimized CPU gate/up kernel missing for Qwen4");
+                const auto* gate=views.gate.expert_data(ids[i]); const auto* up=views.up.expert_data(ids[i]);
+                for(int r=r0;r<r1;++r) {
+                    const float g=dot(gate+size_t(r)*views.gate.row_bytes,act_q8k_.data(),8);
+                    const float u=dot(up+size_t(r)*views.up.row_bytes,act_q8k_.data(),8);
+                    ff_bufs_[i][r]=(g/(1.f+std::exp(-g)))*u;
+                }
+            } else if(avx_gu && pair_iq_rows_ &&
+                strata::kernels::cpu::iq256_gu_separate(fmt.gu_type,views.gate.expert_data(ids[i]),
+                    views.up.expert_data(ids[i]),fmt.gu_row,static_cast<int>(fmt.n_embd),
+                    act_q8k_.data(),ff_bufs_[i].data(),r0,r1)) {
+                // The paired AVX2 kernel already wrote the gated hidden row.
+            } else if(avx_gu) {
+                const void* activation=act_q8k_.data();
+                float* gate_out=ff_bufs_[i].data();
+                std::array<float,512> up;
+                float* up_out=up.data();
+                strata::kernels::cpu::iq256_rows(fmt.gu_type,views.gate.expert_data(ids[i]),fmt.gu_row,
+                    static_cast<int>(fmt.n_embd),&activation,1,&gate_out,r0,r1);
+                strata::kernels::cpu::iq256_rows(fmt.gu_type,views.up.expert_data(ids[i]),fmt.gu_row,
+                    static_cast<int>(fmt.n_embd),&activation,1,&up_out,r0,r1);
+                for(int r=r0;r<r1;++r) {
+                    const float g=gate_out[r];
+                    gate_out[r]=(g/(1.f+std::exp(-g)))*up[r];
+                }
+            } else {
+                strata::kernels::cpu::native_gu_rows_mapped(fmt,views.gate.expert_data(ids[i]),views.up.expert_data(ids[i]),act_.data(),ff_bufs_[i].data(),r0,r1);
+            }
+            if(fuse_hidden_quant_ && gate_chunks_left[static_cast<size_t>(i)].fetch_sub(1,std::memory_order_acq_rel)==1) {
+                quant_hidden(i);
+                if(dynamic) {
+                    ready[i].store(down_chunks,std::memory_order_release);
+                } else if(pipeline) {
+                    const int slot=ordered?completed.fetch_add(1,std::memory_order_relaxed):i;
+                    ready[slot].store(i+1,std::memory_order_release);
+                    ready[slot].notify_all();
+                }
+            }
+        };
+        const auto down_rows=[&](int i,int c) {
+            if(ids[i]<0 || ids[i]>=256) throw std::runtime_error("Qwen4 router expert out of range");
+            const int r0=boundary(2048,c,down_chunks),r1=boundary(2048,c+1,down_chunks);
+            if(fast_cpu_) {
+                const auto dot=sq::dot_fn(views.down.type);
+                if(!dot) throw std::runtime_error("optimized CPU down kernel missing for Qwen4");
+                const auto* down=views.down.expert_data(ids[i]);
+                for(int r=r0;r<r1;++r)
+                    cpu_parts[i*2048+r]=dot(down+size_t(r)*views.down.row_bytes,down_q8k_[i].data(),2);
+            } else if(avx_down) {
+                const void* activation=down_q8k_[i].data();
+                float* output=cpu_parts+i*2048;
+                strata::kernels::cpu::iq256_rows(fmt.d_type,views.down.expert_data(ids[i]),fmt.d_row,
+                    static_cast<int>(fmt.n_ff),&activation,1,&output,r0,r1);
+            } else {
+                strata::kernels::cpu::native_down_rows_mapped(fmt,views.down.expert_data(ids[i]),hq_bufs_[i].data(),cpu_parts+i*2048,r0,r1);
+            }
+        };
+        const int tasks=cpu_miss_count*chunks;
+        if(dynamic) {
+            // Each completed gate publishes a counter of ready down jobs.
+            // Workers may leave when there is no more claimable work.
+            // The last publisher always re-enters and drains its counter.
+            std::atomic<int> next_gate{0};
+            cpu_->run(pool,[&](int worker) {
+                int start=worker%cpu_miss_count;
+                for(;;) {
+                    bool found=false;
+                    for(int k=0;k<cpu_miss_count;++k) {
+                        const int m=(start+k)%cpu_miss_count,i=cpu_misses[m];
+                        int n=ready[i].load(std::memory_order_acquire);
+                        if(n>0 && ready[i].compare_exchange_strong(n,n-1,std::memory_order_acq_rel)) {
+                            down_rows(i,down_chunks-n);
+                            start=m;
+                            found=true;
+                            break;
+                        }
+                    }
+                    if(found) continue;
+                    const int t=next_gate.fetch_add(1,std::memory_order_relaxed);
+                    if(t>=tasks) break;
+                    gate_task(t);
+                }
+            });
+        } else if(pipeline) {
+            // The executor claims ascending indices. By the time a
+            // down task waits, every gate task already has a worker.
+            cpu_->run(tasks+cpu_miss_count*down_chunks,[&](int t) {
+                if(t<tasks) {
+                    try { gate_task(t); }
+                    catch(...) {
+                        // An exception leaves the completion queue
+                        // short. Wake every consumer before rethrowing.
+                        for(auto& state:ready) {
+                            state.store(-1,std::memory_order_release);
+                            state.notify_all();
+                        }
+                        throw;
+                    }
+                } else {
+                    const int index=(t-tasks)/down_chunks;
+                    auto& state=ready[ordered?index:cpu_misses[index]];
+                    state.wait(0,std::memory_order_acquire);
+                    const int expert=state.load(std::memory_order_acquire)-1;
+                    if(expert>=0) down_rows(expert,(t-tasks)%down_chunks);
+                }
+            });
+        } else {
+            cpu_->run(tasks,gate_task);
+            lap(t_cpu_gu);
+            if(!fuse_hidden_quant_) cpu_->run(cpu_miss_count,[&](int m) { quant_hidden(cpu_misses[m]); });
+            if(profile_) t_cpu_hq_work+=static_cast<double>(quant_worker_ns.load(std::memory_order_relaxed))/1.0e6;
+            cpu_->run(cpu_miss_count*down_chunks,[&](int t){down_rows(cpu_misses[t/down_chunks],t%down_chunks);});
+        }
+        if(sample_cost) {
+            const double us=1000.*ms(cost_start,Clock::now())/cpu_miss_count;
+            const auto done=[](cudaError_t e) {
+                if(e==cudaErrorNotReady) return false;
+                ck(e);
+                return true;
+            };
+            // No new fence. Count CPU time only when both device branches
+            // have already finished. This is an exposure proxy, not GPU time.
+            const bool exposed=done(cudaStreamQuery(stream_)) &&
+                (!cached_groups || done(cudaEventQuery(cache_branch_ready_)));
+            auto& cost=miss_cost_us_[layer];
+            cost=.85f*cost+.15f*(exposed?std::min(500.f,float(us)):0.f);
+        }
+    }
+
+    void evaluate(int32_t token,bool compute_logits=true,int compact_k=0) {
+        compact_logits_=false;
+        using Clock=std::chrono::steady_clock;
+        const auto ms=[](Clock::time_point a,Clock::time_point b){ return std::chrono::duration<double,std::milli>(b-a).count(); };
+        const auto t_start=Clock::now();
+        auto tp=t_start;
+        double t_ple=0,t_pre=0,t_gpu_pre_route=0,t_sync=0,t_hit=0,t_post=0,t_cache=0,t_head=0,t_mixer=0,t_ffn=0,t_cpu_gu=0,t_cpu_down=0,t_cpu_hq_work=0,t_h2d_submit=0;
+        const auto lap=[&](double& slot){ auto n=Clock::now(); slot+=ms(tp,n); tp=n; };
+        if(pos_>=context_) throw std::runtime_error("Qwen4 context exhausted");
+        token_=token;
+        // Keep the previous token's residual stack for the MTP row this token will feed.
+        if(mtp_enabled_ && pos_>0)
+            ck(cudaMemcpyAsync(prev_R_,block_.R,8192*4,cudaMemcpyDeviceToDevice,stream_));
+        strata::core::Qwen4Globals::embedding(model_,token,embed_.data());
+        for(int h=0;h<4;++h) std::copy(embed_.begin(),embed_.end(),residual_.begin()+h*2048);
+        ck(cudaMemcpyAsync(block_.R,residual_.data(),residual_.size()*4,cudaMemcpyHostToDevice,stream_));
+        std::string error;
+        if(!strata::core::ple_stage_token(pr_,stream_,error)) throw std::runtime_error(error);
+        lap(t_ple);
+        const bool graph_decode=decode_graph_enabled_ && compute_logits && !mtp_diag_ && !in_probe_;
+        if(graph_decode) {
+            capture_decode_graph();
+            for(auto& qs:qsa_) strata::core::qsa_state_prepare_step(qs,g_,pos_);
+            {
+                std::lock_guard<std::mutex> lock(decode_graph_error_mutex_);
+                decode_graph_error_=nullptr;
+            }
+            ck(cudaGraphLaunch(decode_graph_,stream_));
+        } else {
+        for(int layer=0;layer<40;++layer) {
+            const bool event_moe=decode_event_moe_ && !split_profile_;
+            const strata::core::Doorbell* doorbell=event_moe?&decode_doorbell_:nullptr;
+            if(profile_ && event_moe) ck(cudaEventRecord(profile_layer_begin_,stream_));
+            const bool q=layer%4==3;
+            std::unique_ptr<strata::core::Qwen4LayerWeights> streamed;
+            strata::core::Qwen4LayerWeights* w=nullptr;
+            if(layers_resident_) w=resident_layers_[static_cast<size_t>(layer)].get();
+            else {
+                streamed=q ? strata::core::Qwen4LayerWeights::load_qsa(model_,layer,hc_up_scratch_,hc_down_scratch_)
+                           : strata::core::Qwen4LayerWeights::load_gdn(model_,layer,hc_up_scratch_,hc_down_scratch_);
+                w=streamed.get();
+            }
+            if(hc_up_scratch_ || hc_down_scratch_)
+                w->materialize_hc(stream_,block_.packed_hc_up,block_.packed_hc_down);
+            if(!layer_validated_[static_cast<size_t>(layer)]) {
+                if(!strata::core::check_layer(w->table(),g_,layer,error)) throw std::runtime_error(error);
+                layer_validated_[static_cast<size_t>(layer)]=true;
+            }
+            strata::core::QsaState unused{};
+            auto& qs=q?qsa_[layer/4]:unused;
+            if(!q) { int ordinal=layer-layer/4; gdn_.state=states_+ordinal*state_floats; gdn_.conv_state=gdn_.state+128*128*32;
+                trace_gdn_state(layer,"sca",token,gdn_.state); }
+            if(split_profile_) {
+                if(!strata::core::block_layer_pre(w->table(),g_,layer,pos_,0,gdn_,qs,qb_,moe_,8,block_,stream_,error,nullptr,&pr_,1)) throw std::runtime_error(error);
+                ck(cudaStreamSynchronize(stream_));
+                lap(t_mixer);
+                if(!strata::core::block_layer_pre(w->table(),g_,layer,pos_,0,gdn_,qs,qb_,moe_,8,block_,stream_,error,nullptr,&pr_,2)) throw std::runtime_error(error);
+                ck(cudaStreamSynchronize(stream_));
+                lap(t_ffn);
+            } else {
+                if(layer==1) trace_ple(layer,"sca",token,pr_,block_.R,"before");
+                const bool captured=gdn_route_graph_enabled_ && event_moe && layers_resident_ && !q && layer!=1 &&
+                    !win_trace_ && !profile_ && !stage_profile_ && !block_.dump && in_decode_phase_ &&
+                    run_gdn_route_graph(w->table(),layer,error);
+                if(!captured && !strata::core::block_layer_pre(w->table(),g_,layer,pos_,0,gdn_,qs,qb_,moe_,8,block_,stream_,error,doorbell,&pr_))
+                    throw std::runtime_error(error);
+                if(layer==1) trace_ple(layer,"sca",token,pr_,block_.R,"after");
+                lap(t_pre);
+            }
+            std::array<int32_t,8> ids{};
+            const float* cpu_input=mixed_.data();
+            if(event_moe) {
+                ck(cudaEventSynchronize(decode_route_ready_));
+                if(profile_) {
+                    float elapsed=0.0f;
+                    ck(cudaEventElapsedTime(&elapsed,profile_layer_begin_,decode_route_ready_));
+                    t_gpu_pre_route+=elapsed;
+                }
+                std::copy_n(decode_doorbell_.h_ids,ids.size(),ids.data());
+                cpu_input=decode_doorbell_.h_x_f;
+                if(win_trace_) std::copy_n(cpu_input,2048,mixed_.data());
+            } else {
+                ck(cudaMemcpyAsync(mixed_.data(),block_.mixed,2048*4,cudaMemcpyDeviceToHost,stream_));
+                ck(cudaMemcpyAsync(ids.data(),moe_.ids,sizeof(ids),cudaMemcpyDeviceToHost,stream_));
+                ck(cudaStreamSynchronize(stream_));
+            }
+            lap(t_sync);
+            if(win_trace_) trace_layer(layer,"sca",token,checksum(cpu_input,2048),0.0,ids.data());
+            const auto& views=expert_views_[static_cast<size_t>(layer)];
+            std::array<void*,8> hits{};
+            std::array<int,8> cpu_misses{};
+            int cpu_miss_count=0;
+            if(cache_requested_) for(int i=0;i<8;++i) {
+                if(ids[i]<0 || ids[i]>=256) throw std::runtime_error("Qwen4 router expert out of range");
+                auto& frequency=expert_frequency_[size_t(layer)*256+size_t(ids[i])];
+                if(frequency<65535.0f) frequency+=1.0f;
+                if(auto* e=lookup(layer,ids[i])) { hits[i]=e->device; ++cache_hits_; }
+                else ++cache_misses_;
+            }
+            for(int i=0;i<8;++i) if(!hits[i]) cpu_misses[cpu_miss_count++]=i;
+            const int transient_groups=cache_requested_
+                ? stage_transient_gpu_misses(layer,ids,views,hits,cpu_misses,cpu_miss_count) : 0;
+            // The next layer's route fence follows this layer's H2D on stream_.
+            // CPU workers can reuse the pinned rows after that fence.
+            float* cpu_parts=decode_parts_pinned_?decode_parts_pinned_:parts_.data();
+            int cached_groups=0;
+            const auto submit_hits=[&] {
+                if(!cache_requested_) return;
+                if(event_moe) ck(cudaStreamWaitEvent(cache_stream_,decode_route_ready_,0));
+                cached_groups=launch_cached_experts(layer,ids,hits,block_.mixed,
+                    decode_direct_expert_parts_?parts_dev_:cache_parts_dev_,
+                    event_moe?cache_stream_:stream_,transient_groups>0);
+                if(event_moe && cached_groups>0) ck(cudaEventRecord(cache_branch_ready_,cache_stream_));
+            };
+            const auto compute_misses=[&] {
+                if(cpu_miss_count>0)
+                    run_misses(layer,ids,cpu_misses,cpu_miss_count,cpu_input,cpu_parts,
+                               event_moe,cached_groups,lap,t_cpu_gu,t_cpu_hq_work);
+                else t_cpu_gu=t_cpu_down=0;
+            };
+            // Only the caller makes CUDA calls. The worker's stack references
+            // stay live until joined, including a failed GPU submission.
+            if(async_miss_ && event_moe && !profile_ && !cache_cost_ && cpu_miss_count>0 &&
+               cpu_miss_count<8 && cache_requested_) {
+                dispatch_cpu_overlap(compute_misses);
+                try { submit_hits(); }
+                catch(...) {
+                    try { wait_cpu_overlap(); } catch(...) {}
+                    throw;
+                }
+                wait_cpu_overlap();
+            } else {
+                submit_hits();
+                lap(t_hit);
+                compute_misses();
+            }
+            lap(t_cpu_down);
+            const bool fused_decode=decode_fused_ffn_ && g_.n_embd==2048 && g_.hc==4 && !block_.dump &&
+                !strata::core::layer_fused_gr() && !strata::kernels::cvec().covers(layer) &&
+                strata::core::layer_shared_early() && strata::kernels::moe_combine_multi_supported(g_.n_embd,8,2);
+            // Each output element has one consumer. The next layer's route
+            // fence protects the host buffer until that consumer finishes.
+            const bool mapped=fused_decode && decode_parts_mapped_ && !decode_direct_expert_parts_;
+            if(cpu_miss_count>0 && !mapped) {
+                const auto h2d_begin=profile_?Clock::now():Clock::time_point{};
+                if(decode_direct_expert_parts_ && cached_groups>0) {
+                    // CPU and GPU branches own disjoint expert slots in the result.
+                    for(int first=0;first<cpu_miss_count;) {
+                        int end=first+1;
+                        const int slot=cpu_misses[first];
+                        while(end<cpu_miss_count && cpu_misses[end]==slot+end-first) ++end;
+                        ck(cudaMemcpyAsync(parts_dev_+slot*2048,cpu_parts+slot*2048,
+                            (end-first)*2048*sizeof(float),cudaMemcpyHostToDevice,stream_));
+                        first=end;
+                    }
+                } else {
+                    ck(cudaMemcpyAsync(parts_dev_,cpu_parts,parts_.size()*sizeof(float),cudaMemcpyHostToDevice,stream_));
+                }
+                if(profile_) t_h2d_submit+=ms(h2d_begin,Clock::now());
+            }
+            if(event_moe && cached_groups>0) ck(cudaStreamWaitEvent(stream_,cache_branch_ready_,0));
+            if(fused_decode) {
+                unsigned gpu_mask=0;
+                if(!decode_direct_expert_parts_)
+                    for(int i=0;i<8;++i) if(hits[i]) gpu_mask|=1u<<i;
+                strata::kernels::qwen4_fused_decode_ffn(mapped?decode_parts_mapped_:parts_dev_,cache_parts_dev_,gpu_mask,
+                    {moe_.weights,moe_.shared,block_.inject,block_.R},stream_);
+            } else {
+                if(!decode_direct_expert_parts_) merge_cached_experts(parts_dev_,hits,cache_parts_dev_);
+                if(!strata::core::block_layer_post(w->table(),g_,layer,8,moe_,block_,parts_dev_,stream_,error))
+                    throw std::runtime_error(error);
+            }
+            trace_residual(layer,"sca",token,block_.R);
+            // Nothing on the host reads the post output before the next layer's
+            // pre and this layer's cache uploads; all run on the same stream, so
+            // the old per-layer synchronize here only added latency.
+            lap(t_post);
+            if(cache_limit_) for(int i=0;i<8;++i) if(!hits[i]) cache_expert(views,layer,ids[i]);
+            lap(t_cache);
+        }
+        }
+        if(stage_profile_ && stage_tokens_++==2) strata::core::stage_timing_report(40);
+        if(compute_logits || mtp_diag_) {
+            if(!strata::core::lm_head(globals_->table(),g_,block_,logits_dev_,stream_,error)) throw std::runtime_error(error);
+            if(compact_k) {
+                strata::kernels::qwen4_top_k(logits_dev_,vocabulary(),compact_k,topk_scratch_,topk_device_,stream_);
+                ck(cudaGetLastError());
+                ck(cudaMemcpyAsync(topk_host_.data(),topk_device_,(compact_k+1)*sizeof(*topk_device_),cudaMemcpyDeviceToHost,stream_));
+                compact_logits_=true;
+            } else ck(cudaMemcpyAsync(logits_.data(),logits_dev_,logits_.size()*4,cudaMemcpyDeviceToHost,stream_));
+            ck(cudaStreamSynchronize(stream_));
+        }
+        if(graph_decode) {
+            std::exception_ptr callback_error;
+            { std::lock_guard<std::mutex> lock(decode_graph_error_mutex_); callback_error=decode_graph_error_; }
+            if(callback_error) std::rethrow_exception(callback_error);
+        }
+        lap(t_head);
+        if((compute_logits || mtp_diag_) && (compact_k?topk_host_[compact_k].id!=0:
+           !std::all_of(logits_.begin(),logits_.end(),[](float x){return std::isfinite(x);})))
+            throw std::runtime_error("Qwen4 produced non-finite logits");
+        if(mtp_enabled_ && mtp_diag_ && !in_probe_ && pos_>0) {
+            // The target has just produced R_p and its greedy token for p+1. The MTP row at p-1
+            // consumes (R_{p-1}, x_p), so its own greedy head predicts the same p+1: this is the
+            // one-step acceptance rate a speculative window would see.
+            const int32_t draft=mtp_step(prev_R_,token,pos_-1,error,false);
+            int32_t target=0;
+            for(int32_t i=1;i<vocabulary();++i)
+                if(logits_[static_cast<size_t>(i)]>logits_[static_cast<size_t>(target)]) target=i;
+            ++mtp_steps_; ++mtp_total_steps_;
+            if(draft==target) { ++mtp_draft_hits_; ++mtp_total_hits_; }
+            if(std::getenv("STRATA_QWEN4_MTP_VERBOSE"))
+                std::fprintf(stderr,"MTP row=%d draft=%d target=%d %s\n",pos_-1,draft,target,
+                             draft==target?"hit":"miss");
+        }
+        if(compute_logits && !in_probe_) adapt_expert_cache();
+        prev_[0]=prev_[1]; prev_[1]=token; ++pos_; history_.push_back(token);
+        if(profile_) std::fprintf(stderr,"PROFILE token=%d total=%.1f ple=%.1f pre_submit=%.1f gpu_pre_route=%.1f mixer=%.1f ffn=%.1f sync=%.1f cpu=%.1f (gu=%.1f down=%.1f hq_worker=%.2f) hit=%.1f h2d_submit=%.3f post=%.1f cache=%.1f head=%.1f cpu_schedule=%s cpu_kernel=%s\n",
+            token,ms(t_start,Clock::now()),t_ple,t_pre,t_gpu_pre_route,t_mixer,t_ffn,t_sync,t_cpu_gu+t_cpu_down,t_cpu_gu,t_cpu_down,t_cpu_hq_work,t_hit,t_h2d_submit,t_post,t_cache,t_head,
+            fuse_hidden_quant_?"gu-last-chunk-quant":"separate-quant-wave",fast_cpu_?"strata-avx":"ggml-cpu");
+    }
+public:
+    explicit Qwen4Model(const Options& o) : model_(strata::GgufModel::open(o.model)), ple_(model_), context_(o.context),
+        embed_(2048),residual_(8192),mixed_(2048),parts_(8*2048),logits_(248320) {
+        try {
+            g_.n_embd=2048; g_.n_layers=40; g_.qsa_interval=4; g_.ssm_state_size=128; g_.ssm_k_heads=16;
+            g_.ssm_v_heads=32; g_.ssm_d_conv=4; g_.ssm_conv_channels=8192; g_.ssm_value_dim=4096;
+            g_.n_head=16; g_.n_head_kv=2; g_.head_dim=256; g_.hc=4; g_.hc_lr=256;
+            g_.n_expert=256; g_.n_expert_used=8; g_.n_ff=512; g_.n_ff_shexp=512;
+            // The shared QSA kernels already support INT8 KV, but the unified
+            // Qwen4 adapter previously left the global storage selector at its
+            // FP16 default. Wire the existing explicit CLI option through
+            // before sizing/allocating any QSA state. This is opt-in because it
+            // changes K/V rounding and can change generated tokens.
+            strata::core::qsa_set_kv_int8(o.kv_q8);
+            strata::core::qsa_set_kv_q4(false);
+            strata::core::qsa_set_kv_hybrid(false);
+            const auto flag=[](const char* name){ const char* e=std::getenv(name); return e && std::string(e)=="1"; };
+            // The exact-parity Pascal row mapping won the repeated 200-token
+            // ABBA test. Keep 0 as an explicit fallback via the environment.
+            int q4k_decode_rows = 8;
+            if(const char* e=std::getenv("STRATA_QWEN4_DP4A_ROWS")) {
+                const long v=std::strtol(e,nullptr,10);
+                if(v==2 || v==4 || v==8) q4k_decode_rows=static_cast<int>(v);
+                else if(v!=0) std::fprintf(stderr,"Qwen4: ignoring STRATA_QWEN4_DP4A_ROWS=%s (valid values: 0, 2, 4, 8)\n",e);
+            }
+            strata::core::layer_set_q4k_decode_rows(q4k_decode_rows);
+            if(q4k_decode_rows>0)
+                std::fprintf(stderr,"Qwen4 decode: experimental Q4_K GDN QKV DP4A mapping, %d rows/CTA\n",q4k_decode_rows);
+            profile_=std::getenv("STRATA_QWEN4_PROFILE")!=nullptr;
+            gdn_route_graph_enabled_=flag("STRATA_QWEN4_GDN_ROUTE_GRAPHS");
+            lazy_verify_snapshots_=flag("STRATA_QWEN4_LAZY_VERIFY_SNAPSHOT");
+            vram_trace_=flag("STRATA_QWEN4_VRAM_TRACE");
+            inplace_mmq_swiglu_=flag("STRATA_QWEN4_MMQ_INPLACE_SWIGLU");
+            split_mmq_transfer_=flag("STRATA_QWEN4_SPLIT_MMQ_TRANSFER");
+            early_mmq_gu_bank_=split_mmq_transfer_ && flag("STRATA_QWEN4_EARLY_MMQ_GU_BANK");
+            fused_swiglu_quant_=flag("STRATA_QWEN4_FUSED_SWIGLU_QUANT");
+            reuse_mmq_gu_quant_=flag("STRATA_QWEN4_MMQ_REUSE_GU_QUANT");
+            if(flag("STRATA_QWEN4_QSA_TILE_256")) qsa_prefill_tile_=strata::core::kQsaPrefillTileMax;
+            if(flag("STRATA_QWEN4_GDN_TILE_1024")) gdn_prefill_tile_=strata::core::kGdnPrefillTileMax;
+            sparse_qsa_prefill_tiles_=flag("STRATA_QWEN4_SPARSE_QSA_PREFILL_TILES");
+            hc_up_mmq_=flag("STRATA_QWEN4_HC_UP_MMQ");
+            hc_down_mmq_=flag("STRATA_QWEN4_HC_DOWN_MMQ");
+            cache_index_.fill(-1);
+            cache_.reserve(40*256);
+            cache_per_layer_=flag("STRATA_QWEN4_CACHE_PER_LAYER");
+            cache_adapt_=flag("STRATA_QWEN4_CACHE_ADAPT");
+            cache_cost_=flag("STRATA_QWEN4_CACHE_COST");
+            async_miss_=flag("STRATA_QWEN4_ASYNC_MISS");
+            ready_queue_=flag("STRATA_QWEN4_READY_QUEUE");
+            cache_adapt_indexed_=flag("STRATA_QWEN4_CACHE_ADAPT_INDEXED");
+            cache_adapt_absolute_=flag("STRATA_QWEN4_CACHE_ADAPT_ABSOLUTE");
+            cache_cross_layer_=flag("STRATA_QWEN4_CACHE_CROSS_LAYER");
+            pipeline_cpu_experts_=flag("STRATA_QWEN4_PIPELINE_CPU_EXPERTS");
+            ready_order_down_=flag("STRATA_QWEN4_READY_ORDER_DOWN");
+            align_expert_rows_=flag("STRATA_QWEN4_ALIGN_EXPERT_ROWS");
+            split_down_rows_=flag("STRATA_QWEN4_SPLIT_DOWN_ROWS");
+            pack_by_matrix_=flag("STRATA_QWEN4_PACK_BY_MATRIX");
+            shared_scale_tile_=flag("STRATA_QWEN4_SHARED_SCALE_TILE");
+            overlap_shared_prompt_=flag("STRATA_QWEN4_OVERLAP_SHARED_PROMPT");
+            compact_mmq_grid_=flag("STRATA_QWEN4_MMQ_COMPACT_GRID");
+            shared_swiglu_q8_=flag("STRATA_QWEN4_SHARED_SWIGLU_Q8");
+            gdn_norm_q8_=flag("STRATA_QWEN4_GDN_NORM_Q8");
+            qsa_merge_q8_=flag("STRATA_QWEN4_QSA_MERGE_Q8");
+            pair_iq_rows_=flag("STRATA_QWEN4_PAIR_IQ_ROWS");
+            mtp_avx_experts_=flag("STRATA_QWEN4_MTP_AVX_EXPERTS") && strata::kernels::cpu::cpu_avx2_ok();
+            vector_quant_decode_=flag("STRATA_QWEN4_VECTOR_QUANT_DECODE") && strata::kernels::cpu::cpu_avx2_ok();
+            iq_natural_only_=flag("STRATA_QWEN4_IQ_NATURAL_ONLY");
+            slab_prompt_rows_=flag("STRATA_QWEN4_SLAB_PROMPT_ROWS");
+            lazy_host_parts_=flag("STRATA_QWEN4_LAZY_HOST_PARTS");
+            reuse_qsa_tile_=flag("STRATA_QWEN4_REUSE_QSA_TILE");
+            if(const char* e=std::getenv("STRATA_QWEN4_DECODE_EXPERT_MIN_CHUNKS")) {
+                const long value=std::strtol(e,nullptr,10);
+                if(value>=1 && value<=16) decode_expert_min_chunks_=static_cast<int>(value);
+            }
+            if(const char* e=std::getenv("STRATA_QWEN4_MMQ_PACK_WORKERS")) {
+                const long value=std::strtol(e,nullptr,10);
+                if(value>=1 && value<=16) mmq_pack_workers_=static_cast<int>(value);
+            }
+            seed_decode_cache_=flag("STRATA_QWEN4_SEED_DECODE_CACHE");
+            if(const char* setting=std::getenv("STRATA_QWEN4_SEED_RECENT_ROWS"))
+                seed_recent_rows_=std::clamp(std::atoi(setting),0,2048);
+            if(const char* setting=std::getenv("STRATA_QWEN4_SEED_EXPERTS_PER_LAYER"))
+                seed_experts_per_layer_=std::clamp(std::atoi(setting),1,32);
+            if(const char* e=std::getenv("STRATA_QWEN4_CACHE_ADAPT_EVERY")) {
+                const long v=std::strtol(e,nullptr,10); if(v>=1 && v<=4096) cache_adapt_every_=static_cast<int>(v);
+            }
+            if(const char* e=std::getenv("STRATA_QWEN4_CACHE_ADAPT_SWAPS")) {
+                const long v=std::strtol(e,nullptr,10); if(v>=1 && v<=256) cache_adapt_swaps_=static_cast<int>(v);
+            }
+            if(const char* e=std::getenv("STRATA_QWEN4_CACHE_ADAPT_DECAY")) {
+                const float v=std::strtof(e,nullptr); if(v>0.0f && v<1.0f) cache_adapt_decay_=v;
+            }
+            if(const char* e=std::getenv("STRATA_QWEN4_CACHE_ADAPT_GAIN")) {
+                const float v=std::strtof(e,nullptr); if(v>1.0f) cache_adapt_gain_=v;
+            }
+            decode_graph_requested_=flag("STRATA_QWEN4_DECODE_GRAPH");
+            mtp_auto_disable_=flag("STRATA_QWEN4_MTP_AUTO_DISABLE");
+            compact_mtp_workspace_=flag("STRATA_QWEN4_MTP_COMPACT_WORKSPACE");
+            adapt_verified_routes_=flag("STRATA_QWEN4_MTP_ADAPT_VERIFIED");
+            mtp_profile_=flag("STRATA_QWEN4_MTP_PROFILE");
+            mtp_coupled_=flag("STRATA_QWEN4_MTP_COUPLED");
+            gumbel_sampling_=flag("STRATA_QWEN4_GUMBEL_SAMPLE");
+            // The in-file MTP tail (blk.40 nextn) is loaded when explicitly requested. Diagnostics
+            // preserve scalar output. Speculation is a separate explicit experiment until its
+            // layer-major target verifier passes token-stream parity.
+            if(const char* e=std::getenv("STRATA_QWEN4_MTP_DRAFTS")) {
+                const long v=std::strtol(e,nullptr,10);
+                if(v>=1 && v<=3) mtp_draft_depth_=static_cast<int>(v);
+            }
+            mtp_spec_=flag("STRATA_QWEN4_MTP_SPEC")||mtp_draft_depth_>1||mtp_coupled_;
+            mtp_enabled_=!o.draft_model.empty()||flag("STRATA_QWEN4_MTP")||
+                         flag("STRATA_QWEN4_MTP_DIAG")||mtp_spec_;
+            if(mtp_enabled_) {
+                const auto* nextn=model_.meta().get("qwen4exp.nextn_predict_layers");
+                if(!nextn || !nextn->is_num() || nextn->u!=1) {
+                    if(!o.draft_model.empty())
+                        throw std::invalid_argument("Qwen4 MTP requested but the GGUF has no nextn block");
+                    mtp_enabled_=false;
+                    std::cerr << "Qwen4: GGUF has no in-file MTP block; drafter disabled\n";
+                }
+            }
+            // Speculation already runs the draft path in step(); also running the
+            // diagnostic draft from evaluate() doubled MTP work on rejects/replays.
+            mtp_diag_=mtp_enabled_&&!mtp_spec_;
+            prompt_lookup_=flag("STRATA_QWEN4_PROMPT_LOOKUP") && !mtp_enabled_ && !gumbel_sampling_;
+            prepare_expert_metadata();
+            if(const char* path=std::getenv("STRATA_QWEN4_LOOKAHEAD_EXPERTS"); path && *path && std::strcmp(path,"0")) {
+                std::ifstream input(path);
+                for(auto& row:likely_experts_) {
+                    std::array<bool,256> used{};
+                    for(int& e:row) {
+                        if(!(input>>e) || e<0 || e>=256 || used[e])
+                            throw std::invalid_argument("invalid Qwen4 lookahead profile");
+                        used[e]=true;
+                    }
+                }
+                lookahead_=true;
+            }
+            warm_expert_pages();
+            if(flag("STRATA_QWEN4_HOST_PREPACK")) prepare_host_gu();
+            if(const char* validate=std::getenv("STRATA_QWEN4_VALIDATE_MTP_LOAD");
+               validate && std::string(validate)=="1") {
+                auto mtp_layer=strata::core::Qwen4LayerWeights::load_qsa(model_,40);
+                std::cerr << "Qwen4: loaded in-file MTP block 40 dense weights ("
+                          << mtp_layer->bytes()/1048576 << " MiB); draft/verify execution is not enabled\n";
+            }
+            globals_=strata::core::Qwen4Globals::load(model_);
+            ck(cudaStreamCreateWithFlags(&stream_,cudaStreamNonBlocking));
+            decode_event_moe_=!std::getenv("STRATA_QWEN4_EVENT_MOE") ||
+                std::string(std::getenv("STRATA_QWEN4_EVENT_MOE"))!="0";
+            if(decode_event_moe_) {
+                if(strata::core::doorbell_init(g_,8,decode_doorbell_)==0)
+                    throw std::runtime_error("Qwen4 router doorbell allocation failed");
+                if(profile_) ck(cudaEventCreate(&decode_route_ready_));
+                else ck(cudaEventCreateWithFlags(&decode_route_ready_,cudaEventDisableTiming));
+                if(profile_) ck(cudaEventCreate(&profile_layer_begin_));
+                decode_doorbell_.ready_event=decode_route_ready_;
+            }
+            strata::core::gdn_buffers_init(g_,alloc(strata::core::gdn_buffers_bytes(g_)),gdn_);
+            states_=static_cast<float*>(alloc(30*state_floats*4));
+            strata::core::qsa_buffers_init(g_,context_,alloc(strata::core::qsa_buffers_bytes(g_,context_)),qb_);
+            strata::core::moe_buffers_init(g_,8,alloc(strata::core::moe_buffers_bytes(g_,8)),moe_);
+            strata::core::block_buffers_init(g_,alloc(strata::core::block_buffers_bytes(g_)),block_);
+            parts_dev_=static_cast<float*>(alloc(8*2048*4)); emb_dev_=static_cast<float*>(alloc(2048*4));
+            decode_direct_expert_parts_=flag("STRATA_QWEN4_DIRECT_DECODE_EXPERT_PARTS");
+            decode_fused_ffn_=flag("STRATA_QWEN4_FUSED_DECODE_FFN");
+            if(flag("STRATA_QWEN4_MAPPED_EPILOGUE") && !decode_direct_expert_parts_) {
+                ck(cudaHostAlloc(&decode_parts_pinned_,parts_.size()*sizeof(float),cudaHostAllocMapped));
+                ck(cudaHostGetDevicePointer(&decode_parts_mapped_,decode_parts_pinned_,0));
+                decode_fused_ffn_=true;
+            } else if(decode_direct_expert_parts_ || flag("STRATA_QWEN4_PINNED_DECODE_PARTS"))
+                ck(cudaHostAlloc(&decode_parts_pinned_,parts_.size()*sizeof(float),cudaHostAllocDefault));
+            hist_=static_cast<float*>(alloc(9*8192*4));
+            auto* scratch=static_cast<float*>(alloc(strata::core::ple_run_scratch_bytes_for_hidden(2048)));
+            logits_dev_=static_cast<float*>(alloc(logits_.size()*4)); ck(cudaHostAlloc(&emb_host_,2048*4,cudaHostAllocDefault));
+            if(flag("STRATA_QWEN4_DEVICE_TOPK") && !mtp_enabled_ && !gumbel_sampling_) {
+                const size_t bytes=strata::kernels::coupled_draft_scratch_bytes(vocabulary());
+                if(bytes) {
+                    topk_scratch_=alloc(bytes);
+                    topk_device_=static_cast<strata::kernels::RankedToken*>(alloc(sizeof(topk_host_)));
+                }
+            }
+            for(int i=0;i<10;++i) {
+                void* p=alloc(strata::core::qsa_state_bytes(g_,context_,i==0));
+                if(!strata::core::qsa_state_init(g_,context_,p,qsa_[i],i?&qsa_[0]:nullptr)) throw std::runtime_error("Qwen4 QSA state init failed");
+            }
+            const auto qsa_kv = qsa_[0].kv_int8 ? "int8" : "fp16";
+            const auto qsa_key_cap = std::min<int64_t>(context_, 2048 + 4 - 1);
+            std::fprintf(stderr,"Qwen4 QSA storage: kv=%s layers=10 context=%d selected_key_cap=%lld page_cells=4 pages=%lld resident_pages=%lld\n",
+                qsa_kv,context_,(long long)qsa_key_cap,(long long)qsa_[0].n_pages,(long long)qsa_[0].n_slots);
+            cpu_=std::make_unique<CpuExecutor>(o.threads,true,1000);
+            start_overlap_worker();
+            prefill_profile_=flag("STRATA_QWEN4_PREFILL_PROFILE");
+            bulk_ple_upload_=flag("STRATA_QWEN4_PLE_BULK_UPLOAD");
+            batch_ple_key_=flag("STRATA_QWEN4_PLE_BATCH_KEY");
+            batch_ple_value_=flag("STRATA_QWEN4_PLE_BATCH_VALUE");
+            fused_ffn_residual_=flag("STRATA_QWEN4_FUSED_FFN_RESIDUAL");
+            compact_residual_upload_=flag("STRATA_QWEN4_COMPACT_RESIDUAL_UPLOAD");
+            prefill_profile_detail_=std::getenv("STRATA_QWEN4_PREFILL_PROFILE_DETAIL")!=nullptr;
+            split_profile_=profile_ && std::getenv("STRATA_QWEN4_PROFILE_SPLIT")!=nullptr;
+            stage_profile_=std::getenv("STRATA_QWEN4_STAGE")!=nullptr;
+            if(stage_profile_) {
+                if(!strata::core::stage_timing_enable()) std::fprintf(stderr,"Qwen4: stage_timing_enable failed\n");
+                else {
+                    strata::core::stage_timing_name(0,"gr_read (attn)");
+                    strata::core::stage_timing_name(1,"attention block");
+                    strata::core::stage_timing_name(2,"gr_write (attn)");
+                    strata::core::stage_timing_name(3,"gr_read (ffn)");
+                    strata::core::stage_timing_name(4,"moe_route");
+                    strata::core::stage_timing_name(5,"moe_finish");
+                    strata::core::stage_timing_name(6,"gr_write (ffn)");
+                    strata::core::stage_timing_name(8,"  gdn: quantize x");
+                    strata::core::stage_timing_name(9,"  gdn: qkv gemv");
+                    strata::core::stage_timing_name(10,"  gdn: conv+silu");
+                    strata::core::stage_timing_name(11,"  gdn: l2 norms");
+                    strata::core::stage_timing_name(12,"  gdn: alpha/beta/gate");
+                    strata::core::stage_timing_name(13,"  gdn: gdn_step");
+                    strata::core::stage_timing_name(14,"  gdn: z + out_norm");
+                    strata::core::stage_timing_name(15,"  gdn: out gemv");
+                    strata::core::stage_timing_name(16,"  qsa: select + resolve");
+                    strata::core::stage_timing_name(17,"  qsa: split attention");
+                }
+            }
+            if(prefill_profile_detail_) {
+                if(!strata::core::stage_timing_enable())
+                    std::fprintf(stderr,"Qwen4: detailed prefill stage timer could not be enabled\n");
+                else {
+                    strata::core::stage_timing_name(16,"QSA selection + KV resolve");
+                    strata::core::stage_timing_name(17,"QSA split attention");
+                    strata::core::stage_timing_name(20,"GDN qkv + gate MMVQ");
+                    strata::core::stage_timing_name(21,"GDN alpha/beta GEMV");
+                    strata::core::stage_timing_name(22,"GDN conv + QK norm");
+                    strata::core::stage_timing_name(23,"GDN gate + causal scan");
+                    strata::core::stage_timing_name(24,"GDN output norm");
+                    strata::core::stage_timing_name(25,"GDN ssm_out projection total");
+                    strata::core::stage_timing_name(26,"GDN total");
+                    strata::core::stage_timing_name(27,"HC + PLE mixer input");
+                    strata::core::stage_timing_name(28,"GDN qkv Q4_K dequant");
+                    strata::core::stage_timing_name(29,"GDN qkv cuBLAS SGEMM");
+                    strata::core::stage_timing_name(30,"GDN ssm_out Q6_K dequant");
+                    strata::core::stage_timing_name(31,"GDN ssm_out cuBLAS SGEMM");
+                    strata::core::stage_timing_name(18,"QSA prefill total");
+                    strata::core::stage_timing_name(19,"QSA causal attention (subset)");
+                    strata::core::stage_timing_name(32,"HC row prep + PLE device");
+                    strata::core::stage_timing_name(33,"HC multi-row GR read");
+                    if(!strata::core::stage_timing_prefill_projections_enable())
+                        std::fprintf(stderr,"Qwen4: projection split event allocation failed; aggregate timings remain enabled\n");
+                    if(!strata::core::stage_timing_prefill_samples_enable())
+                        std::fprintf(stderr,"Qwen4: HC sampled-event allocation failed; recursive mixer timings may be incomplete\n");
+                }
+            }
+            fast_cpu_=std::getenv("STRATA_QWEN4_FAST_CPU") && std::string(std::getenv("STRATA_QWEN4_FAST_CPU"))=="1";
+            decode_iq_avx_=flag("STRATA_QWEN4_DECODE_IQ_AVX") && strata::kernels::cpu::cpu_avx2_ok();
+            const char* fuse_hq_env=std::getenv("STRATA_QWEN4_FUSE_HIDDEN_QUANT");
+            fuse_hidden_quant_=!fuse_hq_env || std::string(fuse_hq_env)!="0";
+            strata::core::layer_set_native_bf16(true);
+            // Opt-in A/B of the "pinned CUDA oracle" kernels the production engine
+            // exposes as --native-* / --gr-native-mmvf. They are NOT enabled by
+            // the Qwen3.6 baseline either; each changes the numeric contract, so
+            // any speedup is only admissible if the token stream is unchanged.
+            const bool np_gdn=flag("STRATA_QWEN4_NATIVE_GDN");
+            const bool np_qsa=flag("STRATA_QWEN4_NATIVE_QSA");
+            const bool np_rope=flag("STRATA_QWEN4_NATIVE_ROPE");
+            const bool np_fgr=flag("STRATA_QWEN4_FUSED_GR");
+            const bool np_gr_mmvf=flag("STRATA_QWEN4_NATIVE_GR_MMVF");
+            native_gr_mmvf_enabled_=np_gr_mmvf;
+            native_gr_mmvf_prefill_only_=np_gr_mmvf && flag("STRATA_QWEN4_NATIVE_GR_MMVF_PREFILL_ONLY") && !mtp_enabled_;
+            int native_gr_mmvf_rows=8;
+            if(const char* rows_env=std::getenv("STRATA_QWEN4_NATIVE_GR_MMVF_ROWS")) {
+                const long rows=std::strtol(rows_env,nullptr,10);
+                if(rows==4 || rows==8 || rows==16) native_gr_mmvf_rows=static_cast<int>(rows);
+                else std::fprintf(stderr,"Qwen4: ignoring STRATA_QWEN4_NATIVE_GR_MMVF_ROWS=%s (use 4, 8 or 16)\n",rows_env);
+            }
+            native_gdn_prefill_only_=np_gdn && flag("STRATA_QWEN4_NATIVE_GDN_PREFILL_ONLY") && !mtp_enabled_;
+            if(np_fgr || np_gr_mmvf) {
+                strata::kernels::gr_set_native_mmvf(true);
+                strata::kernels::gr_set_native_mmvf_multi_rows(native_gr_mmvf_rows);
+            }
+            if(np_fgr) {
+                strata::core::layer_set_fused_gr(true);
+            }
+            strata::kernels::native_gdn_set_enabled(np_gdn);
+            strata::kernels::native_qsa_set_enabled(np_qsa);
+            strata::kernels::native_qsa_indexer_set_enabled(flag("STRATA_QWEN4_NATIVE_QSA_INDEXER"));
+            strata::kernels::native_rope_set_enabled(np_rope);
+            if(profile_) std::fprintf(stderr,"Qwen4 native paths: gdn=%d qsa=%d rope=%d fused_gr=%d gr_mmvf=%d gr_rows=%d%s\n",
+                (int)np_gdn,(int)np_qsa,(int)np_rope,(int)np_fgr,(int)np_gr_mmvf,native_gr_mmvf_rows,
+                native_gr_mmvf_prefill_only_?" (GR MMVF prefill-only)":native_gdn_prefill_only_?" (GDN prefill-only)":"");
+            const bool scalar_decode_gr=!np_fgr && (!native_gr_mmvf_enabled_ || native_gr_mmvf_prefill_only_);
+            direct_hc_up_decode_=flag("STRATA_QWEN4_DIRECT_PACKED_HC_UP") && scalar_decode_gr;
+            direct_hc_down_decode_=flag("STRATA_QWEN4_DIRECT_PACKED_HC_DOWN") && scalar_decode_gr;
+            constexpr size_t hc_scratch_bytes=2*strata::core::Qwen4LayerWeights::kHcMatrixElements*sizeof(uint16_t);
+            if(direct_hc_up_decode_ || flag("STRATA_QWEN4_PACKED_HC_UP")) {
+                hc_up_scratch_=static_cast<uint16_t*>(alloc(hc_scratch_bytes));
+                std::fprintf(stderr,"Qwen4 HC up: keeping Q4_K weights resident with a shared BF16 expansion buffer\n");
+            }
+            if(direct_hc_down_decode_ || hc_down_mmq_) {
+                hc_down_scratch_=static_cast<uint16_t*>(alloc(hc_scratch_bytes));
+                std::fprintf(stderr,"Qwen4 HC down: keeping Q8_0 weights resident with a shared BF16 expansion buffer\n");
+            }
+            // Load all trunk layers before sizing the expert cache so the cache
+            // is sized from the memory that actually remains after residency.
+            size_t free_pre=0,total_pre=0; ck(cudaMemGetInfo(&free_pre,&total_pre));
+            layers_resident_=try_resident_layers();
+            size_t free_bytes=0,total_bytes=0; ck(cudaMemGetInfo(&free_bytes,&total_bytes));
+            if(profile_) std::fprintf(stderr,"VRAM residency: free_before=%zu MiB free_after=%zu MiB dense=%zu MiB resident=%s\n",
+                free_pre/1048576,free_bytes/1048576,(free_pre-free_bytes)/1048576,layers_resident_?"yes":"no");
+            if(mtp_enabled_) {
+                // Dense tail only: the MTP block's 256 routed experts stay in the mapped GGUF and
+                // are read by the CPU pool, exactly like the trunk's.
+                mtp_layer_=strata::core::Qwen4LayerWeights::load_qsa(model_,40);
+                mtp_layer_->attach_mtp_head(globals_->table());
+                auto host_f32=[&](const char* name)->const float* {
+                    size_t shard=0; const auto* t=model_.find(name,&shard);
+                    if(!t || t->type!=0 || !model_.in_bounds(*t,shard))
+                        throw std::runtime_error(std::string(name)+": missing F32 MTP norm");
+                    return reinterpret_cast<const float*>(model_.shard(shard).tensor_data(*t));
+                };
+                mtp_enorm_host_=host_f32("blk.40.nextn.enorm.weight");
+                mtp_hnorm_host_=host_f32("blk.40.nextn.hnorm.weight");
+                if(flag("STRATA_QWEN4_MTP_GPU_INPUT")) {
+                    mtp_gpu_input_=static_cast<float*>(alloc((4096+8192)*sizeof(float)));
+                    ck(cudaMemcpyAsync(mtp_gpu_input_+2048,mtp_enorm_host_,2048*sizeof(float),cudaMemcpyHostToDevice,stream_));
+                    ck(cudaMemcpyAsync(mtp_gpu_input_+4096,mtp_hnorm_host_,8192*sizeof(float),cudaMemcpyHostToDevice,stream_));
+                }
+                mtp_qsa_bytes_=strata::core::qsa_state_bytes(g_,context_,true);
+                mtp_qsa_mem_=alloc(mtp_qsa_bytes_);
+                strata::core::qsa_state_init(g_,context_,mtp_qsa_mem_,mtp_qsa_);
+                if(mtp_draft_depth_>1) {
+                    // A fully resident drafter appends K/V at absolute positions.
+                    // Discarded suffix cells are invisible until their replacement is written.
+                    // Ring and streamed caches can overwrite an earlier physical cell.
+                    journal_mtp_qsa_=flag("STRATA_QWEN4_MTP_INDEXER_JOURNAL") && mtp_qsa_.kv_mode==0;
+                    const size_t bytes=journal_mtp_qsa_?strata::core::qsa_indexer_bytes(g_,mtp_qsa_):mtp_qsa_bytes_;
+                    mtp_qsa_snapshot_=alloc(bytes);
+                    if(journal_mtp_qsa_) std::fprintf(stderr,"Qwen4 MTP rollback: indexer %.2f MiB, full QSA %.2f MiB\n",
+                                                       bytes/1048576.0,mtp_qsa_bytes_/1048576.0);
+                    mtp_R_snapshot_=static_cast<float*>(alloc(8192*4));
+                }
+                strata::core::qsa_buffers_init(g_,context_,
+                    alloc(strata::core::qsa_buffers_bytes(g_,context_)),mtp_qb_);
+                strata::core::moe_buffers_init(g_,8,
+                    alloc(strata::core::moe_buffers_bytes(g_,8)),mtp_moe_);
+                strata::core::block_buffers_init(g_,
+                    alloc(strata::core::block_buffers_bytes(g_)),mtp_block_);
+                mtp_x4_=static_cast<float*>(alloc(4*4096*4));
+                mtp_parts_dev_=static_cast<float*>(alloc(8*2048*4));
+                mtp_logits_dev_=static_cast<float*>(alloc(logits_.size()*4));
+                mtp_greedy_dev_=static_cast<int32_t*>(alloc(sizeof(int32_t)));
+                ck(cudaHostAlloc(&mtp_greedy_host_,sizeof(int32_t),cudaHostAllocDefault));
+                mtp_q8_=alloc(strata::kernels::native_q8_1_bytes(4096,4));
+                prev_R_=static_cast<float*>(alloc(8192*4));
+                mtp_x4h_.assign(4*4096,0.f); mtp_Rh_.assign(8192,0.f); mtp_embh_.assign(2048,0.f);
+                mtp_mixh_.assign(2048,0.f); mtp_partsh_.assign(8*2048,0.f);
+                mtp_logitsh_.assign(logits_.size(),0.f);
+                if(mtp_profile_) {
+                    ck(cudaEventCreate(&mtp_prof_post_begin_)); ck(cudaEventCreate(&mtp_prof_post_end_));
+                    ck(cudaEventCreate(&mtp_prof_head_begin_)); ck(cudaEventCreate(&mtp_prof_head_end_));
+                    ck(cudaEventCreate(&mtp_prof_copy_end_));
+                }
+                if(profile_) std::fprintf(stderr,"Qwen4 MTP: drafter loaded (%zu MiB dense), %s\n",
+                    mtp_layer_->bytes()/1048576,mtp_diag_?"diagnostic":"enabled");
+                if(profile_ && mtp_spec_) std::fprintf(stderr,"Qwen4 MTP: speculative draft depth %d (auto-disable=%s)\n",
+                    mtp_draft_depth_,mtp_auto_disable_?"on":"off");
+            }
+            pr_.qwen4_table=&ple_; pr_.hidden_size=2048; pr_.w=globals_->ple(); pr_.token=&token_; pr_.prev=prev_;
+            pr_.hist=hist_; pr_.emb_dev=emb_dev_; pr_.emb_host=emb_host_; pr_.scratch=scratch;
+            // Keep the speculative verification window small and independent from
+            // the larger prompt tile. A 4 GiB Pascal card needs the two capacities
+            // to have separate lifetimes and limits.
+            win_=0;
+            prompt_tile_=1;
+            if(mtp_spec_ || flag("STRATA_QWEN4_PREFILL_WINDOW"))
+                win_=std::max(1,std::min(o.window,kWinMax));
+            if(mtp_spec_) win_=std::max(win_,mtp_draft_depth_+1);
+            if(flag("STRATA_QWEN4_PREFILL_WINDOW"))
+                prompt_tile_=std::max(1,std::min(o.prompt_batch,kPrefillMax));
+            if(const char* e=std::getenv("STRATA_QWEN4_PREFILL_TILE")) {
+                const long v=std::strtol(e,nullptr,10);
+                if(v>0) prompt_tile_=static_cast<int>(std::min<long>(v,kPrefillMax));
+            }
+            const bool batch_all=flag("STRATA_QWEN4_BATCHED_PREFILL");
+            batch_gdn_=batch_all || flag("STRATA_QWEN4_BATCHED_GDN");
+            batch_qsa_=batch_all || flag("STRATA_QWEN4_BATCHED_QSA");
+            if(const char* e=std::getenv("STRATA_QWEN4_GDN_QKV_GEMM_ROWS")) {
+                const long v=std::strtol(e,nullptr,10);
+                if((v==128 || v==256 || v==512) && batch_gdn_ && prompt_tile_>1)
+                    qkv_gemm_rows_=static_cast<int>(v);
+                else
+                    std::fprintf(stderr,"Qwen4: ignoring STRATA_QWEN4_GDN_QKV_GEMM_ROWS=%s (requires batched GDN and rows 128, 256, or 512)\n",e);
+            }
+            if(const char* e=std::getenv("STRATA_QWEN4_GDN_SSM_OUT_GEMM_ROWS")) {
+                const long v=std::strtol(e,nullptr,10);
+                if((v==128 || v==256 || v==512) && batch_gdn_ && prompt_tile_>1)
+                    ssm_out_gemm_rows_=static_cast<int>(v);
+                else
+                    std::fprintf(stderr,"Qwen4: ignoring STRATA_QWEN4_GDN_SSM_OUT_GEMM_ROWS=%s (requires batched GDN and rows 128, 256, or 512)\n",e);
+            }
+            if(prefill_profile_detail_ && qkv_gemm_rows_>0)
+                strata::core::stage_timing_name(20,"GDN gate MMVQ (qkv SGEMM mode)");
+            const auto env_flag_or=[](const char* name,bool fallback) {
+                const char* e=std::getenv(name);
+                return e ? std::string(e)=="1" : fallback;
+            };
+            batch_gdn_sequence_=env_flag_or("STRATA_QWEN4_GDN_SEQUENCE_PREFILL",true) &&
+                                !strata::kernels::native_gdn_enabled();
+            if(ssm_out_gemm_rows_>0 && !batch_gdn_sequence_) {
+                std::fprintf(stderr,"Qwen4: disabling SSM-output SGEMM because batched GDN sequence prefill is off\n");
+                ssm_out_gemm_rows_=0;
+            }
+            if (batch_gdn_sequence_ && flag("STRATA_QWEN4_GDN_CHUNK32"))
+                std::fprintf(stderr,"Qwen4 GDN prefill: experimental FP32 chunk32 scan enabled; accumulation order differs\n");
+            if(profile_ && batch_gdn_ && batch_gdn_sequence_)
+                std::fprintf(stderr,"Qwen4 GDN prefill: causal sequence tile=%d, projection subtile=%d\n",
+                             gdn_prefill_tile_,qwen4_prefill_mmvq_columns());
+            // The full-tile MMQ route path is the Qwen3.6-style fast prefill path.
+            // Couple its correctness-tested GR and router batching to the existing
+            // batched-prefill opt-in, while preserving explicit per-path overrides.
+            batch_gr_read_=env_flag_or("STRATA_QWEN4_BATCHED_GR_READ",batch_all);
+            batch_mixer_gr_read_=env_flag_or("STRATA_QWEN4_BATCHED_MIXER_GR_READ",false);
+            batch_router_=env_flag_or("STRATA_QWEN4_BATCHED_ROUTER",batch_all);
+            direct_routes_=flag("STRATA_QWEN4_DIRECT_ROUTES");
+            if(direct_routes_) std::fprintf(stderr,"Qwen4 prefill: direct routed IDs, weights and shared outputs\n");
+            if(const char* e=std::getenv("STRATA_QWEN4_GR_READ_ROWS")) {
+                const long v=std::strtol(e,nullptr,10);
+                if(v>=2) gr_read_rows_=static_cast<int>(std::min<long>(v,strata::kernels::kGrReadMultiMaxTokens));
+            }
+            if(const char* e=std::getenv("STRATA_QWEN4_BATCHED_SHARED_EXPERT"))
+                batch_shared_expert_=std::strcmp(e,"0")!=0;
+            const char* grouped_experts=std::getenv("STRATA_QWEN4_BATCHED_EXPERTS");
+            const bool grouped_enabled=!grouped_experts || std::strcmp(grouped_experts,"0")!=0;
+            const char* mmq_setting=std::getenv("STRATA_QWEN4_GPU_MMQ_PREFILL");
+            const bool mmq_requested=mmq_setting && std::strcmp(mmq_setting,"0")!=0;
+            // GSQ mixes IQ1 and IQ2/3 layers. MMQ and decode-cache support
+            // differ, so derive prompt eligibility from the MMQ backend alone.
+            int mmq_layers=0;
+            if(prompt_tile_>1 && grouped_enabled && mmq_requested) {
+                for(int layer=0;layer<40;++layer) {
+                    prompt_mmq_layer_[layer]=prompt_mmq_layer_supported(layer);
+                    if(prompt_mmq_layer_[layer]) ++mmq_layers;
+                }
+                std::fprintf(stderr,"Qwen4 prefill experts: GPU MMQ %d/40 layers, CPU grouping %d/40 layers\n",
+                             mmq_layers,40-mmq_layers);
+            }
+            batch_gpu_mmq_=mmq_layers>0;
+            if(const char* e=std::getenv("STRATA_QWEN4_MMQ_GROUP_EXPERTS")) {
+                const long v=std::strtol(e,nullptr,10);
+                if(v==8 || v==12 || v==16 || v==24 || v==kPromptMmqMaxExperts)
+                    mmq_group_experts_=static_cast<int>(v);
+            }
+            if(const char* e=std::getenv("STRATA_QWEN4_MMQ_HOST_BANKS")) {
+                const long v=std::strtol(e,nullptr,10);
+                if(v>=2 && v<=4) mmq_host_banks_=static_cast<int>(v);
+            }
+            mmq_host_write_combined_=flag("STRATA_QWEN4_MMQ_HOST_WC");
+            batch_experts_=prompt_tile_>1 && grouped_enabled && mmq_layers<40;
+            batch_expert_kernel_=batch_experts_ && flag("STRATA_QWEN4_EXPERT_BATCH_KERNEL");
+            if(const char* e=std::getenv("STRATA_QWEN4_EXPERT_GROUP_ROWS")) {
+                const long v=std::strtol(e,nullptr,10);
+                if(v>=1 && v<=kExpertGroupMax) expert_group_rows_=static_cast<int>(v);
+            }
+            if(const char* e=std::getenv("STRATA_QWEN4_WINDOW")) {
+                const long v=std::strtol(e,nullptr,10);
+                if(v>0) win_=static_cast<int>(std::min<long>(v,kWinMax));
+            }
+            window_capacity_=(prompt_tile_>1 || win_>0)?std::max(win_,prompt_tile_):0;
+            win_trace_=flag("STRATA_QWEN4_WIN_TRACE");
+            if(win_trace_) { trace_state_.resize(state_floats); trace_ple_.resize(9*8192); }
+            // Prompt/window scratch is allocated after begin_prompt knows the
+            // unread token count. The cache budget is then recomputed around
+            // the actual request-sized workspace rather than a max-sized tile.
+            size_t cache_free=0,cache_total=0; ck(cudaMemGetInfo(&cache_free,&cache_total));
+            reserve_bytes_=(size_t(std::max(0,o.reserve_mib))+32)*1024*1024;
+            const size_t available=cache_free>reserve_bytes_ ? cache_free-reserve_bytes_ : 0;
+            size_t desired=0;
+            if(o.cache_mib>0) desired=size_t(o.cache_mib)*1024*1024;
+            if(const char* env=std::getenv("STRATA_QWEN4_CACHE_MB")) {
+                const long v=std::strtol(env,nullptr,10); if(v>=0) desired=size_t(v)*1024*1024;
+            }
+            const bool allow_overcommit=flag("STRATA_QWEN4_CACHE_OVERCOMMIT");
+            cache_overcommit_=allow_overcommit;
+            cache_requested_=desired;
+            cache_limit_=allow_overcommit ? desired : std::min(desired,available);
+            cache_prefill_limit_=cache_limit_;
+            if(cache_adapt_ && profile_) std::fprintf(stderr,"Qwen4 expert-cache adaptation: every=%d tokens swaps<=%d decay=%.3f gain=%.2f\n",
+                cache_adapt_every_,cache_adapt_swaps_,cache_adapt_decay_,cache_adapt_gain_);
+            if(profile_) std::fprintf(stderr,"VRAM cache: free=%zu MiB reserve=%zu MiB available=%zu MiB requested=%zu MiB limit=%zu MiB%s\n",
+                cache_free/1048576,reserve_bytes_/1048576,available/1048576,desired/1048576,
+                cache_limit_/1048576,allow_overcommit?" (overcommit enabled)":"");
+            if(cache_requested_>0) {
+                ck(cudaStreamCreateWithFlags(&cache_stream_,cudaStreamNonBlocking));
+                ck(cudaEventCreateWithFlags(&cache_branch_ready_,cudaEventDisableTiming));
+                ck(cudaStreamCreateWithFlags(&cache_upload_stream_,cudaStreamNonBlocking));
+                ck(cudaEventCreateWithFlags(&cache_upload_done_,cudaEventDisableTiming));
+                if(const char* e=std::getenv("STRATA_QWEN4_CACHE_MIN_HITS")) {
+                    const long v=std::strtol(e,nullptr,10);
+                    if(v>=1 && v<=65535) cache_min_hits_=static_cast<uint16_t>(v);
+                }
+                for(int i=0;i<40;++i) {
+                    const auto& v=expert_views_[static_cast<size_t>(i)];
+                    if(v.gate.type!=v.up.type)
+                        throw std::runtime_error("Qwen4 GPU cache does not support layer " + std::to_string(i) +
+                            " expert formats gate=" + strata::ggml_type_name(v.gate.type) +
+                            " up=" + strata::ggml_type_name(v.up.type) +
+                            " down=" + strata::ggml_type_name(v.down.type) + " types=" +
+                            std::to_string(v.gate.type) + "/" + std::to_string(v.up.type) + "/" +
+                            std::to_string(v.down.type));
+                    if(!strata::kernels::native_expert_supported(v.gate.type,v.down.type,2048,512)) {
+                        // CPU dot support was checked by prepare_expert_metadata.
+                        // Mixed IQ1_S layers must not disable other layers' cache.
+                        std::fprintf(stderr,"Qwen4 layer %d: CPU-only decode experts (%s/%s)\n",i,
+                            strata::ggml_type_name(v.gate.type),strata::ggml_type_name(v.down.type));
+                        continue;
+                    }
+                    cache_staging_bytes_=std::max(cache_staging_bytes_,strata::kernels::native_expert_layout(v.gate.type,v.down.type,2048,512).bytes);
+                }
+                if(!cache_staging_bytes_) cache_limit_=cache_prefill_limit_=0;
+                for(int slot=0;cache_staging_bytes_ && slot<kCacheStageSlots;++slot) {
+                    ck(cudaHostAlloc(&cache_staging_slots_[static_cast<size_t>(slot)],cache_staging_bytes_,cudaHostAllocDefault));
+                    ck(cudaEventCreateWithFlags(&cache_staging_free_[static_cast<size_t>(slot)],cudaEventDisableTiming));
+                }
+                int transient_requested=0;
+                transient_spare_only_=flag("STRATA_QWEN4_TRANSIENT_SPARE_ONLY");
+                if(const char* e=std::getenv("STRATA_QWEN4_TRANSIENT_GPU_EXPERTS")) {
+                    const long v=std::strtol(e,nullptr,10);
+                    if(v>=1 && v<=kTransientGpuSlots) transient_requested=static_cast<int>(v);
+                }
+                for(int slot=0;cache_staging_bytes_ && slot<transient_requested;++slot) {
+                    try {
+                        transient_gpu_experts_[static_cast<size_t>(slot)]=alloc(cache_staging_bytes_);
+                        ++transient_gpu_slots_;
+                    } catch(const std::exception& e) {
+                        (void)cudaGetLastError();
+                        std::fprintf(stderr,"Qwen4 transient GPU misses: device slot allocation failed (%s); using CPU fallback for misses\n",e.what());
+                        break;
+                    }
+                }
+                if(transient_gpu_slots_>0) {
+                    ck(cudaEventCreateWithFlags(&transient_upload_ready_,cudaEventDisableTiming));
+                    std::fprintf(stderr,"Qwen4 transient GPU misses: enabled slots=%d expert_slot=%.2f MiB (cache admission remains separate)\n",
+                        transient_gpu_slots_,cache_staging_bytes_/1048576.0);
+                }
+                expert_q_=alloc(2048/32*36); expert_scratch_=alloc(strata::kernels::native_expert_scratch_bytes(8,512));
+                if(!decode_direct_expert_parts_)
+                    cache_parts_dev_=static_cast<float*>(alloc(8*2048*sizeof(float)));
+                // One descriptor slot per expert slot so the hit kernels can be
+                // enqueued back-to-back without a host synchronize between them.
+                expert_ptr_=alloc(8*sizeof(unsigned long long)); expert_start_=alloc(9*sizeof(int32_t)); expert_count_=alloc(sizeof(int32_t));
+                expert_dst_=alloc(8*sizeof(int32_t)); expert_token_=alloc(8*sizeof(int32_t));
+                if(profile_) std::fprintf(stderr,"Qwen4 expert-cache admission: min route count %u\n",(unsigned)cache_min_hits_);
+            }
+            if(decode_graph_requested_) {
+                const char* blocked=cache_requested_>0 ? "requires --cache-mb 0 (cached experts use a separate host path)" :
+                    mtp_enabled_ ? "requires MTP disabled" :
+                    !layers_resident_ ? "requires resident dense layers" :
+                    !decode_event_moe_ ? "requires the router doorbell" :
+                    (profile_ || stage_profile_ || split_profile_ || win_trace_) ? "disabled while profiling/tracing" : nullptr;
+                if(blocked) {
+                    std::fprintf(stderr,"Qwen4 decode graph: not enabled; %s\n",blocked);
+                } else {
+                    ck(cudaStreamCreateWithFlags(&decode_graph_cpu_stream_,cudaStreamNonBlocking));
+                    ck(cudaEventCreateWithFlags(&decode_graph_fork_,cudaEventDisableTiming));
+                    ck(cudaEventCreateWithFlags(&decode_graph_join_,cudaEventDisableTiming));
+                    ck(cudaHostAlloc(&decode_graph_parts_,8*2048*sizeof(float),cudaHostAllocDefault));
+                    for(int layer=0;layer<40;++layer) decode_graph_contexts_[static_cast<size_t>(layer)]={this,layer};
+                    decode_graph_enabled_=true;
+                    std::fprintf(stderr,"Qwen4 decode graph: enabled (cache off, 40 resident layers, CPU expert callbacks)\n");
+                }
+            }
+            reset();
+            std::cerr << "Qwen4 experimental scalar executor: "
+                      << (layers_resident_ ? "40 resident dense layers, " : "streamed dense layers, ")
+                      << "cache up to " << cache_limit_/1048576 << " MiB, " << o.threads
+                      << " CPU threads, " << (cache_per_layer_ ? "per-layer cache admission, " : "global cache admission, ")
+                      << (gumbel_sampling_ ? "Gumbel-max sampling, " : "")
+                      << (mtp_spec_ ? "MTP speculation (explicit experimental), " :
+                                              mtp_enabled_ ? "MTP draft diagnostics, " : "")
+                      << "prefill tile " << prompt_tile_ << " (verify window " << win_
+                      << ", GPU MMQ experts " << (batch_gpu_mmq_?"on":"off")
+                      << ", CPU expert group " << expert_group_rows_ << ")\n";
+        } catch(...) { cleanup(); throw; }
+    }
+    ~Qwen4Model() override { strata::core::layer_set_q4k_decode_rows(0); cleanup(); }
+    int vocabulary() const override { return 248320; }
+    int prompt_tile() const override { return prompt_tile_; }
+    void freeze_residency() override { probe_mode_=true; ensure_window_buffers(); }
+    // The logit probe's teacher-forced hook. `batched` asks for the verify window; `keep` is how
+    // many of the returned rows must advance the sequence (rollback probes discard the rest).
+    std::vector<float> teacher_forced_logits(std::span<const int32_t> toks,bool batched,int keep) override {
+        probe_mode_=false;
+        const bool serial=std::getenv("STRATA_QWEN4_WIN_SERIAL") && std::string(std::getenv("STRATA_QWEN4_WIN_SERIAL"))=="1";
+        if(!batched || win_<=0 || toks.size()<=1 || serial) {
+            std::vector<float> rows; rows.reserve(toks.size()*static_cast<size_t>(vocabulary()));
+            for(size_t i=0;i<toks.size();++i) {
+                if(win_>0 && serial) {
+                    auto r=window_forward(&toks[i],1,1);
+                    rows.insert(rows.end(),r.begin(),r.end());
+                } else {
+                    in_probe_=true; evaluate(toks[i]); in_probe_=false;
+                    rows.insert(rows.end(),logits_.begin(),logits_.end());
+                }
+            }
+            return rows;
+        }
+        if(static_cast<int>(toks.size())>win_)
+            throw std::invalid_argument("Qwen4 verify window is smaller than the probe batch");
+        return window_forward(toks.data(),static_cast<int>(toks.size()),keep);
+    }
+    void reset() override {
+        live_prefix_valid_=false;
+        prompt_checkpoint_pos_=0;
+        in_probe_=false;
+        pos_=0; prev_[0]=prev_[1]=-1; history_.clear(); pr_.qwen4_pending=false;
+        gumbel_seed_ready_=false; gumbel_seed_=0;
+        for(auto& q:qsa_) strata::core::qsa_state_zero(q,g_,stream_);
+        ck(cudaMemsetAsync(states_,0,30*state_floats*4,stream_)); ck(cudaMemsetAsync(hist_,0,9*8192*4,stream_));
+        mtp_pos_=0; mtp_steps_=0; mtp_draft_hits_=0; mtp_spec_disabled_=false;
+        if(mtp_enabled_) {
+            strata::core::qsa_state_zero(mtp_qsa_,g_,stream_);
+            ck(cudaMemsetAsync(prev_R_,0,8192*4,stream_));
+            ck(cudaMemsetAsync(mtp_block_.R,0,8192*4,stream_));
+        }
+        ck(cudaStreamSynchronize(stream_));
+    }
+    int reuse_prefix(const std::vector<int32_t>& prompt) override {
+        if(prompt_cache_supported() && live_prefix_valid_) {
+            const auto matches=[&](int n) {
+                // At least one unread token is required to compute fresh logits.
+                return n>0 && static_cast<size_t>(n)<prompt.size() &&
+                    static_cast<size_t>(n)<=history_.size() &&
+                    std::equal(history_.begin(),history_.begin()+n,prompt.begin());
+            };
+            if(matches(pos_) || matches(prompt_checkpoint_pos_)) {
+                gumbel_seed_ready_=false;
+                if(!matches(pos_)) {
+                    live_prefix_valid_=false;
+                    transfer_prompt_checkpoint(false);
+                    pos_=prompt_checkpoint_pos_;
+                    history_.resize(pos_);
+                    prev_[0]=pos_>=2?history_[pos_-2]:-1;
+                    prev_[1]=history_.back();
+                    live_prefix_valid_=true;
+                }
+                return pos_;
+            }
+        }
+        reset();
+        return 0;
+    }
+    void checkpoint_prompt() override {
+        if(!prompt_cache_supported() || !live_prefix_valid_) return;
+        prompt_checkpoint_pos_=0;
+        transfer_prompt_checkpoint(true);
+        prompt_checkpoint_pos_=pos_;
+    }
+    void begin_prompt(int unread) override {
+        in_decode_phase_=false;
+        block_.packed_hc_up=false;
+        block_.packed_hc_down=false;
+        for(auto& layer_seen:prefill_seen_experts_) layer_seen.fill(0);
+        if(seed_decode_cache_) for(auto& layer_counts:prompt_route_counts_) layer_counts.fill(0);
+        if(native_gr_mmvf_enabled_) strata::kernels::gr_set_native_mmvf(true);
+        if(native_gdn_prefill_only_) strata::kernels::native_gdn_set_enabled(true);
+        // Do not reserve a maximum-size prompt tile when this request is shorter.
+        // The unused tail would occupy VRAM needed by the expert cache during
+        // prefill. Prompt boundaries never pass more than `unread` rows total.
+        const int prompt_capacity=prompt_tile_>1?std::min(prompt_tile_,std::max(0,unread)):0;
+        const int requested_capacity=(prompt_tile_>1 || win_>0)?std::max(win_,prompt_capacity):0;
+        if(!window_allocations_.empty() && (requested_capacity!=window_allocated_capacity_ || verify_only_workspace_))
+            release_prompt_window();
+        verify_only_workspace_=false;
+        window_capacity_=requested_capacity;
+        update_prefill_cache_budget(window_allocations_.empty()?window_cuda_bytes(window_capacity_):0);
+        ensure_window_buffers();
+        update_prefill_cache_budget(0);
+        if(vram_trace_) {
+            size_t free=0,total=0;
+            ck(cudaMemGetInfo(&free,&total));
+            std::fprintf(stderr,"VRAM prompt begin: rows=%d planned=%zu free=%zu limit=%zu resident=%zu MiB\n",
+                window_capacity_,window_cuda_bytes(window_capacity_)/1048576,free/1048576,
+                cache_prefill_limit_/1048576,cache_bytes_/1048576);
+        }
+        if(prefill_profile_detail_) {
+            prefill_profile_tokens_=0;
+            strata::core::stage_timing_prefill_reset();
+        }
+        if(profile_) std::fprintf(stderr,"Qwen4 prompt cache budget: workspace=%d, expert-cache=%zu MiB\n",
+            window_capacity_,cache_prefill_limit_/1048576);
+    }
+    void feed(const int32_t* t,int n,bool final) override {
+        compact_logits_=false;
+        live_prefix_valid_=false;
+        const auto prefill_start=std::chrono::steady_clock::now();
+        const uint64_t syncs_before=prefill_router_syncs_;
+        for(int at=0;at<n;) {
+            const int tile_limit=mtp_diag_?std::max(1,win_):prompt_tile_;
+            const int count=std::min(tile_limit,n-at);
+            if(count==1) {
+                const int64_t base_pos=pos_;
+                evaluate(t[at],final || mtp_diag_);
+                if(mtp_spec_ && mtp_enabled_) {
+                    std::string error;
+                    mtp_advance(prev_R_,t[at],base_pos,error);
+                    ck(cudaMemcpyAsync(prev_R_,block_.R,8192*4,cudaMemcpyDeviceToDevice,stream_));
+                }
+                ++at; continue;
+            }
+            const int64_t base_pos=pos_;
+            if(mtp_diag_) {
+                ck(cudaMemcpyAsync(prev_R_,block_.R,8192*4,cudaMemcpyDeviceToDevice,stream_));
+                ck(cudaStreamSynchronize(stream_));
+            }
+            const int logits_mode=mtp_diag_?2:((final && at+count==n)?1:0);
+            auto rows=window_forward(t+at,count,count,{},logits_mode);
+            if(logits_mode==1)
+                std::copy_n(rows.data(),vocabulary(),logits_.data());
+            else if(logits_mode==2)
+                std::copy_n(rows.data()+size_t(count-1)*vocabulary(),vocabulary(),logits_.data());
+            if(mtp_diag_) {
+                const float* previous=prev_R_;
+                for(int i=0;i<count;++i) {
+                    std::string error;
+                    const int32_t draft=mtp_step(previous,t[at+i],base_pos+i,error,false);
+                    int32_t target=0; const float* row=rows.data()+size_t(i)*vocabulary();
+                    for(int32_t v=1;v<vocabulary();++v) if(row[v]>row[target]) target=v;
+                    ++mtp_steps_; ++mtp_total_steps_;
+                    if(draft==target) { ++mtp_draft_hits_; ++mtp_total_hits_; }
+                    previous=wbb_[i].R;
+                }
+            } else if(mtp_spec_ && mtp_enabled_) {
+                // Keep the MTP QSA history aligned with the prompt. Speculative decode
+                // skips diagnostic mtp_step(), so without this state-only pass the
+                // first draft starts at the prompt's final position with an empty cache.
+                for(int i=0;i<count;++i) {
+                    std::string error;
+                    const float* embedding=compact_residual_upload_?wres_compact_host_+size_t(i)*2048:wres_host_[i];
+                    mtp_advance(prev_R_,t[at+i],base_pos+i,error,embedding);
+                    ck(cudaMemcpyAsync(prev_R_,wbb_[static_cast<size_t>(i)].R,8192*4,
+                                       cudaMemcpyDeviceToDevice,stream_));
+                }
+                // The next prompt tile may immediately refill the pinned input rows.
+                ck(cudaStreamSynchronize(stream_));
+            }
+            at+=count;
+        }
+        if(prefill_profile_) {
+            const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-prefill_start).count();
+            std::fprintf(stderr,"Qwen4 prefill: %d tokens in %.1f ms (%.2f tok/s), route-syncs=%llu, prompt-tile=%d, expert-group=%d, gpu-mmq=%s, grouped-cpu-experts=%s, batched-projections=%s\n",
+                n,ms,ms>0?1000.0*n/ms:0.0,(unsigned long long)(prefill_router_syncs_-syncs_before),
+                prompt_tile_,expert_group_rows_,batch_gpu_mmq_?"on":"off",batch_experts_?"on":"off",
+                (batch_gdn_||batch_qsa_)?"on":"off");
+        }
+        if(prefill_profile_detail_) prefill_profile_tokens_+=n;
+        live_prefix_valid_=true;
+    }
+    void begin_decode(const Sampling&) override {}
+    void end_prompt() override {
+        if(prefill_profile_detail_) strata::core::stage_timing_prefill_report(prefill_profile_tokens_);
+        // A frozen logit probe normally retains the prompt workspace so repeated
+        // probes cannot change residency. For phase-loan comparisons, release it
+        // exactly as an ordinary request does; otherwise decode has less VRAM for
+        // resident experts and the probe compares a different CPU/GPU execution mix.
+        const char* probe_phase_loan=std::getenv("STRATA_QWEN4_PROBE_PHASE_LOAN");
+        const bool release_probe_window=probe_mode_ && probe_phase_loan && std::string(probe_phase_loan)=="1";
+        if(prompt_tile_>1 && (!probe_mode_ || release_probe_window)) {
+            release_prompt_window();
+            if(mtp_spec_) {
+                // Drop prompt-only buffers before decode and retain only the
+                // eight-row verification workspace for speculative steps.
+                window_capacity_=win_;
+                verify_only_workspace_=compact_mtp_workspace_;
+                update_prefill_cache_budget(window_cuda_bytes(window_capacity_));
+                ensure_window_buffers();
+                update_prefill_cache_budget(0);
+            }
+        }
+        // Keep the approximate fused path scoped to the prefill phase. Decode
+        // returns to the scalar reference contract for the active generation.
+        if(native_gr_mmvf_prefill_only_) strata::kernels::gr_set_native_mmvf(false);
+        if(native_gdn_prefill_only_) strata::kernels::native_gdn_set_enabled(false);
+        block_.packed_hc_up=direct_hc_up_decode_;
+        block_.packed_hc_down=direct_hc_down_decode_;
+        in_decode_phase_=true;
+        lookup_pipeline_=prompt_lookup_ && decode_event_moe_ && !split_profile_ && !win_trace_ &&
+            layers_resident_ && cache_requested_ && decode_parts_mapped_ && decode_fused_ffn_ &&
+            strata::core::layer_shared_early() && !strata::core::layer_fused_gr() &&
+            std::all_of(layer_validated_.begin(),layer_validated_.end(),[](bool valid){return valid;}) &&
+            std::getenv("STRATA_QWEN4_LOOKUP_PIPELINE") &&
+            std::strcmp(std::getenv("STRATA_QWEN4_LOOKUP_PIPELINE"),"1")==0;
+        if(lookup_pipeline_)
+            for(int l=0;l<40;++l)
+                if(strata::kernels::cvec().covers(l)) { lookup_pipeline_=false; break; }
+        seed_experts_from_prompt();
+    }
+    int32_t sample(const Sampling& s,std::mt19937_64& rng) override {
+        if(compact_logits_) {
+            ck(cudaMemcpy(logits_.data(),logits_dev_,logits_.size()*4,cudaMemcpyDeviceToHost));
+            compact_logits_=false;
+        }
+        strata::poly::Sampling p; p.temperature=s.temperature; p.top_k=s.top_k; p.top_p=s.top_p; p.min_p=s.min_p;
+        p.penalty_present=s.presence_penalty; p.penalty_freq=s.frequency_penalty; p.penalty_repeat=s.repetition_penalty; p.penalty_last_n=s.penalty_last_n; p.seed=s.seed;
+        if(gumbel_sampling_ && s.temperature>0.f) {
+            ensure_gumbel_seed(s,rng);
+            return gumbel_pick(sampler_.build(logits_.data(),vocabulary(),p,history_),gumbel_seed_,static_cast<uint64_t>(pos_));
+        }
+        return sampler_.pick(logits_.data(),vocabulary(),p,history_,rng);
+    }
+    // Match the suffix including the current, not-yet-consumed token.
+    // Only already committed text can supply continuations. Sampling is
+    // always performed from target logits with the original RNG.
+    std::vector<int32_t> lookup_step(int32_t token,const Sampling& s,std::mt19937_64& rng,
+                                     const std::vector<int32_t>& stops,int remaining) {
+        const int n=static_cast<int>(history_.size());
+        constexpr int max_depth=2;
+        const int limit=std::min({max_depth,win_-1,remaining-1,context_-pos_-1});
+        if(n<4 || limit<1 || prompt_tile_<=1 || probe_mode_) return {};
+        // A short phrase often has multiple continuations. Replaying even a
+        // single rejected window can erase several successful overlaps.
+        int best=lookup_pipeline_?5:2,tail=-1;
+        for(int i=n-2;i>=2;--i) {
+            if(history_[i]!=token) continue;
+            int len=1;
+            while(len<8 && len<=i && history_[i-len]==history_[n-len]) ++len;
+            if(len>best) { best=len; tail=i+1; if(best==8) break; }
+        }
+        if(tail<0) return {};
+        std::array<int32_t,max_depth+1> input{token};
+        int depth=0;
+        while(depth<limit && tail+depth<n) {
+            const int candidate=history_[tail+depth];
+            if(std::find(stops.begin(),stops.end(),candidate)!=stops.end()) break;
+            input[++depth]=candidate;
+        }
+        if(!depth) return {};
+        if(!verify_only_workspace_) {
+            // Keep the full decode cache on prompts without a single match.
+            window_capacity_=std::min(max_depth+1,win_);
+            verify_only_workspace_=true;
+            std::fprintf(stderr,"Qwen4 lookup verifier: rows=%d pipeline=%d workspace=%.2f MiB snapshot=%.2f MiB\n",
+                window_capacity_,int(lookup_pipeline_),window_cuda_bytes(window_capacity_)/1048576.,
+                verify_snapshot_bytes()/1048576.);
+            const size_t workspace=window_cuda_bytes(window_capacity_);
+            update_prefill_cache_budget(workspace);
+            if(lookup_pipeline_) {
+                // The first strong match may come after the cache filled.
+                // Reclaim the actual shortfall, including lazy snapshots.
+                size_t free=0,total=0;
+                ck(cudaMemGetInfo(&free,&total));
+                const size_t need=workspace+reserve_bytes_+
+                    (eager_verify_snapshot(window_capacity_)?0:verify_snapshot_bytes());
+                if(need>free) {
+                    if(need-free>cache_bytes_) { verify_only_workspace_=false; return {}; }
+                    cache_prefill_limit_=std::min(cache_prefill_limit_,cache_bytes_-(need-free));
+                }
+            }
+            trim_prefill_cache_to_budget();
+            ensure_window_buffers();
+            update_prefill_cache_budget(0);
+        }
+        strata::poly::Sampling p;
+        p.temperature=s.temperature; p.top_k=s.top_k; p.top_p=s.top_p; p.min_p=s.min_p;
+        p.penalty_present=s.presence_penalty; p.penalty_freq=s.frequency_penalty;
+        p.penalty_repeat=s.repetition_penalty; p.penalty_last_n=s.penalty_last_n; p.seed=s.seed;
+        std::vector<int32_t> result;
+        int tested=0,matched=0;
+        live_prefix_valid_=false;
+        compact_logits_=false;
+        const int k=lookup_pipeline_ && topk_device_ && s.top_k>0 && s.top_k<=64 &&
+                    s.repetition_penalty==1.f && s.presence_penalty==0.f && s.frequency_penalty==0.f
+                    ? (s.temperature==0.f?1:s.top_k) : 0;
+        std::array<strata::kernels::RankedToken,65*(max_depth+1)> ranked;
+        const auto rows=window_forward(input.data(),depth+1,1,[&](const std::vector<float>& logits) {
+            auto history=history_;
+            for(int i=0;i<=depth;++i) {
+                history.push_back(input[i]);
+                int actual;
+                if(k) {
+                    const auto* row=ranked.data()+i*(k+1);
+                    std::array<float,64> values;
+                    for(int j=0;j<k;++j) {
+                        if(row[j].id<0 || row[j].id>=vocabulary())
+                            throw std::runtime_error("invalid verifier top-k token");
+                        values[j]=row[j].logit;
+                    }
+                    p.top_k=k;
+                    actual=row[sampler_.pick(values.data(),k,p,history,rng)].id;
+                } else actual=sampler_.pick(logits.data()+size_t(i)*vocabulary(),vocabulary(),p,history,rng);
+                result.push_back(actual);
+                if(i==depth) break;
+                ++tested;
+                if(actual!=input[i+1]) break;
+                ++matched;
+            }
+            return matched+1;
+        },2,k,ranked.data());
+        if(k) compact_logits_=matched==depth; // a replay refreshed logits_ on the host
+        else std::copy_n(rows.data()+size_t(matched)*vocabulary(),vocabulary(),logits_.data());
+        mtp_total_steps_+=tested;
+        mtp_total_hits_+=matched;
+        live_prefix_valid_=true;
+        return result;
+    }
+    std::vector<int32_t> step(int32_t token,const Sampling& s,std::mt19937_64& rng,const std::vector<int32_t>& stops,int remaining) override {
+        if(prompt_lookup_ && !gumbel_sampling_) {
+            auto batch=lookup_step(token,s,rng,stops,remaining);
+            if(!batch.empty()) return batch;
+        }
+        const bool greedy=s.temperature==0.f && s.repetition_penalty==1.f &&
+                          s.presence_penalty==0.f && s.frequency_penalty==0.f;
+        const bool coupled_sampling=mtp_coupled_&&!greedy;
+        if(topk_device_ && !gumbel_sampling_ && !mtp_enabled_ && s.top_k>0 && s.top_k<=64 &&
+           s.repetition_penalty==1.f && s.presence_penalty==0.f && s.frequency_penalty==0.f) {
+            const int k=greedy?1:s.top_k;
+            live_prefix_valid_=false;
+            evaluate(token,true,k);
+            live_prefix_valid_=true;
+            std::array<float,64> values;
+            for(int i=0;i<k;++i) {
+                if(topk_host_[i].id<0 || topk_host_[i].id>=vocabulary())
+                    throw std::runtime_error("invalid device top-k token");
+                values[i]=topk_host_[i].logit;
+            }
+            strata::poly::Sampling p;
+            p.temperature=s.temperature; p.top_k=k; p.top_p=s.top_p; p.min_p=s.min_p;
+            const int index=sampler_.pick(values.data(),k,p,history_,rng);
+            return {topk_host_[index].id};
+        }
+        if(!mtp_enabled_ || !mtp_spec_ || mtp_spec_disabled_ || win_<2 ||
+           (!greedy&&!coupled_sampling) || remaining<2) {
+            live_prefix_valid_=false;
+            evaluate(token);
+            live_prefix_valid_=true;
+            return {sample(s,rng)};
+        }
+        using Clock=std::chrono::steady_clock;
+        const auto spec_begin=mtp_profile_?Clock::now():Clock::time_point{};
+        const int depth=std::min(mtp_draft_depth_,win_-1);
+        const int64_t base_pos=pos_;
+        std::string error;
+        const auto params=[&] {
+            strata::poly::Sampling p; p.temperature=s.temperature; p.top_k=s.top_k; p.top_p=s.top_p;
+            p.min_p=s.min_p; p.penalty_present=s.presence_penalty; p.penalty_freq=s.frequency_penalty;
+            p.penalty_repeat=s.repetition_penalty; p.penalty_last_n=s.penalty_last_n; p.seed=s.seed; return p;
+        }();
+        // In sampled mode, use a private copy of the target RNG for the draft chain.
+        // The verifier consumes the same draws from `rng`; accepted draft tokens are
+        // therefore the target sampler's own draws, and rejection leaves its stream
+        // exactly where ordinary autoregressive decoding would have left it.
+        std::mt19937_64 draft_rng=rng;
+        if(gumbel_sampling_) ensure_gumbel_seed(s,rng);
+        std::vector<int32_t> draft_history=history_;
+        draft_history.push_back(token);
+        const auto make_draft=[&](const float* R_prev,int32_t input,int64_t position) {
+            const int32_t greedy_id=mtp_step(R_prev,input,position,error,!greedy);
+            if(greedy) return greedy_id;
+            const auto q=sampler_.build(mtp_logitsh_.data(),vocabulary(),params,draft_history);
+            if(gumbel_sampling_)
+                return gumbel_pick(q,gumbel_seed_,static_cast<uint64_t>(position+1));
+            return strata::poly::sample(q,draft_rng);
+        };
+        std::array<int32_t,kWinMax-1> drafts{};
+        drafts[0]=make_draft(block_.R,token,base_pos);
+        draft_history.push_back(drafts[0]);
+        if(depth>1) {
+            // Preserve the MTP state after the first (always-consumed) input.
+            // Extra drafts are provisional and are replayed from verified target
+            // residuals after the verifier accepts a prefix.
+            save_mtp_draft_state();
+            for(int i=1;i<depth;++i) {
+                drafts[static_cast<size_t>(i)]=make_draft(mtp_block_.R,drafts[static_cast<size_t>(i-1)],base_pos+i);
+                draft_history.push_back(drafts[static_cast<size_t>(i)]);
+            }
+        }
+        const auto drafts_done=mtp_profile_?Clock::now():Clock::time_point{};
+        const auto disable_weak_speculation=[&] {
+            constexpr uint64_t kMinTrials=8, kMinAcceptancePercent=70;
+            if(mtp_auto_disable_ && mtp_steps_>=kMinTrials &&
+               mtp_draft_hits_*100<mtp_steps_*kMinAcceptancePercent)
+                mtp_spec_disabled_=true;
+        };
+        // Stay on batched verify while drafts are usually accepted; early rejection
+        // is cheaper only when the target often rejects and the second target row
+        // would be discarded. This changes verifier scheduling, never MTP enablement.
+        const bool mtp1_early_reject=depth==1 && mtp_steps_>=8 &&
+            mtp_draft_hits_*100<mtp_steps_*75;
+        if(mtp1_early_reject) {
+            // Verify one draft before spending work on its successor. The previous
+            // two-row window always ran the target on both rows; on rejection it
+            // then restored state and replayed row 0, paying for three target rows
+            // to emit one token. MTP1 only needs target(row 0) to reject. If accepted,
+            // evaluate the draft token once for the bonus token. This also returns
+            // to the scalar decode path, so its normal CPU/GPU expert overlap and
+            // decode cache are available during verification.
+            const auto verify_begin=mtp_profile_?Clock::now():Clock::time_point{};
+            evaluate(token);
+            const int32_t target=sample(s,rng);
+            const bool accepted=target==drafts[0];
+            ++mtp_steps_; ++mtp_total_steps_;
+            if(accepted) { ++mtp_draft_hits_; ++mtp_total_hits_; }
+            int32_t bonus=-1;
+            double catchup_ms=0.0;
+            if(accepted && std::find(stops.begin(),stops.end(),drafts[0])==stops.end()) {
+                const auto catchup_begin=mtp_profile_?Clock::now():Clock::time_point{};
+                mtp_advance(block_.R,drafts[0],base_pos+1,error);
+                if(mtp_profile_)
+                    catchup_ms=std::chrono::duration<double,std::milli>(Clock::now()-catchup_begin).count();
+                evaluate(drafts[0]);
+                bonus=sample(s,rng);
+            }
+            disable_weak_speculation();
+            if(mtp_profile_) {
+                const auto now=Clock::now();
+                const auto ms=[](Clock::time_point a,Clock::time_point b) {
+                    return std::chrono::duration<double,std::milli>(b-a).count();
+                };
+                const int emitted=accepted && bonus>=0?2:1;
+                std::fprintf(stderr,"MTP_SPEC_PROFILE depth=1 accepted=%d emitted=%d draft=%.3f verify=%.3f catchup=%.3f total=%.3f ms mode=early-reject\n",
+                    accepted?1:0,emitted,ms(spec_begin,drafts_done),ms(verify_begin,now)-catchup_ms,
+                    catchup_ms,ms(spec_begin,now));
+            }
+            if(!accepted) return {target};
+            if(std::find(stops.begin(),stops.end(),drafts[0])!=stops.end()) return {drafts[0]};
+            if(bonus<0) throw std::logic_error("Qwen4 MTP early verifier did not produce its bonus token");
+            return {drafts[0],bonus};
+        }
+        std::array<int32_t,kWinMax> inputs{};
+        inputs[0]=token;
+        for(int i=0;i<depth;++i) inputs[static_cast<size_t>(i+1)]=drafts[static_cast<size_t>(i)];
+        int accepted=0, target_after_prefix=-1, bonus=-1;
+        bool stopped=false;
+        auto rows=window_forward(inputs.data(),depth+1,1,[&](const std::vector<float>& logits) {
+            std::vector<int32_t> row_history=history_;
+            row_history.push_back(token);
+            for(int i=0;i<depth;++i) {
+                const uint64_t output_position=static_cast<uint64_t>(base_pos+i+1);
+                const int32_t target=gumbel_sampling_
+                    ? gumbel_pick(sampler_.build(logits.data()+size_t(i)*vocabulary(),vocabulary(),params,row_history),gumbel_seed_,output_position)
+                    : sampler_.pick(logits.data()+size_t(i)*vocabulary(),vocabulary(),params,row_history,rng);
+                if(target!=drafts[static_cast<size_t>(i)]) {
+                    target_after_prefix=target;
+                    return i+1;
+                }
+                ++accepted;
+                row_history.push_back(drafts[static_cast<size_t>(i)]);
+                if(std::find(stops.begin(),stops.end(),drafts[static_cast<size_t>(i)])!=stops.end()) {
+                    stopped=true;
+                    return accepted+1;
+                }
+            }
+            const uint64_t output_position=static_cast<uint64_t>(base_pos+depth+1);
+            bonus=gumbel_sampling_
+                ? gumbel_pick(sampler_.build(logits.data()+size_t(depth)*vocabulary(),vocabulary(),params,row_history),gumbel_seed_,output_position)
+                : sampler_.pick(logits.data()+size_t(depth)*vocabulary(),vocabulary(),params,row_history,rng);
+            return depth+1;
+        });
+        const auto verify_done=mtp_profile_?Clock::now():Clock::time_point{};
+        const uint64_t tested=static_cast<uint64_t>(accepted+(accepted<depth && !stopped ? 1 : 0));
+        mtp_steps_+=tested;
+        mtp_draft_hits_+=static_cast<uint64_t>(accepted);
+        mtp_total_steps_+=tested;
+        mtp_total_hits_+=static_cast<uint64_t>(accepted);
+        if(depth>1) restore_mtp_draft_state();
+        // Commit only verified MTP input positions, using the target residual
+        // produced for each accepted row rather than provisional MTP residuals.
+        for(int i=0;i<accepted;++i) {
+            const int32_t draft=drafts[static_cast<size_t>(i)];
+            if(std::find(stops.begin(),stops.end(),draft)!=stops.end()) break;
+            mtp_advance(wbb_[static_cast<size_t>(i)].R,draft,base_pos+i+1,error);
+        }
+        const auto commit_done=mtp_profile_?Clock::now():Clock::time_point{};
+        if(mtp_profile_) {
+            const auto ms=[](Clock::time_point a,Clock::time_point b) {
+                return std::chrono::duration<double,std::milli>(b-a).count();
+            };
+            std::fprintf(stderr,"MTP_SPEC_PROFILE depth=%d accepted=%d emitted=%d draft=%.3f verify=%.3f catchup=%.3f total=%.3f ms mode=window\n",
+                depth,accepted,accepted+(accepted<depth?1:0),ms(spec_begin,drafts_done),
+                ms(drafts_done,verify_done),ms(verify_done,commit_done),ms(spec_begin,commit_done));
+        }
+        disable_weak_speculation();
+        std::vector<int32_t> generated;
+        generated.reserve(static_cast<size_t>(accepted)+1);
+        for(int i=0;i<accepted;++i) {
+            const int32_t draft=drafts[static_cast<size_t>(i)];
+            generated.push_back(draft);
+            if(std::find(stops.begin(),stops.end(),draft)!=stops.end()) return generated;
+        }
+        if(accepted<depth) {
+            if(target_after_prefix<0) throw std::logic_error("Qwen4 MTP verifier did not produce a mismatch token");
+            generated.push_back(target_after_prefix);
+        } else {
+            if(bonus<0) throw std::logic_error("Qwen4 MTP verifier did not produce a bonus token");
+            generated.push_back(bonus);
+        }
+        return generated;
+    }
+    Counters counters() const override { return {cache_hits_,cache_misses_,mtp_total_steps_,mtp_total_hits_}; }
+    int cached_experts() const override { return static_cast<int>(cache_.size()); }
+    void save_profile() override {}
+};
+}
+std::unique_ptr<ModelExecutor> make_qwen4(const Options& o,RuntimeContext&) { return std::make_unique<Qwen4Model>(o); }
+}

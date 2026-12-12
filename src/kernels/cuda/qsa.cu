@@ -41,6 +41,7 @@
 //    BIT-EXACT assertion plus a full-precision probe of the intermediate found it.  That is the strongest
 //    argument in this file for keeping both.
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/qsa_select.hpp"
 
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_stream.hpp"
@@ -141,6 +142,26 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
     }
 }
 
+__global__ void kv_append_batch_kernel(uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
+                                       const int32_t* __restrict__ table, const float* __restrict__ K,
+                                       const float* __restrict__ V, int64_t pos0, int tokens, int kv_heads,
+                                       int head_dim, int page_size) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t row_width = (int64_t) kv_heads * head_dim;
+    if (i >= (int64_t) tokens * row_width) return;
+    const int64_t t = i / row_width;
+    const int64_t within = i - t * row_width;
+    const int h = (int) (within / head_dim), d = (int) (within - (int64_t) h * head_dim);
+    const int64_t pos = pos0 + t;
+    const int64_t page = (int64_t) __ldg(table + pos / page_size);
+    // A negative page is intentionally left untouched, matching kv_append_kernel. The batched resident-prefill
+    // caller excludes streamed mode, but preserving this behavior makes stale/nonresident table entries safe.
+    if (page < 0) return;
+    const int64_t slot = (page * kv_heads + h) * page_size + (pos % page_size);
+    k_pool[slot * head_dim + d] = f16_from_f32(K[i]);
+    v_pool[slot * head_dim + d] = f16_from_f32(V[i]);
+}
+
 // ================= 2. indexer_key_append =================
 
 /// Appends the raw key, and on a block completion pools AND ROTATES the pooled row.  One thread per indexer
@@ -151,6 +172,7 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
 /// `pos`, which forced `pos` to be a host scalar, which meant a captured graph would replay the first token's
 /// position forever.  Doing it here reads the position from `pos_dev` like every other kernel, so the grid and
 /// the arguments are the same for every token and the graph replays correctly.
+template<bool full_tile>
 __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
                                           int pos_base, const float* __restrict__ w_k_norm, float eps,
                                           float* __restrict__ tail, float* __restrict__ dead,
@@ -159,7 +181,9 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
                                           const float* __restrict__ sin_tab, const int32_t* __restrict__ mtab) {
     extern __shared__ double s_mean[];   // idx_dim doubles
     const int d = threadIdx.x;
-    const int pos = (int) __ldg(pos_dev);
+    const int row = full_tile ? (int(blockIdx.x) + 1) * r - 1 : 0;
+    const int pos = (int) __ldg(pos_dev + row * kStepCount);
+    raw += (size_t)row * idx_dim;
     const int slot = pos % r;
 
     // The RAW tail: a cell that COMPLETES a block is not stored, because the pool below consumes it directly.
@@ -205,7 +229,12 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
     // cell (slot r-1).  The sum of r f32 values is exact in double, so the mean's order cannot matter here -
     // but the order of the SUM OF SQUARES below can, and it is fixed to d ascending on both sides.
     double m = 0.0;
-    for (int j = 0; j < r - 1; ++j) m = __dadd_rn(m, (double) tail[(size_t) j * idx_dim + d]);
+    const float* start = full_tile ? raw - (r - 1) * idx_dim : tail;
+    for (int j = 0; j < r - 1; ++j) {
+        const size_t at = (size_t)j * idx_dim + d;
+        m = __dadd_rn(m, (double)start[at]);
+        if (full_tile && blockIdx.x + 1 == gridDim.x) tail[at] = start[at];
+    }
     m = __dadd_rn(m, (double) raw[d]);
     m = m / (double) r;
     s_mean[d] = m;
@@ -218,10 +247,12 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
     const int b = pos / r;
     pooled[(size_t) b * idx_dim + d] = (float) (m * inv * (double) w_k_norm[d]);
     // The spare slot MOVES to b+1 and is rewritten with the same constant value.
-    pooled[(size_t) (b + 1) * idx_dim + d] = dead[d];
+    // A parallel block must never overwrite the next block's rotated key.
+    const bool last = !full_tile || blockIdx.x + 1 == gridDim.x;
+    if (last) pooled[(size_t) (b + 1) * idx_dim + d] = dead[d];
     // The rotation position for this row, kept because a capture reader and the debug dumps want it.  It is the
     // block's first cell's POSITION, `pos_base + b*r`, and NOT the cell index `b*r`.
-    if (d == 0) *block_pos = (int32_t) (pos_base + b * r);
+    if (last && d == 0) *block_pos = (int32_t) (pos_base + b * r);
     __syncthreads();   // the row is complete only now; the rotation below reads TWO elements of it
 
     // ---- the rotation of the row that just completed, IN PLACE.
@@ -604,6 +635,20 @@ void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
     if (stream == nullptr) check_sync("kv_append");
 }
 
+void kv_append_batch(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, int64_t pos0,
+                     const float* K, const float* V, int64_t T, const QsaShapes& s, void* stream) {
+    validate(s, "kv_append_batch");
+    if (!k_pool || !v_pool || !page_table || !K || !V) fail("kv_append_batch: a required pointer is null");
+    if (T <= 0 || T > kTopkMaxCells || pos0 < 0 || pos0 > kTopkMaxCells - T)
+        fail("kv_append_batch: invalid token range");
+    const int64_t n = T * s.n_head_kv * s.head_dim;
+    const int blocks = (int) ((n + THREADS - 1) / THREADS);
+    kv_append_batch_kernel<<<blocks, THREADS, 0, (cudaStream_t) stream>>>(k_pool, v_pool, page_table, K, V,
+        pos0, (int) T, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    check_launch("kv_append_batch");
+    if (stream == nullptr) check_sync("kv_append_batch");
+}
+
 void qsa_index_step(const float* pooled, const float* q_idx, const float* bias, const QsaShapes& s,
                     const int32_t* step, int64_t max_blocks, float* cell_scores, void* stream) {
     validate(s, "qsa_index");
@@ -729,11 +774,38 @@ void indexer_key_append(const float* raw, const int32_t* pos_dev, int32_t pos_ba
     // **ONE LAUNCH, NO HOST BRANCH ON THE POSITION.**  The completion rotation is inside the kernel now.  The
     // arguments here are identical for every token, which is the property a CUDA graph needs: this function can
     // be captured and replayed, and the position arrives through `pos_dev` like every other kernel's data.
-    indexer_key_append_kernel<<<1, threads, smem, (cudaStream_t) stream>>>(
+    indexer_key_append_kernel<false><<<1, threads, smem, (cudaStream_t) stream>>>(
         raw, pos_dev, (int) pos_base, w_k_norm, eps, b.tail, b.dead, b.pooled, b.block_pos, (int) s.idx_dim,
         (int) s.idx_block, (int) s.n_rot, cos_tab, sin_tab, mrope_table());
     check_launch("indexer_key_append");
     if (stream == nullptr) check_sync("indexer_key_append");
+}
+
+void qsa_indexer_append_tile(const float* raw, const int32_t* steps, int pos, int count, int pos_base,
+                             const float* gamma, float eps, const QsaIndexerBuffers& b, const QsaShapes& s,
+                             const float* cos_tab, const float* sin_tab, void* stream) {
+    validate(s, "qsa_indexer_append_tile");
+    if (pos < 0 || count < 1 || !steps || !raw || !gamma || !b.tail || !b.dead || !b.pooled || !b.block_pos)
+        fail("qsa_indexer_append_tile: invalid range or buffers");
+    const int r = (int)s.idx_block, dim = (int)s.idx_dim;
+    auto append = [&](int t) {
+        indexer_key_append(raw + (size_t)t * dim, steps + t * kStepCount, pos_base, gamma, eps, b, s,
+                           cos_tab, sin_tab, stream);
+    };
+    // Initialize the spare key at position zero, or finish a partial
+    // block carried in from the preceding tile, before parallel pooling.
+    int t = 0;
+    while (t < count && (pos + t == 0 || (pos + t) % r != 0)) append(t++);
+    const int blocks = (count - t) / r;
+    if (blocks) {
+        indexer_key_append_kernel<true><<<blocks, dim, dim*sizeof(double), (cudaStream_t)stream>>>(
+            raw + (size_t)t * dim, steps + t * kStepCount, pos_base, gamma, eps, b.tail, b.dead, b.pooled,
+            b.block_pos, dim, r, (int)s.n_rot, cos_tab, sin_tab, mrope_table());
+        check_launch("qsa_indexer_append_tile");
+        if (!stream) check_sync("qsa_indexer_append_tile");
+        t += blocks * r;
+    }
+    while (t < count) append(t++);
 }
 
 void qsa_index(const float* pooled, int64_t n_bid, const float* q_idx, const float* bias, const QsaShapes& s,
@@ -789,20 +861,29 @@ void qsa_attend(const float* q, const uint16_t* k_scratch, const uint16_t* v_scr
 /// The same multiply as `qsa_gate_apply_kernel` WITHOUT the fp16 round - see the header for why the caller
 /// whose weight is a K-quant needs the f32 form.  Identical arithmetic up to the last step.
 __global__ void qsa_gate_apply_f32_kernel(const float* __restrict__ attn, const float* __restrict__ q_full,
-                                          int n_head, int head_dim, float* __restrict__ out) {
+                                          int n_head, int head_dim, int rows, float* __restrict__ out) {
     const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
-    if (i >= (long long) n_head * head_dim) return;
-    const int h = (int) (i / head_dim), d = (int) (i % head_dim);
-    const double g = (double) q_full[((size_t) h * 2 * head_dim) + head_dim + d];   // the SECOND half
+    const long long row = (long long) n_head * head_dim;
+    if (i >= row * rows) return;
+    const int token = (int) (i / row);
+    const int h = (int) ((i % row) / head_dim), d = (int) (i % head_dim);
+    const double g = (double) q_full[(size_t) token * row * 2 + (size_t) h * 2 * head_dim + head_dim + d];   // the SECOND half
     const double sig = 1.0 / (1.0 + exp(-g));
     out[i] = (float) ((double) attn[i] * sig);
 }
 
 void qsa_gate_apply_f32(const float* attn, const float* q_full, const QsaShapes& s, float* out, void* stream) {
+    qsa_gate_apply_f32_multi(attn, q_full, s, out, 1, stream);
+}
+
+void qsa_gate_apply_f32_multi(const float* attn, const float* q_full, const QsaShapes& s,
+                              float* out, int64_t rows, void* stream) {
     validate(s, "qsa_gate_apply_f32");
-    const long long n = s.n_head * s.head_dim;
+    if (rows <= 0 || (uint64_t) rows * (uint64_t) s.n_head * (uint64_t) s.head_dim > INT_MAX)
+        fail("qsa_gate_apply_f32_multi: invalid row count");
+    const long long n = rows * s.n_head * s.head_dim;
     qsa_gate_apply_f32_kernel<<<grid_for(n, 256), 256, 0, (cudaStream_t) stream>>>(attn, q_full, (int) s.n_head,
-                                                                                  (int) s.head_dim, out);
+                                                                                  (int) s.head_dim, (int) rows, out);
     check_launch("qsa_gate_apply_f32");
     if (stream == nullptr) check_sync("qsa_gate_apply_f32");
 }

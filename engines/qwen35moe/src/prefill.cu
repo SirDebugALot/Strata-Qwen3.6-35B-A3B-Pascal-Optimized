@@ -9,6 +9,7 @@
 //   attention       : tiled causal attention over the fp16 KV cache
 //   MTP             : the MTP layer runs over the chunk's (h_i, token i+1) pairs to fill its KV cache
 #include "prefill.hpp"
+#include "strata/runtime/cuda_resources.hpp"
 
 #include "common.hpp"
 #include "engine.hpp"
@@ -899,6 +900,8 @@ void configure_shared_attn(const cudaDeviceProp& prop, size_t shared_limit) {
 
 // =================================================================================================================
 struct Prefill::Impl {
+    strata::runtime::DeviceWorkspace local_workspace;
+    strata::runtime::DeviceWorkspace* workspace = nullptr;
     int C = 0;
     bool small_attn = false;
     bool shared_attn_kv = false;
@@ -928,7 +931,7 @@ struct Prefill::Impl {
     uint8_t* stage = nullptr;
     int64_t stage_bytes = 0;
     bool stage_alias = false;
-    cudaEvent_t ev_copied[kStage], ev_free[kStage];
+    cudaEvent_t ev_copied[kStage] = {}, ev_free[kStage] = {};
 #if defined(SQ_PREFILL_MMQ)
     bool use_mmq = false;
     bool group_prefetch = false;
@@ -954,26 +957,18 @@ Prefill::~Prefill() {
             if (p_->ev_free[i]) cudaEventDestroy(p_->ev_free[i]);
         }
         if (p_->cb) cublasDestroy(p_->cb);
-        for (void* q : {(void*)p_->X, (void*)p_->Hn, (void*)p_->big, (void*)p_->ba, (void*)p_->conv,
-                        (void*)p_->gb, (void*)p_->rlog, (void*)(p_->compact_workspace ? nullptr : p_->gu),
-                        (void*)p_->shgu, (void*)p_->shout,
-                        (void*)p_->wts, (void*)p_->Hh, (void*)p_->Y, (void*)p_->W16, (void*)p_->W16b, (void*)p_->Xe,
-                        (void*)p_->act, (void*)p_->Wgu, (void*)p_->Wdn,
-                        (void*)(p_->compact_workspace ? nullptr : p_->Qh), (void*)p_->ids,
-                        (void*)p_->perm, (void*)(p_->stage_alias ? nullptr : p_->stage)})
-            if (q) cudaFree(q);
 #if defined(SQ_PREFILL_MMQ)
         p_->mmq.reset();
         for (int i = 0; i < 2; ++i) {
             if (p_->mmq_ready[i]) cudaEventDestroy(p_->mmq_ready[i]);
             if (p_->mmq_free[i]) cudaEventDestroy(p_->mmq_free[i]);
         }
-        for (void* q : {(void*)p_->Xq, (void*)p_->Hq, (void*)p_->mmq_gu, (void*)p_->mmq_down,
-                        (void*)p_->mmq_gu_alt, (void*)p_->mmq_down_alt,
-                        (void*)p_->mmq_identity, (void*)p_->mmq_bounds})
-            if (q) cudaFree(q);
         if (p_->h_mmq_bounds) cudaFreeHost(p_->h_mmq_bounds);
 #endif
+        if (p_->workspace) {
+            try { p_->workspace->clear(); }
+            catch (const std::exception& ex) { log("prefill workspace shutdown: %s", ex.what()); }
+        }
         if (p_->h_ids) cudaFreeHost(p_->h_ids);
         if (p_->h_perm) cudaFreeHost(p_->h_perm);
         delete p_;
@@ -984,6 +979,9 @@ bool Prefill::init(std::string& err) {
     (void)err;
     p_ = new Impl;
     Impl& P = *p_;
+    P.workspace = e_.opt_.resources ? &e_.opt_.resources->workspace(strata::runtime::CudaResources::Workspace::Prompt)
+                                   : &P.local_workspace;
+    SQ_CHECK(P.workspace->empty(), "prompt workspace already belongs to an active execution");
     const Config& c = e_.model_.cfg;
     if (const char* v = std::getenv("STRATA_PREFILL_LAYER_MAJOR")) P.layer_major = std::strcmp(v, "0") != 0;
     if (const char* v = std::getenv("STRATA_PREFILL_DENSE_F32"))
@@ -1046,9 +1044,9 @@ bool Prefill::init(std::string& err) {
     }
     size_t free_before = 0, total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_before, &total_bytes));
-    auto fal = [](size_t n) { float* p; CUDA_CHECK(cudaMalloc(&p, n * 4)); return p; };
-    auto hal = [](size_t n) { __half* p; CUDA_CHECK(cudaMalloc(&p, n * 2)); return p; };
-    auto ial = [](size_t n) { int* p; CUDA_CHECK(cudaMalloc(&p, n * 4)); return p; };
+    auto fal = [&P](size_t n) { return static_cast<float*>(P.workspace->allocate(n * 4, "prefill float workspace")); };
+    auto hal = [&P](size_t n) { return static_cast<__half*>(P.workspace->allocate(n * 2, "prefill half workspace")); };
+    auto ial = [&P](size_t n) { return static_cast<int*>(P.workspace->allocate(n * 4, "prefill index workspace")); };
     const size_t big_cols = std::max<size_t>(c.conv_dim() + c.ssm_d_inner, (size_t)c.n_head * c.head_dim * 2 + 2 * c.n_head_kv * c.head_dim);
     P.X = fal((size_t)C * kE);
     P.Hn = fal((size_t)C * kE);
@@ -1110,13 +1108,13 @@ bool Prefill::init(std::string& err) {
         }
         P.xq_stride = strata::prefill::mmq::q8_bytes(2, kE) - strata::prefill::mmq::q8_bytes(1, kE);
         P.hq_stride = strata::prefill::mmq::q8_bytes(2, kFF) - strata::prefill::mmq::q8_bytes(1, kFF);
-        CUDA_CHECK(cudaMalloc(&P.Xq, xq_bytes));
-        CUDA_CHECK(cudaMalloc(&P.Hq, hq_bytes));
-        CUDA_CHECK(cudaMalloc(&P.mmq_gu, kMMQGroup * P.mmq_gu_stride + kMMQTail));
-        CUDA_CHECK(cudaMalloc(&P.mmq_down, kMMQGroup * P.mmq_down_stride + kMMQTail));
+        P.Xq = static_cast<decltype(P.Xq)>(P.workspace->allocate(xq_bytes, "prefill packed workspace"));
+        P.Hq = static_cast<decltype(P.Hq)>(P.workspace->allocate(hq_bytes, "prefill packed workspace"));
+        P.mmq_gu = static_cast<decltype(P.mmq_gu)>(P.workspace->allocate(kMMQGroup * P.mmq_gu_stride + kMMQTail, "prefill packed workspace"));
+        P.mmq_down = static_cast<decltype(P.mmq_down)>(P.workspace->allocate(kMMQGroup * P.mmq_down_stride + kMMQTail, "prefill packed workspace"));
         if (P.group_prefetch) {
-            CUDA_CHECK(cudaMalloc(&P.mmq_gu_alt, kMMQGroup * P.mmq_gu_stride + kMMQTail));
-            CUDA_CHECK(cudaMalloc(&P.mmq_down_alt, kMMQGroup * P.mmq_down_stride + kMMQTail));
+            P.mmq_gu_alt = static_cast<decltype(P.mmq_gu_alt)>(P.workspace->allocate(kMMQGroup * P.mmq_gu_stride + kMMQTail, "prefill packed workspace"));
+            P.mmq_down_alt = static_cast<decltype(P.mmq_down_alt)>(P.workspace->allocate(kMMQGroup * P.mmq_down_stride + kMMQTail, "prefill packed workspace"));
             for (int i = 0; i < 2; ++i) {
                 CUDA_CHECK(cudaEventCreateWithFlags(&P.mmq_ready[i], cudaEventDisableTiming));
                 CUDA_CHECK(cudaEventCreateWithFlags(&P.mmq_free[i], cudaEventDisableTiming));
@@ -1125,10 +1123,10 @@ bool Prefill::init(std::string& err) {
             log("layer-major group prefetch: two native MMQ weight banks, %.1f MiB extra; direct H2D/D2D on copy stream",
                 (kMMQGroup * (P.mmq_gu_stride + P.mmq_down_stride) + 2 * kMMQTail) / 1048576.0);
         }
-        CUDA_CHECK(cudaMalloc(&P.mmq_identity, (size_t)C * 8 * sizeof(int)));
-        CUDA_CHECK(cudaMalloc(&P.mmq_bounds, P.mmq_bounds_capacity * sizeof(int)));
+        P.mmq_identity = static_cast<decltype(P.mmq_identity)>(P.workspace->allocate((size_t)C * 8 * sizeof(int), "prefill packed workspace"));
+        P.mmq_bounds = static_cast<decltype(P.mmq_bounds)>(P.workspace->allocate(P.mmq_bounds_capacity * sizeof(int), "prefill packed workspace"));
         CUDA_CHECK(cudaHostAlloc((void**)&P.h_mmq_bounds, P.mmq_bounds_capacity * sizeof(int), cudaHostAllocDefault));
-        P.mmq = std::make_unique<strata::prefill::mmq::Context>();
+        P.mmq = std::make_unique<strata::prefill::mmq::Context>(e_.opt_.resources);
         strata::prefill::mmq::iota(P.mmq_identity, (int64_t)C * 8, P.s);
         const int mmq_layers = (int)std::count(P.mmq_layer.begin(), P.mmq_layer.end(), (char)1);
         log("prefill packed MMQ: Pascal DP4A on %d/%zu layers (%.1f MiB q8 activations, %.1f MiB 16-expert weights)",
@@ -1163,7 +1161,7 @@ bool Prefill::init(std::string& err) {
     } else
 #endif
     {
-        CUDA_CHECK(cudaMalloc(&P.stage, stage_capacity));
+        P.stage = static_cast<decltype(P.stage)>(P.workspace->allocate(stage_capacity, "prefill packed workspace"));
     }
     for (int i = 0; i < kStage; ++i) {
         CUDA_CHECK(cudaEventCreateWithFlags(&P.ev_copied[i], cudaEventDisableTiming));
@@ -1684,23 +1682,27 @@ void Prefill::run_layer_major_window(const int* tokens, int total_n, int window_
                  "STRATA_PREFILL_LAYER_ROUTE_CAP must be between 1 and %d", route_cap);
         route_cap = requested;
     }
+    strata::runtime::DeviceWorkspace local_window;
+    auto& window = E.opt_.resources ? E.opt_.resources->workspace(strata::runtime::CudaResources::Workspace::PromptWindow)
+                                   : local_window;
+    strata::runtime::WorkspaceLease window_lease(window);
     float *full_x = nullptr, *full_hn = nullptr, *full_acc = nullptr, *full_w = nullptr, *full_moe = nullptr;
     float* full_rlog = nullptr;
     int *d_perm = nullptr, *d_inv = nullptr;
     int* h_ids = nullptr;
-    CUDA_CHECK(cudaMalloc(&full_x, (size_t)n * kE * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&full_hn, (size_t)n * kE * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&full_acc, (size_t)n * kE * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&full_w, (size_t)n * 8 * sizeof(float)));
+    full_x = static_cast<decltype(full_x)>(window.allocate((size_t)n * kE * sizeof(float), "layer-major window workspace"));
+    full_hn = static_cast<decltype(full_hn)>(window.allocate((size_t)n * kE * sizeof(float), "layer-major window workspace"));
+    full_acc = static_cast<decltype(full_acc)>(window.allocate((size_t)n * kE * sizeof(float), "layer-major window workspace"));
+    full_w = static_cast<decltype(full_w)>(window.allocate((size_t)n * 8 * sizeof(float), "layer-major window workspace"));
     if (ordered_combine) {
         const size_t bytes = (size_t)n * 8 * kE * sizeof(float);
-        CUDA_CHECK(cudaMalloc(&full_moe, bytes));
-        CUDA_CHECK(cudaMalloc(&full_rlog, (size_t)n * 257 * sizeof(float)));
+        full_moe = static_cast<decltype(full_moe)>(window.allocate(bytes, "layer-major window workspace"));
+        full_rlog = static_cast<decltype(full_rlog)>(window.allocate((size_t)n * 257 * sizeof(float), "layer-major window workspace"));
         log("layer-major ordered combine: %.1f MiB window routed outputs + %.1f MiB router logits; original combine kernel",
             bytes / 1048576.0, (size_t)n * 257 * sizeof(float) / 1048576.0);
     }
-    CUDA_CHECK(cudaMalloc(&d_perm, (size_t)n * 8 * sizeof(int)));
-    CUDA_CHECK(cudaMalloc(&d_inv, (size_t)n * 8 * sizeof(int)));
+    d_perm = static_cast<decltype(d_perm)>(window.allocate((size_t)n * 8 * sizeof(int), "layer-major window workspace"));
+    d_inv = static_cast<decltype(d_inv)>(window.allocate((size_t)n * 8 * sizeof(int), "layer-major window workspace"));
     CUDA_CHECK(cudaHostAlloc((void**)&h_ids, (size_t)n * 8 * sizeof(int), cudaHostAllocDefault));
     size_t free_now = 0, total_now = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_now, &total_now));
@@ -1922,10 +1924,11 @@ void Prefill::run_layer_major_window(const int* tokens, int total_n, int window_
         if (nbounds > P.mmq_bounds_capacity) {
             // Prior-layer work is already complete, so neither allocation is still in use. A low diagnostic
             // route cap or a very long skewed prompt can require more metadata than the ordinary 1024 entries.
-            CUDA_CHECK(cudaFree(P.mmq_bounds));
+            P.workspace->release(P.mmq_bounds);
+            P.mmq_bounds = nullptr;
             CUDA_CHECK(cudaFreeHost(P.h_mmq_bounds));
             P.mmq_bounds_capacity = nbounds;
-            CUDA_CHECK(cudaMalloc(&P.mmq_bounds, nbounds * sizeof(int)));
+            P.mmq_bounds = static_cast<decltype(P.mmq_bounds)>(P.workspace->allocate(nbounds * sizeof(int), "prefill packed workspace"));
             CUDA_CHECK(cudaHostAlloc((void**)&P.h_mmq_bounds, nbounds * sizeof(int), cudaHostAllocDefault));
         }
         std::memcpy(P.h_mmq_bounds, host_bounds.data(), nbounds * sizeof(int));
@@ -2110,14 +2113,7 @@ void Prefill::run_layer_major_window(const int* tokens, int total_n, int window_
         CUDA_CHECK(cudaGetLastError());
         done += T;
     }
-    CUDA_CHECK(cudaFree(full_x));
-    CUDA_CHECK(cudaFree(full_hn));
-    CUDA_CHECK(cudaFree(full_acc));
-    CUDA_CHECK(cudaFree(full_w));
-    if (full_moe) CUDA_CHECK(cudaFree(full_moe));
-    if (full_rlog) CUDA_CHECK(cudaFree(full_rlog));
-    CUDA_CHECK(cudaFree(d_perm));
-    CUDA_CHECK(cudaFree(d_inv));
+    window_lease.release();
     CUDA_CHECK(cudaFreeHost(h_ids));
 #endif
 }

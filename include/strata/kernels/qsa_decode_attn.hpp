@@ -35,12 +35,31 @@ struct QsaAttnPools {
 /// Scratch floats for `cap` selected cells: partial accumulators, maxima and sums.
 uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s);
 
+// Qwen4 Q6_K output. Merge partials, apply the second half of q_full,
+// and pack n_q rows into a contiguous range of a larger MMQ D4 tile.
+void qsa_merge_gated_q8(const float* scratch, const float* q_full, void* packed,
+                        int cap, int first, int n_q, int tokens, void* stream);
 void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* step,
                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, void* stream);
 
 /// Plan v0.3 P5: `n_q` queries at once, each with its own selection: q [n_q, n_head, 256], ids [n_q, cap], steps
 /// [n_q, kStepCount], attn [n_q, n_head, 256]; scratch is `n_q` times the single-query size.
+struct QsaGateTile {
+    const float* q_full = nullptr;
+    void* packed = nullptr;
+    int first = 0;
+    int tokens = 0;
+    bool identity_q8_pair = false; // Only when both rows attend to a causal identity prefix.
+};
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
-                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                           int64_t ids_stride = 0, QsaGateTile gate = {});
+
+/// Identity-selection prefill variant. AQ=2 queries share each staged FP16 K/V cell tile, while each query keeps
+/// its own causal width from `steps`. `cap` is the maximum width in this query tile; scratch uses the standard
+/// split-K layout for that cap. The caller must ensure every row's selected IDs are the identity sequence.
+void qsa_decode_attn_identity_batch(const float* q, const QsaAttnPools& pools, const int32_t* steps,
+                                    int64_t cap, const QsaShapes& s, float* scratch, float* attn,
+                                    int64_t n_q, void* stream);
 
 }  // namespace strata::kernels

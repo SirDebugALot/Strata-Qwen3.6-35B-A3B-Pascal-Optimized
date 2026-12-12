@@ -76,6 +76,54 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     traits(f.d_act)->from_float(h, dst, f.n_ff);
 }
 
+void native_gu_rows_mapped(const NativeFmt& f, const uint8_t* gate, const uint8_t* up,
+                           const void* act, float* ff, int r0, int r1) {
+    const ggml_vec_dot_t dot = traits(f.gu_type)->vec_dot;
+    for (int r = r0; r < r1; ++r) {
+        float g = 0.f, u = 0.f;
+        dot((int) f.n_embd, &g, 0, gate + (size_t) r * f.gu_row, 0, act, 0, 1);
+        dot((int) f.n_embd, &u, 0, up + (size_t) r * f.gu_row, 0, act, 0, 1);
+        ff[r] = (g / (1.f + std::exp(-g))) * u;
+    }
+}
+
+
+void native_down_rows_mapped(const NativeFmt& f, const uint8_t* down, const void* hq,
+                             float* out, int r0, int r1) {
+    const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
+    for (int r = r0; r < r1; ++r)
+        dot((int) f.n_ff, &out[r], 0, down + (size_t) r * f.d_row, 0, hq, 0, 1);
+}
+
+void native_gu_rows_mapped_multi(const NativeFmt& f, const uint8_t* gate, const uint8_t* up,
+                                 const void* const* act, int nt, float* const* ff,
+                                 int r0, int r1) {
+    if (nt < 1 || nt > 8) std::abort();
+    const ggml_vec_dot_t dot = traits(f.gu_type)->vec_dot;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* gr = gate + (size_t) r * f.gu_row;
+        const uint8_t* ur = up + (size_t) r * f.gu_row;
+        for (int t = 0; t < nt; ++t) {
+            float g = 0.f, u = 0.f;
+            dot((int) f.n_embd, &g, 0, gr, 0, act[t], 0, 1);
+            dot((int) f.n_embd, &u, 0, ur, 0, act[t], 0, 1);
+            ff[t][r] = (g / (1.f + std::exp(-g))) * u;
+        }
+    }
+}
+
+void native_down_rows_mapped_multi(const NativeFmt& f, const uint8_t* down, const void* const* hq,
+                                   int nt, float* const* out, int r0, int r1) {
+    if (nt < 1 || nt > 8) std::abort();
+    const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = down + (size_t) r * f.d_row;
+        for (int t = 0; t < nt; ++t)
+            dot((int) f.n_ff, &out[t][r], 0, row, 0, hq[t], 0, 1);
+    }
+}
+
+
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
     // the multi-token kernels decode the weights once for all tokens: 2.0-2.4x ggml-cpu at three tokens, no faster

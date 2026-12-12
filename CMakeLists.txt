@@ -12,7 +12,7 @@ project(strata VERSION 0.1.31 LANGUAGES CXX)
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line
-if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
+if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release" AND PROJECT_IS_TOP_LEVEL)
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zi>)
   add_link_options(/DEBUG /OPT:REF /OPT:ICF)
 endif()
@@ -262,6 +262,30 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
+  if(STRATA_ENABLE_CUDA)
+    add_executable(test_qsa_decode_geometry EXCLUDE_FROM_ALL src/runtime/test_qsa_decode_geometry.cu)
+    target_link_libraries(test_qsa_decode_geometry PRIVATE strata_kernels CUDA::cudart)
+    add_executable(test_qwen4_gpu_expert EXCLUDE_FROM_ALL src/runtime/test_qwen4_gpu_expert.cu)
+    target_link_libraries(test_qwen4_gpu_expert PRIVATE strata_kernels CUDA::cudart)
+    add_executable(test_qwen4_ple_gpu EXCLUDE_FROM_ALL src/runtime/test_qwen4_ple_gpu.cu)
+    set_property(TARGET test_qwen4_ple_gpu PROPERTY CUDA_RUNTIME_LIBRARY Shared)
+    target_link_libraries(test_qwen4_ple_gpu PRIVATE strata_engine CUDA::cudart)
+    add_executable(test_qwen4_gdn EXCLUDE_FROM_ALL src/runtime/test_qwen4_gdn.cu)
+    set_property(TARGET test_qwen4_gdn PROPERTY CUDA_RUNTIME_LIBRARY Shared)
+    target_link_libraries(test_qwen4_gdn PRIVATE strata_engine CUDA::cudart)
+    add_executable(test_gdn_sequence_state_tile EXCLUDE_FROM_ALL src/kernels/gdn_sequence_state_tile_test.cpp)
+    set_property(TARGET test_gdn_sequence_state_tile PROPERTY CUDA_RUNTIME_LIBRARY Shared)
+    target_link_libraries(test_gdn_sequence_state_tile PRIVATE strata_kernels CUDA::cudart)
+    add_executable(test_qsa_q8_reference EXCLUDE_FROM_ALL src/kernels/qsa_q8_reference_test.cpp)
+    set_property(TARGET test_qsa_q8_reference PROPERTY CUDA_RUNTIME_LIBRARY Shared)
+    target_link_libraries(test_qsa_q8_reference PRIVATE strata_kernels CUDA::cudart)
+    add_executable(test_qwen4_full_layer EXCLUDE_FROM_ALL src/runtime/test_qwen4_full_layer.cu)
+    set_property(TARGET test_qwen4_full_layer PROPERTY CUDA_RUNTIME_LIBRARY Shared)
+    target_link_libraries(test_qwen4_full_layer PRIVATE strata_engine CUDA::cudart)
+    add_executable(test_qwen4_first_token EXCLUDE_FROM_ALL src/runtime/test_qwen4_first_token.cu)
+    set_property(TARGET test_qwen4_first_token PROPERTY CUDA_RUNTIME_LIBRARY Shared)
+    target_link_libraries(test_qwen4_first_token PRIVATE strata_engine CUDA::cudart)
+  endif()
   # perf-review D-1: the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with
   # the tests, or alone with -DSTRATA_PARITY_PROMPT_ATTN=ON.  CUDA only: HIP compiles the tensor-core kernel out.
   if((STRATA_BUILD_TESTS OR STRATA_PARITY_PROMPT_ATTN) AND STRATA_ENABLE_CUDA)
@@ -324,7 +348,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # already links `strata_core` - putting `gdn_layer` in core would make the two mutually dependent.  A third
   # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
-  add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
+  add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/qwen4_layer_weights.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -499,6 +523,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_include_directories(mmvq_multi_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(mmvq_multi_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME mmvq_multi_parity COMMAND mmvq_multi_parity)
+
+    # The unified executable already owns native MMVQ in sg_native. Keeping
+    # this diagnostic on the same implementation avoids pulling a second
+    # native_mmvq.cu object (the standalone Strata kernel test remains separate).
+    if(TARGET sg_native)
+      add_executable(q4k_rows_bench src/kernels/q4k_rows_bench.cpp)
+      target_include_directories(q4k_rows_bench PRIVATE ${_strata_gpu_include_directories})
+      target_link_libraries(q4k_rows_bench PRIVATE sg_native ${_strata_gpu_runtime_target})
+    endif()
   endif()
   # the IQ kernels that decode a weight part once for every column/entry, bitwise vs the per-column ones
   # (GPU, synthetic, no model; --bench adds old/new timings)
@@ -775,7 +808,9 @@ if(STRATA_NATIVE_EXPERTS)
   else()
     set(GGML_NATIVE ON CACHE BOOL "" FORCE)
   endif()
-  if(STRATA_GGML_DIR)
+  if(TARGET ggml-cpu AND TARGET ggml-base)
+    message(STATUS "Strata: reusing existing ggml CPU targets")
+  elseif(STRATA_GGML_DIR)
     add_subdirectory(${STRATA_GGML_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
   else()
     include(FetchContent)
@@ -806,6 +841,8 @@ if(STRATA_NATIVE_EXPERTS)
   endif()
   target_link_libraries(strata_kernels_cpu PUBLIC ggml-cpu ggml-base)
   target_compile_definitions(strata_kernels_cpu PUBLIC STRATA_NATIVE_EXPERTS=1)
+  add_executable(test_qwen4_expert EXCLUDE_FROM_ALL src/runtime/test_qwen4_expert.cpp)
+  target_link_libraries(test_qwen4_expert PRIVATE strata_kernels_cpu strata_artifact)
   if(STRATA_ENABLE_CUDA)
     # prompt-speed plan step 2b: llama.cpp's MMQ kernels (ggml-cuda, MIT) for the prompt path's experts, compiled
     # from the same checkout as ggml above - only mmq.cuh's instances for the packs' types and the quantizer, with

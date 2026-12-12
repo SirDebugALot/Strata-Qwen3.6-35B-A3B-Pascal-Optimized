@@ -21,24 +21,47 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import jinja2
+from jinja2 import nodes
+from jinja2.ext import Extension
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 
 # ------------------------------------------------------------------------------------------------ template
+class GenerationExtension(Extension):
+    """Accept Hugging Face's `{% generation %}` block in inference templates.
+
+    The block marks assistant tokens for training masks. Inference needs its
+    contents rendered normally, so this extension is an output-preserving
+    wrapper rather than a token-mask implementation.
+    """
+
+    tags = {"generation"}
+
+    def parse(self, parser):
+        token = next(parser.stream)
+        body = parser.parse_statements(("name:endgeneration",), drop_needle=True)
+        return nodes.CallBlock(self.call_method("_render_body"), [], [], body).set_lineno(token.lineno)
+
+    @staticmethod
+    def _render_body(caller):
+        return caller()
+
+
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path | None = None, *, source: str | None = None):
         def raise_exception(message):
             raise jinja2.exceptions.TemplateError(message)
 
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
+                                            extensions=["jinja2.ext.loopcontrols", GenerationExtension])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
-        self.source = Path(path).read_text(encoding="utf-8")
+        self.source = source if source is not None else Path(path).read_text(encoding="utf-8")
         self.template = env.from_string(self.source)
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
@@ -338,6 +361,55 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     return ToolCall(name=name, arguments=args)
 
 
+class GemmaOutputParser:
+    """Gemma4 text/thought channels, including markers split across token deltas.
+
+    Unlike ChatML, a plain Gemma answer starts as content; thinking starts only
+    at <|channel>thought and ends at <channel|>. Tool grammar is not handled here.
+    """
+
+    MARKERS = ("<|channel>", "<channel|>", "<turn|>")
+
+    def __init__(self, thinking=True, tools=None, stream_tools=False):
+        self.state, self.buf, self.header = "content", "", False
+
+    def feed(self, delta: str) -> list[Event]:
+        self.buf += delta
+        out = []
+        while self.buf:
+            if self.header:
+                newline, close = self.buf.find("\n"), self.buf.find("<channel|>")
+                if newline < 0 and close < 0:
+                    return out
+                end = newline if newline >= 0 and (close < 0 or newline < close) else close
+                if self.buf[:end].strip() in ("thought", "analysis"):
+                    self.buf = self.buf[end + 1:] if end == newline else self.buf[end:]
+                self.header = False
+                if not self.buf:
+                    return out
+            found = [(self.buf.find(tag), tag) for tag in self.MARKERS if tag in self.buf]
+            if not found:
+                keep = OutputParser._hold(self.buf, self.MARKERS)
+                end = len(self.buf) - keep
+                if end:
+                    out.append(Event(self.state, self.buf[:end]))
+                    self.buf = self.buf[end:]
+                return out
+            at, tag = min(found)
+            if at:
+                out.append(Event(self.state, self.buf[:at]))
+            self.buf = self.buf[at + len(tag):]
+            self.state = "reasoning" if tag == "<|channel>" else "content"
+            self.header = tag == "<|channel>"
+        return out
+
+    def finish(self) -> list[Event]:
+        text, self.buf = self.buf, ""
+        if self.header and text.strip() in ("thought", "analysis"):
+            return []
+        return [Event(self.state, text)] if text else []
+
+
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
@@ -465,7 +537,8 @@ class OutputParser:
         self.ss = "done"
         return out
 
-    def _hold(self, text: str, tags: tuple[str, ...]) -> int:
+    @staticmethod
+    def _hold(text: str, tags: tuple[str, ...]) -> int:
         """Length of the longest suffix of `text` that is a proper prefix of one of `tags`."""
         best = 0
         for tag in tags:

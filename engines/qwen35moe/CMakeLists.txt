@@ -23,6 +23,8 @@ endif()
 
 find_package(CUDAToolkit REQUIRED)
 find_package(Threads REQUIRED)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/cuda_resources.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/cpu_executor.cmake")
 
 add_compile_definitions(SQ_VERSION="${PROJECT_VERSION}")
 if(MSVC)
@@ -52,7 +54,7 @@ set_source_files_properties(src/cpu_iq3_nibble.cpp PROPERTIES COMPILE_OPTIONS "$
 add_library(sq_cpu STATIC src/quant_import.cpp src/gguf.cpp src/cpu_moe.cpp src/cpu_avx512.cpp src/cpu_avx2.cpp src/cpu_lm_head.cpp src/native_iq/iq_avx2.cpp src/cpu_k23_avx2.cpp)
 target_sources(sq_cpu PRIVATE src/cpu_iq3_nibble.cpp src/cpu_iq3_cache.cpp)
 target_include_directories(sq_cpu PUBLIC src)
-target_link_libraries(sq_cpu PUBLIC CUDA::cudart_static Threads::Threads)
+target_link_libraries(sq_cpu PUBLIC CUDA::cudart_static strata_cpu_executor)
 
 add_library(sq_core STATIC
   src/model.cpp
@@ -64,7 +66,7 @@ add_library(sq_core STATIC
   src/kv_int8.cu
   src/prefill.cu
 )
-target_include_directories(sq_core PUBLIC src)
+target_include_directories(sq_core PUBLIC src "${CMAKE_CURRENT_SOURCE_DIR}/../../include")
 target_link_libraries(sq_core PUBLIC sq_cpu CUDA::cudart_static CUDA::cublas)
 set_target_properties(sq_core PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
 
@@ -82,19 +84,15 @@ if(SQ_ENABLE_PREFILL_MMQ)
   set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
   set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
   set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-  add_subdirectory("${SQ_LLAMA_DIR}/ggml" "${CMAKE_BINARY_DIR}/ggml" EXCLUDE_FROM_ALL)
+  if(NOT TARGET ggml-base)
+    add_subdirectory("${SQ_LLAMA_DIR}/ggml" "${CMAKE_BINARY_DIR}/ggml" EXCLUDE_FROM_ALL)
+  endif()
 
   get_filename_component(_sq_qwen_root "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
   set(_sq_ggcuda "${SQ_LLAMA_DIR}/ggml/src/ggml-cuda")
-  set(_sq_mmq_types q2_0 q2_k q3_k iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q8_0)
-  add_library(sq_prefill_mmq STATIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill_mmq.cu"
-    "${_sq_qwen_root}/src/prefill/ggml_cuda_host.cu"
-    "${_sq_ggcuda}/quantize.cu"
-  )
-  foreach(_t IN LISTS _sq_mmq_types)
-    target_sources(sq_prefill_mmq PRIVATE "${_sq_ggcuda}/template-instances/mmq-instance-${_t}.cu")
-  endforeach()
+  include("${_sq_qwen_root}/cmake/mmq_backend.cmake")
+  strata_add_mmq_backend("${SQ_LLAMA_DIR}")
+  add_library(sq_prefill_mmq STATIC "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill_mmq.cu")
   target_include_directories(sq_prefill_mmq PRIVATE
     "${SQ_LLAMA_DIR}/ggml/include" "${SQ_LLAMA_DIR}/ggml/src" "${_sq_ggcuda}"
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -102,7 +100,7 @@ if(SQ_ENABLE_PREFILL_MMQ)
   if(MSVC)
     target_compile_options(sq_prefill_mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
   endif()
-  target_link_libraries(sq_prefill_mmq PUBLIC ggml-base CUDA::cudart_static)
+  target_link_libraries(sq_prefill_mmq PUBLIC strata_mmq_backend)
   target_compile_definitions(sq_prefill_mmq PRIVATE STRATA_MMQ_Q23_K=1)
   target_link_libraries(sq_core PUBLIC sq_prefill_mmq)
   target_compile_definitions(sq_core PUBLIC SQ_PREFILL_MMQ=1)
@@ -223,3 +221,5 @@ target_link_libraries(test_cpu_phase_profile PRIVATE sq_cpu)
 
 add_executable(test_prompt_full_graph EXCLUDE_FROM_ALL src/test_prompt_full_graph.cpp)
 target_link_libraries(test_prompt_full_graph PRIVATE sq_core)
+
+target_link_libraries(sq_core PUBLIC strata_cuda_resources)

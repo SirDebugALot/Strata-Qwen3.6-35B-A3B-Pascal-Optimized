@@ -54,6 +54,11 @@ build-vision.bat
 /build-sm61-validation/
 /.local-data/
 /runtime/
+/benchmark-results/
+/qwen4-35b-a3b-server.json
+/qwen4-35b-a3b-iq2-server.json
+/qwen4-35b-a3b-gsq-iq2-s-server.json
+!/RUN-QWEN4-PASCAL.bat
 
 
 # Strata-Qwen36: the qwen35moe engine setup_qwen36.py compiles

@@ -1,0 +1,326 @@
+#include "strata/runtime/engine.hpp"
+#include "strata/runtime/expert_policy.hpp"
+#include "strata/runtime/draft_controller.hpp"
+#include "strata/runtime/prompt_plan.hpp"
+#include "strata/runtime/speculative_window.hpp"
+#include "strata/runtime/speculative_round.hpp"
+#include "strata/runtime/memory_budget.hpp"
+#include "strata/runtime/draft_chain.hpp"
+#include <iostream>
+#include <stdexcept>
+#include <limits>
+
+using namespace strata::runtime;
+static void check(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
+static int loaded = 0, fed = 0;
+static int feed_limit = 4;
+static std::vector<int> feed_counts;
+static bool frozen = false, bad_probe_rows = false;
+static std::vector<std::pair<int,int>> probe_windows;
+static int contexts_created = 0, contexts_destroyed = 0, contexts_live = 0;
+static bool teardown_order_ok = true, fail_model_load = false;
+namespace strata::runtime {
+class HostContext final : public RuntimeContext {
+public:
+    bool alive = true;
+    HostContext() { ++contexts_created; ++contexts_live; }
+    ~HostContext() override { alive = false; ++contexts_destroyed; --contexts_live; }
+};
+std::unique_ptr<RuntimeContext> make_runtime_context() { return std::make_unique<HostContext>(); }
+class Fake final : public ModelExecutor {
+    int token_ = 0;
+    bool tail_, decode_ = false;
+    int expected_before_decode_ = 0;
+    HostContext& runtime_;
+public:
+    explicit Fake(bool tail, RuntimeContext& runtime) : tail_(tail), runtime_(dynamic_cast<HostContext&>(runtime)) {}
+    ~Fake() override { teardown_order_ok = teardown_order_ok && runtime_.alive; }
+    int vocabulary() const override { return 64; }
+    int prompt_tile() const override { return feed_limit; }
+    int prompt_tail() const override { return tail_ ? 1 : 0; }
+    void reset() override { token_ = fed = 0; decode_ = false; feed_counts.clear(); }
+    int reuse_prefix(const std::vector<int32_t>&) override { reset(); return 0; }
+    void begin_prompt(int unread) override { expected_before_decode_ = unread; }
+    void feed(const int32_t*, int n, bool final) override {
+        if (tail_ && final) check(decode_ && n == 1, "tail must run after decode resources are restored");
+        else check(!decode_, "prompt batch must run before decode resources are restored");
+        fed += n;
+        feed_counts.push_back(n);
+    }
+    void begin_decode(const Sampling&) override {
+        check(!decode_ && fed == expected_before_decode_, "one phase switch after exact prompt prefix");
+        decode_ = true;
+    }
+    int32_t sample(const Sampling&, std::mt19937_64&) override { return ++token_; }
+    std::vector<int32_t> step(int32_t, const Sampling&, std::mt19937_64&,
+                            const std::vector<int32_t>&, int) override { return {++token_}; }
+    Counters counters() const override { return {}; }
+    int cached_experts() const override { return 3; }
+    void save_profile() override {}
+    void freeze_residency() override { frozen = true; }
+    std::vector<float> teacher_forced_logits(std::span<const int32_t> tokens, bool batched, int keep) override {
+        check(frozen && decode_, "probe must freeze residency and complete the actual prompt phases");
+        check(keep >= 1 && keep <= (int)tokens.size(), "probe keeps a valid input prefix");
+        probe_windows.push_back({(int)tokens.size(), keep});
+        std::vector<float> result(tokens.size() * (size_t)vocabulary(), batched ? 2.f : 1.f);
+        if (bad_probe_rows) result.pop_back();
+        return result;
+    }
+};
+std::string model_architecture(const std::string& path) { return path; }
+std::array<int32_t, 3> model_prompt_markers(const std::string&, int32_t*) { return {{-1, -1, -1}}; }
+std::unique_ptr<ModelExecutor> make_qwen(const Options&, RuntimeContext& runtime) {
+    if (fail_model_load) throw std::runtime_error("simulated tensor import failure");
+    loaded = 1; return std::make_unique<Fake>(false, runtime);
+}
+std::unique_ptr<ModelExecutor> make_gemma(const Options&, RuntimeContext& runtime) {
+    loaded = 2; return std::make_unique<Fake>(true, runtime);
+}
+}
+int main() {
+    try {
+        check(draft_window_limit(4, 9, 2) == 2 && draft_window_limit(4, 1, 9) == 1,
+              "draft window must obey both output and context limits");
+        bool no_room = false;
+        try { draft_window_limit(4, 0, 9); } catch (const std::invalid_argument&) { no_room = true; }
+        check(no_room, "exhausted context must not start a draft");
+        std::array<int32_t, 4> draft_storage{};
+        int proposed = 0, admitted = 0;
+        auto next = [&](int32_t previous, int) { ++proposed; return previous + 1; };
+        auto take = [&](int32_t, int) { ++admitted; return true; };
+        auto chain = prepare_draft_chain(draft_storage, 4, 10, [](int){ return true; }, next, take);
+        check(chain.size() == 4 && chain[3] == 13 && proposed == 3 && admitted == 3,
+              "one known row and admitted guesses form the actual causal chain");
+        proposed = admitted = 0;
+        chain = prepare_draft_chain(draft_storage, 4, 10, [](int i){ return i < 1; }, next, take);
+        check(chain.size() == 2 && proposed == 1 && admitted == 1,
+              "a pre-proposal stop must not consume another draft or sampling draw");
+        proposed = 0;
+        chain = prepare_draft_chain(draft_storage, 4, 10, [](int){ return true; }, next,
+                                    [](int32_t,int){ return false; });
+        check(chain.size() == 1 && proposed == 1,
+              "a rejected weak first draft must fall back to the known input only");
+        no_room = false;
+        try { prepare_draft_chain(draft_storage, 5, 10, [](int){ return true; }, next, take); }
+        catch (const std::invalid_argument&) { no_room = true; }
+        check(no_room && proposed == 1, "invalid storage capacity must fail before invoking a model hook");
+        proposed = admitted = 0;
+        int checks = 0;
+        chain = prepare_draft_chain(draft_storage, 1, 10, [&](int){ ++checks; return true; }, next, take);
+        check(chain.size() == 1 && proposed == 0 && admitted == 0 && checks == 0,
+              "a one-row output/context budget must not even ask the draft gate");
+        chain = prepare_draft_chain(draft_storage, 4, 10, [&](int i){ ++checks; check(i == 0, "first gate index"); return false; }, next, take);
+        check(chain.size() == 1 && proposed == 0 && admitted == 0 && checks == 1,
+              "stopping before the first draft must preserve model state and RNG draws");
+        struct Resident { int layer, expert; size_t bytes; uint64_t score; };
+        std::vector<Resident> residents{{0,0,12,100},{1,0,6,60},{0,1,4,60},{1,1,4,50}};
+        rank_expert_cache(residents, [](const Resident& a, const Resident& b) {
+            return a.score != b.score ? a.score > b.score : a.expert < b.expert;
+        });
+        const auto fitted = fit_expert_cache(residents, 10, [](const Resident& c){ return c.bytes; });
+        check(fitted.bytes == 10 && fitted.experts.size() == 2 && fitted.experts[0].layer == 1 &&
+              fitted.experts[1].layer == 0, "an oversized high-ranked expert must not exclude later whole experts that fit");
+        std::vector<Resident> near_limit{{0,0,std::numeric_limits<size_t>::max()-2,9},{0,1,4,8},{0,2,2,7}};
+        const auto full = fit_expert_cache(near_limit, std::numeric_limits<size_t>::max(), [](const Resident& c){ return c.bytes; });
+        check(full.bytes == std::numeric_limits<size_t>::max() && full.experts.size() == 2 && full.experts.back().expert == 2,
+              "ranked cache byte admission must not overflow near the host integer limit");
+        bool empty_payload = false;
+        try { fit_expert_cache(std::vector<Resident>{{0,0,0,1}}, 10, [](const Resident& c){ return c.bytes; }); }
+        catch (const std::invalid_argument&) { empty_payload = true; }
+        check(empty_payload, "an empty expert payload must fail explicitly rather than receive a fake slot");
+        auto memory = expert_arena_budget(100, 110, 0, 100, 20);
+        check(memory.baseline == 0 && memory.extra == 10 && memory.total == 10,
+              "reported-free allowance must cover the reserve deficit before admitting cache bytes");
+        memory = expert_arena_budget(100, 110, 0, 100, 20, ExtraBudgetMode::AfterReserve);
+        check(memory.baseline == 0 && memory.extra == 20 && memory.total == 20,
+              "decode increment must preserve its distinct post-reserve meaning");
+        memory = expert_arena_budget(100, 10, 20, 75, 40);
+        check(memory.baseline == 70 && memory.extra == 5 && memory.total == 75,
+              "startup/runtime reserves and fixed cache ceiling must all be respected");
+        check(memory_reserve_deficit(10, 40, 5) == 25 && memory_reserve_deficit(10, 10, 5) == 0,
+              "module warmup reserve trimming must not subtract unsigned free memory");
+        auto loan = prompt_memory_loan(20*memory_mib+1, 5*memory_mib, 2*memory_mib, 64);
+        check(loan.workspace == 15*memory_mib+1 && loan.cache == 2*memory_mib && loan.reserve_mib == 98,
+              "prompt restore needs net workspace plus cache rounded up and allocator slack");
+        check(prompt_memory_loan(1, 2, 0, 0, 0).reserve_mib == 0,
+              "a larger decode arena is not a negative prompt loan");
+        bool overflow = false;
+        try { expert_arena_budget(std::numeric_limits<size_t>::max(), 0, 0, 1, 1); }
+        catch (const std::overflow_error&) { overflow = true; }
+        check(overflow, "free plus allowance overflow must fail without admitting corrupt cache sizes");
+        overflow = false;
+        try { prompt_memory_loan(std::numeric_limits<size_t>::max(), 0, 1, 0); }
+        catch (const std::overflow_error&) { overflow = true; }
+        check(overflow, "workspace plus cache overflow must fail before a phase resize");
+        overflow = false;
+        try { prompt_memory_loan(memory_mib, 0, 0, std::numeric_limits<int>::max()); }
+        catch (const std::overflow_error&) { overflow = true; }
+        check(overflow, "MiB reserve must fit the native allocation interface");
+        ExecutionProfile initial, final;
+        initial.cuda = {true, 10,20,30,40,50,60,70,80, 90,100,110,120,130,140,150,160};
+        final.cuda = {true, 11,22,33,44,55,66,77,88, 99,110,121,132,143,154,165,176};
+        const auto gpu = final.delta(initial).cuda;
+        check(gpu.enabled && gpu.head_ms == 1 && gpu.shared_ms == 2 && gpu.experts_ms == 3 &&
+              gpu.tail_ms == 4 && gpu.merge_copy_ms == 5 && gpu.logits_ms == 6 && gpu.draft_ms == 7 &&
+              gpu.whole_cpu_gap_ms == 8 && gpu.spans == 9 && gpu.dropped == 10 && gpu.capture_spans == 11 &&
+              gpu.whole_cpu_gap_samples == 12 && gpu.graph_replays == 13 && gpu.graph_records == 14 &&
+              gpu.verify_whole == 15 && gpu.verify_halves == 16, "decode CUDA deltas must exclude prefill counters");
+        Options unsupported; unsupported.model = "qwen35moe"; unsupported.cuda_stage_profile = true;
+        bool unsupported_profile = false;
+        try { Engine probe(unsupported); } catch (const std::invalid_argument&) { unsupported_profile = true; }
+        check(unsupported_profile, "unannotated model must not report fabricated GPU timings");
+        const std::vector<int32_t> inputs{0,1,2,5};
+        std::vector<int32_t> emitted, accepted;
+        auto rows = [](int i) { return VerifiedToken{i+1, i<2}; };
+        auto observe = [&](int32_t t) { accepted.push_back(t); };
+        auto w = resolve_verified_window(inputs, 8, {}, rows, observe);
+        emit_committed_window(inputs, w, emitted);
+        check(w.keep == 3 && w.accepted == 2 && emitted == std::vector<int32_t>({1,2,3}) &&
+              accepted == std::vector<int32_t>({1,2}), "rejected suffix must leave only accepted state and one target token");
+        accepted.clear();
+        const std::vector<int32_t> eos{1};
+        w = resolve_verified_window(inputs, 8, eos, rows, observe);
+        emit_committed_window(inputs, w, emitted);
+        check(w.keep == 1 && emitted == eos && accepted.empty(), "matching EOS proposal must remain unfed");
+        accepted.clear();
+        w = resolve_verified_window(inputs, 2, {}, rows, observe);
+        emit_committed_window(inputs, w, emitted);
+        check(w.keep == 2 && emitted == std::vector<int32_t>({1,2}) && accepted == std::vector<int32_t>({1}),
+              "length cutoff must not commit the final emitted matching proposal");
+        accepted.clear();
+        w = resolve_verified_window(inputs, 8, {},
+            [](int i) { return VerifiedToken{i==0?1:17, i==0}; }, observe);
+        emit_committed_window(inputs, w, emitted);
+        check(w.keep == 2 && emitted == std::vector<int32_t>({1,17}), "p/q rejection callback emits residual token once");
+        std::vector<int> order;
+        auto prep = [&]() -> std::span<const int32_t> { order.push_back(1); return inputs; };
+        auto scalar = [&](auto& output) { order.push_back(2); output.push_back(42); };
+        auto verify = [&](auto) { order.push_back(3); };
+        auto commit = [&](auto, const WindowCommit& plan) {
+            order.push_back(4); check(plan.keep == 3 && emitted.empty(), "state must commit before output materialization");
+        };
+        auto finish = [&](auto, const WindowCommit&) { order.push_back(5); };
+        auto abort = [&] { order.push_back(6); };
+        run_speculative_round(8, {}, emitted, prep, scalar, verify, rows, [](int32_t){}, commit, finish, abort);
+        check(order == std::vector<int>({1,3,4,5}) && emitted == std::vector<int32_t>({1,2,3}), "shared native round order");
+        order.clear();
+        run_speculative_round(1, {}, emitted, [&]() { return std::span<const int32_t>(inputs.data(),1); },
+                              scalar, verify, rows, [](int32_t){}, commit, finish, abort);
+        check(order == std::vector<int>({2}) && emitted == std::vector<int32_t>({42}), "scalar fallback must not verify or commit a window");
+        order.clear(); bool aborted = false;
+        try {
+            run_speculative_round(8, {}, emitted, prep, scalar, [&](auto) { throw std::runtime_error("verify failure"); },
+                                  rows, [](int32_t){}, commit, finish, [&] { aborted=true; throw std::runtime_error("reset failure"); });
+        } catch (const std::runtime_error& e) { check(std::string(e.what()) == "verify failure", "abort must preserve the original diagnostic"); }
+        check(aborted && emitted.empty(), "failed round must reset reusable state and emit nothing");
+        const std::vector<int32_t> chat{100,20,101,102,100,21,101,102,100,22};
+        check(prompt_boundaries(chat, {{100,101,102}}) == std::vector<int>({4,8}), "turn boundaries and newline");
+        check(prompt_boundaries(chat, {{-1,-1,-1}}).empty(), "models without turn markers keep ordinary tiles");
+        check(prompt_boundaries({100,10,101,102,100,11,12}, {{100,101,102}}, 11) == std::vector<int>({4}),
+              "assistant-only planning retains the final assistant checkpoint");
+        check(prompt_boundaries({100,10,101,102,100,10,12}, {{100,101,102}}, 11).empty(),
+              "assistant-only planning batches a prompt ending in a user turn");
+        ExpertPolicy policy;
+        std::vector<ExpertCandidate> candidates{
+            {0, 0, 0, 0, 1, 0, true, false}, {0, 1, 0, -1, 5, 0, false, false},
+            {1, 0, 1, 0, 2, 0, true, false}, {1, 1, 1, -1, 20, 0, false, true},
+            {2, 0, 2, -1, 50, 0, false, false}};
+        auto plan = policy.plan(candidates, 8);
+        check(plan.size() == 1 && plan[0].incoming.layer == 0 && plan[0].outgoing.expert == 0,
+              "planner must reject pending experts and incompatible empty groups");
+        candidates[3].pending = false;
+        plan = policy.plan(candidates, 1);
+        check(plan.size() == 1 && plan[0].incoming.layer == 1, "budget must select the greatest valid gain");
+        check(!policy.admits(3, 2) && policy.admits(3.1, 2), "strict hysteresis boundary");
+        check(!policy.admits(std::numeric_limits<double>::quiet_NaN(), 0), "NaN score must never be admitted");
+        policy.victim_multiplier = 2; policy.margin = 2; policy.minimum = 2; policy.strict_margin = false;
+        check(policy.admits(6, 2) && !policy.admits(5.9, 2), "multiplicative admission boundary");
+        DraftPolicy speculative(4);
+        DraftController drafts;
+        check(drafts.begin(true, speculative), "draft startup must permit an initial probe");
+        check(drafts.wants(0), "initial unknown draft cost must permit measurement");
+        check(!drafts.takes(0, 0.001, 8), "a very unlikely expensive draft must not force a four-token window");
+        check(speculative.choose(1, 0, 0).t == 1, "no usable proposal means scalar verification");
+        speculative.observe(false, 1, 0, 0, drafts.end(1, 1, 12, false));
+        check(!drafts.begin(false, speculative), "a model without a draft block must not be drafted");
+        for (const auto& name : {"qwen35moe", "gemma4"}) {
+            Options o; o.model = name; o.context = 32;
+            Engine engine(o);
+            check(contexts_live == 1, "the core must create exactly one live context for its model executor");
+            check(loaded == (o.model == "gemma4" ? 2 : 1), "GGUF architecture dispatch");
+            std::vector<int32_t> out;
+            std::atomic<bool> cancel{false};
+            int progress = 0;
+            auto r = engine.generate({10,11,12,13,14,15}, 8, {}, {3}, cancel,
+                [&](int32_t t) { out.push_back(t); },
+                [&](int at, int total, double) { progress = at; check(total == 6, "progress total"); });
+            check(r.generated == 3 && r.finish == "stop" && out.back() == 3, "EOS must include one final emitted token");
+            check(fed == 6 && progress == 6, "all prompt tiles must be processed exactly once");
+            out.clear();
+            r = engine.generate({10,11}, 2, {}, {}, cancel, [&](int32_t t) { out.push_back(t); });
+            check(r.generated == 2 && out.size() == 2 && r.finish == "length", "output budget must be exact");
+            bool rejected = false;
+            try { engine.generate({64}, 1, {}, {}, cancel, [](int32_t){}); }
+            catch (const std::invalid_argument&) { rejected = true; }
+            check(rejected, "invalid token must be rejected before model execution");
+            out.clear();
+            r = engine.generate({10}, 1, {}, {}, cancel, [&](int32_t t) { out.push_back(t); });
+            check(fed == 1 && r.generated == 1, "one-token prompt must not lose its decode-phase tail");
+            frozen = false;
+            auto logits = engine.logit_probe({10,11,12}, {13,14}, true);
+            check(fed == 3 && frozen && logits.size() == 128 && logits[0] == 2.f,
+                  "teacher forcing must preserve prompt phases and return every full-vocabulary row");
+            frozen = false;
+            rejected = false;
+            try { engine.logit_probe({10}, {64}, false); } catch (const std::invalid_argument&) { rejected = true; }
+            check(rejected && !frozen, "invalid probe tokens must be rejected before mutating model state");
+            rejected = false;
+            try { engine.logit_probe({10}, std::vector<int32_t>(32, 1), true); } catch (const std::invalid_argument&) { rejected = true; }
+            check(rejected && !frozen, "probe continuation must fit the configured context");
+            probe_windows.clear();
+            logits = engine.logit_probe({10}, std::vector<int32_t>(9, 11), true);
+            check(logits.size() == 9*64 && probe_windows == std::vector<std::pair<int,int>>({{4,4},{4,4},{1,1}}),
+                  "common probe scheduling must handle several windows and an exact scalar tail");
+            probe_windows.clear();
+            logits = engine.logit_probe({10}, std::vector<int32_t>(9, 11), true, true);
+            check(logits.size() == 9*64 && probe_windows.size() == 9 && probe_windows.front() == std::pair<int,int>(4,1) &&
+                  probe_windows[6] == std::pair<int,int>(3,1) && probe_windows.back() == std::pair<int,int>(1,1),
+                  "rollback probes must restore speculative suffix state after every committed known row");
+            frozen = false;
+            rejected = false;
+            try { engine.logit_probe({10}, {11}, false, true); } catch (const std::invalid_argument&) { rejected = true; }
+            check(rejected && !frozen, "rollback cannot be silently performed as a scalar probe");
+            bad_probe_rows = true;
+            rejected = false;
+            try { engine.logit_probe({10}, {11}, false); } catch (const std::logic_error&) { rejected = true; }
+            bad_probe_rows = false;
+            check(rejected, "malformed logit rows must fail rather than write a truncated diagnostic");
+        }
+        check(contexts_created == 2 && contexts_destroyed == 2 && contexts_live == 0 && teardown_order_ok,
+              "common core must destroy tensor/graph callbacks before releasing its sole context owner");
+        {
+            Options o; o.model = "qwen35moe"; o.context = 10000;
+            feed_limit = o.context;
+            Engine engine(o);
+            const std::atomic<bool> cancel{false};
+            engine.generate(std::vector<int32_t>(8192, 11), 1, {}, {}, cancel, [](int32_t){});
+            check(feed_counts == std::vector<int>({8192}) && fed == 8192,
+                  "a logical full-turn feed must not be capped by an unrelated physical workspace tile");
+            feed_limit = 4;
+        }
+        const int prior_contexts = contexts_created;
+        bool rejected_load = false;
+        Options bad; bad.model = "unsupported";
+        try { Engine invalid(bad); } catch (const std::invalid_argument&) { rejected_load = true; }
+        check(rejected_load && contexts_created == prior_contexts,
+              "unsupported metadata must be rejected before creating any runtime context");
+        bad.model = "qwen35moe";
+        fail_model_load = true; rejected_load = false;
+        try { Engine invalid(bad); } catch (const std::runtime_error&) { rejected_load = true; }
+        fail_model_load = false;
+        check(rejected_load && contexts_created == prior_contexts+1 && contexts_destroyed == contexts_created && contexts_live == 0,
+              "failed tensor loading must release the core context without a leaked model owner");
+        std::cout << "PASS: common cache admission, slot-group safety, budgets, model dispatch, prompt tiles, EOS and output limits\n";
+        return 0;
+    } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
+}

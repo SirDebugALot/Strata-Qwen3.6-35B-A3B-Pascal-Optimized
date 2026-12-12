@@ -22,6 +22,12 @@
 
 namespace strata::kernels {
 
+/// Append a contiguous prefill tile, preserving the scalar tail, spare and
+/// block position. Use only with causal block scoring (which reads dead).
+void qsa_indexer_append_tile(const float* raw, const int32_t* steps, int pos, int count, int pos_base,
+                             const float* gamma, float eps, const QsaIndexerBuffers& b, const QsaShapes& s,
+                             const float* cos_tab, const float* sin_tab, void* stream);
+
 /// scores [nq, max_blocks]; q_idx [nq, idx_n_head, idx_dim] (normed and rotated); steps [nq, kStepCount].
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,

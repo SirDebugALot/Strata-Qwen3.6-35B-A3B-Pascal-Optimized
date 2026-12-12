@@ -1,5 +1,11 @@
+#include "strata/runtime/speculative_round.hpp"
+#include "strata/runtime/draft_chain.hpp"
+#include "strata/runtime/cuda_resources.hpp"
+#include "strata/runtime/expert_transfer.hpp"
+#include "strata/runtime/expert_policy.hpp"
 // engine.cpp - see engine.hpp.
 #include "engine.hpp"
+#include "strata/runtime/memory_budget.hpp"
 
 #include "common.hpp"
 #include "cpu_lm_head.hpp"
@@ -33,25 +39,6 @@ int64_t env_mib(const char* name, int64_t fallback, int64_t maximum) {
 }
 
 template <typename T>
-T* dmalloc(size_t n) {
-    T* p = nullptr;
-    CUDA_CHECK(cudaMalloc(&p, n * sizeof(T)));
-    CUDA_CHECK(cudaMemset(p, 0, n * sizeof(T)));
-    // The engine uses nonblocking streams: they do not wait for this default-stream initialization.
-    // Complete it before returning, or a later upload (notably residency=-1) can be overwritten by zero.
-    CUDA_CHECK(cudaStreamSynchronize(nullptr));
-    return p;
-}
-
-ActQ alloc_act(int n) {
-    ActQ a;
-    a.q = dmalloc<int8_t>(n);
-    a.d = dmalloc<float>(n / 32);
-    a.s = dmalloc<float>(n / 32);
-    return a;
-}
-
-template <typename T>
 void host_mapped(size_t n, T*& host, T*& dev) {
     CUDA_CHECK(cudaHostAlloc((void**)&host, n * sizeof(T), cudaHostAllocMapped));
     std::memset((void*)host, 0, n * sizeof(T));
@@ -63,6 +50,11 @@ constexpr uint32_t kProfileMagic = 0x50455153;   // "SQEP"
 }  // namespace
 
 Engine::Engine() = default;
+strata::runtime::DeviceWorkspace& Engine::state_workspace() {
+    return opt_.resources ? opt_.resources->workspace(strata::runtime::CudaResources::Workspace::State)
+                          : local_state_workspace_;
+}
+ActQ Engine::alloc_act(int n) { return {dmalloc<int8_t>(n), dmalloc<float>(n / 32), dmalloc<float>(n / 32)}; }
 
 Engine::~Engine() {
     // Graph host callbacks may still need the CPU pool. Drain every graph branch before stopping its workers.
@@ -88,23 +80,32 @@ Engine::~Engine() {
     if (miss_stream_ready_) cudaEventDestroy(miss_stream_ready_);
     if (miss_copy_stream_) cudaStreamDestroy(miss_copy_stream_);
     if (miss_stream_hits_host_) cudaFreeHost(miss_stream_hits_host_);
-    if (miss_stream_hits_dev_) cudaFree(miss_stream_hits_dev_);
-    if (miss_stream_bank_) cudaFree(miss_stream_bank_);
-    if (miss_stream_out_) cudaFree(miss_stream_out_);
+    if (miss_stream_hits_dev_) release_device(miss_stream_hits_dev_);
+    if (miss_stream_bank_) release_device(miss_stream_bank_);
+    if (miss_stream_out_) release_device(miss_stream_out_);
     for (auto& layer : pipeline_layers_)
         for (auto event : layer.event) if (event) cudaEventDestroy(event);
     if (pipeline_end_) cudaEventDestroy(pipeline_end_);
     if (cache_upload_host_) cudaFreeHost(cache_upload_host_);
     if (cache_residency_host_) cudaFreeHost(cache_residency_host_);
-    if (router_mb_dev_) cudaFree(router_mb_dev_);
+    if (router_mb_dev_) release_device(router_mb_dev_);
     if (mtp_tail_host_) cudaFreeHost(mtp_tail_host_);
-    if (mtp_tail_dev_) cudaFree(mtp_tail_dev_);
+    if (mtp_tail_dev_) release_device(mtp_tail_dev_);
     if (event_graph_fork_) cudaEventDestroy(event_graph_fork_);
     if (event_graph_join_) cudaEventDestroy(event_graph_join_);
     if (event_graph_complete_) cudaEventDestroy(event_graph_complete_);
     if (prompt_full_complete_) cudaEventDestroy(prompt_full_complete_);
     if (event_graph_cpu_stream_) cudaStreamDestroy(event_graph_cpu_stream_);
-    if (gdn_prompt_factors_) cudaFree(gdn_prompt_factors_);
+    if (gdn_prompt_factors_) release_device(gdn_prompt_factors_);
+    for (void* p : {(void*)mb_host_, (void*)res_host_, (void*)cand_host_, (void*)tok_host_,
+                    (void*)out_host_, (void*)prob_host_, (void*)params_host_, (void*)mparams_host_})
+        if (p) cudaFreeHost(p);
+    try { state_workspace().clear(); }
+    catch (const std::exception& ex) { log("native state shutdown: %s", ex.what()); }
+    if (!opt_.resources) {
+        if (copy_stream_) cudaStreamDestroy(copy_stream_);
+        if (stream_) cudaStreamDestroy(stream_);
+    }
 }
 
 bool Engine::init(const EngineOptions& opt, std::string& err) {
@@ -220,7 +221,8 @@ bool Engine::init(const EngineOptions& opt, std::string& err) {
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
     log("GPU: %s, %.1f GiB, sm_%d%d", prop.name, prop.totalGlobalMem / 1073741824.0, prop.major, prop.minor);
-    if (!model_.load(opt.model_path, opt_.mtp_draft > 0, err)) return false;
+    auto* weights = opt_.resources ? &opt_.resources->workspace(strata::runtime::CudaResources::Workspace::Weights) : nullptr;
+    if (!model_.load(opt.model_path, opt_.mtp_draft > 0, err, weights)) return false;
     const Config& c = model_.cfg;
     if (model_.cpu_lm_head) {
         opt_.use_graph = false;
@@ -258,7 +260,8 @@ bool Engine::init(const EngineOptions& opt, std::string& err) {
         log("lazy KV enabled: initial capacity %d, configured context %d; grows on demand by releasing expert slots",
             kv_capacity_, opt_.ctx);
     }
-    CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
+    if (opt_.resources) stream_ = opt_.resources->compute();
+    else CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
     if (profile_pipeline_) {
         SQ_CHECK(event_moe_, "STRATA_PROFILE_PIPELINE requires event MoE");
         pipeline_layers_.resize(c.n_moe_layers());
@@ -267,7 +270,8 @@ bool Engine::init(const EngineOptions& opt, std::string& err) {
         CUDA_CHECK(cudaEventCreate(&pipeline_end_));
         log("pipeline diagnostic enabled: event spans include stream/host idle gaps; disable for final throughput");
     }
-    CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking));
+    if (opt_.resources) copy_stream_ = opt_.resources->cache_upload();
+    else CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking));
     if (prompt_route_graphs_) {
         SQ_CHECK(!opt_.use_graph, "prompt route graphs require uncaptured ordinary decode/MTP steps");
         prompt_route_graph_.resize(c.n_layer, nullptr);
@@ -321,7 +325,7 @@ bool Engine::init(const EngineOptions& opt, std::string& err) {
         descs[il] = ExpertLayerDesc{L.experts, L.blob_bytes, L.gu_bytes, L.t_gu, L.t_down, c.n_expert};
     }
     cpu_ = std::make_unique<CpuMoe>();
-    cpu_->start(opt_.cpu_threads, NL, descs, mb_host_, res_host_, opt_.pin_threads);
+    cpu_->start(opt_.cpu_threads, NL, descs, mb_host_, res_host_, opt_.pin_threads, opt_.resources);
 
     {   // Load the active kernels now instead of on the first request.  The decode-only path needs no cuBLAS.
         const int warm_tokens = prefill_ && prefill_->ready() ? std::max(opt_.prefill_min, 16) : (mtp_on_ ? 2 : 1);
@@ -362,8 +366,9 @@ bool Engine::init(const EngineOptions& opt, std::string& err) {
     // The warm-up and the graphs allocated more (cuBLAS workspace, lazily loaded kernels, graph memory) than
     // setup_cache could see: give experts back until the reserve is free.  The explicit extra-budget opt-in
     // uses the same effective free memory here as at allocation; actual CUDA free is still reported below.
-    const int64_t effective_free = (int64_t)fr + cache_budget_extra_mib_ * 1048576ll;
-    const int64_t short_by = opt_.vram_reserve_mb * 1048576ll - effective_free;
+    const size_t short_by = strata::runtime::memory_reserve_deficit(fr,
+        strata::runtime::memory_mib_bytes((uint64_t)opt_.vram_reserve_mb),
+        strata::runtime::memory_mib_bytes((uint64_t)cache_budget_extra_mib_));
     if (short_by > 0) {
         trim_cache(short_by);
         CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
@@ -556,16 +561,16 @@ void Engine::ensure_kv_capacity(int tokens) {
         // scale buffer is staged at a time, and its old device allocation is freed before the larger one exists.
         CUDA_CHECK(cudaMemcpyAsync(staging, buffer, old_bytes, cudaMemcpyDeviceToHost, stream_));
         CUDA_CHECK(cudaStreamSynchronize(stream_));
-        CUDA_CHECK(cudaFree(buffer));
+        release_device(buffer);
         buffer = nullptr;
-        cudaError_t allocation = cudaMalloc(&buffer, new_bytes);
+        cudaError_t allocation = allocate_device(buffer, new_bytes);
         if (allocation != cudaSuccess && cache_bytes_ > 0) {
             cudaGetLastError();
             buffer = nullptr;
             // Another application or fragmentation may have consumed the planned headroom.  Give up more
             // expert slots once; never silently lower the configured context or discard the preserved KV rows.
             trim_cache(std::min<int64_t>((int64_t)new_bytes, cache_bytes_));
-            allocation = cudaMalloc(&buffer, new_bytes);
+            allocation = allocate_device(buffer, new_bytes);
         }
         SQ_CHECK(allocation == cudaSuccess, "cannot grow KV capacity %d -> %d (context %d): %s",
                  previous, capacity, opt_.ctx, cudaGetErrorString(allocation));
@@ -636,10 +641,13 @@ void Engine::setup_cache() {
     // it turns out to be more).  Without it that memory would come out of the reserve, and under WDDM an
     // over-full card spills to system memory instead of failing.
     const int64_t init_reserve_mib = env_mib("STRATA_CACHE_INIT_RESERVE_MIB", 768, 4096);
-    int64_t budget = (int64_t)fr + cache_budget_extra_mib_ * 1048576ll
-                     - opt_.vram_reserve_mb * 1048576ll - init_reserve_mib * 1048576ll;
-    if (opt_.cache_mb >= 0) budget = std::min<int64_t>(budget, opt_.cache_mb * 1048576ll);
-    budget = std::max<int64_t>(budget, 0);
+    const auto cache_plan = strata::runtime::expert_arena_budget(fr,
+        strata::runtime::memory_mib_bytes((uint64_t)opt_.vram_reserve_mb),
+        strata::runtime::memory_mib_bytes((uint64_t)init_reserve_mib),
+        opt_.cache_mb >= 0 ? strata::runtime::memory_mib_bytes((uint64_t)opt_.cache_mb)
+                          : std::numeric_limits<size_t>::max(),
+        strata::runtime::memory_mib_bytes((uint64_t)cache_budget_extra_mib_));
+    const int64_t budget = (int64_t)cache_plan.total;
     log("expert cache budget: actual CUDA free %.1f MiB, extra allowance %lld MiB, "
         "startup reserve %lld MiB, runtime reserve %lld MiB, "
         "requested cap %lld MiB (negative=auto), budget %.1f MiB",
@@ -650,20 +658,16 @@ void Engine::setup_cache() {
     // the same share (frequencies are all zero; the tie-break spreads the slots across layers).
     std::vector<int> order((size_t)NL * NE);
     std::iota(order.begin(), order.end(), 0);
-    std::vector<int> rank_in_layer((size_t)NL * NE);
-    for (int i = 0; i < NL * NE; ++i) rank_in_layer[i] = i % NE;
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+    strata::runtime::rank_expert_cache(order, [&](int a, int b) {
         if (freq_[a] != freq_[b]) return freq_[a] > freq_[b];
-        return rank_in_layer[a] < rank_in_layer[b];
+        return a % NE < b % NE;
     });
     slots_per_layer_.assign(NL, 0);
-    int64_t used = 0;
+    const auto plan = strata::runtime::fit_expert_cache(order, (size_t)budget,
+        [&](int idx) { return (size_t)model_.layers[idx / NE].blob_bytes; });
     std::vector<std::vector<int>> chosen(NL);
-    for (int idx : order) {
+    for (int idx : plan.experts) {
         const int l = idx / NE;
-        const int64_t b = model_.layers[l].blob_bytes;
-        if (used + b > budget) continue;
-        used += b;
         chosen[l].push_back(idx % NE);
     }
     residency_host_.assign((size_t)NL * NE, -1);
@@ -677,7 +681,7 @@ void Engine::setup_cache() {
         slots_per_layer_[l] = n;
         const int64_t b = model_.layers[l].blob_bytes;
         if (n > 0) {
-            cudaError_t e = cudaMalloc(&slot_base_[l], (size_t)(b * n));
+            cudaError_t e = allocate_device(slot_base_[l], (size_t)(b * n));
             if (e != cudaSuccess) {   // fragmentation or another program took memory: shrink this layer
                 cudaGetLastError();
                 slots_per_layer_[l] = 0;
@@ -861,11 +865,11 @@ void Engine::trim_cache(int64_t bytes) {
             residency_host_[(size_t)l * NE + e] = -1;
             if (!drop[(size_t)l * NE + e]) keep.push_back(e);
         }
-        CUDA_CHECK(cudaFree(slot_base_[l]));
+        release_device(slot_base_[l]);
         slot_base_[l] = nullptr;
         cache_bytes_ -= b * slots_per_layer_[l];
         cache_slots_total_ -= slots_per_layer_[l];
-        if (!keep.empty() && cudaMalloc(&slot_base_[l], (size_t)(b * keep.size())) != cudaSuccess) {
+        if (!keep.empty() && allocate_device(slot_base_[l], (size_t)(b * keep.size())) != cudaSuccess) {
             cudaGetLastError();
             slot_base_[l] = nullptr;
             keep.clear();
@@ -890,7 +894,8 @@ void Engine::trim_cache(int64_t bytes) {
 }
 
 // Rebuild the cache after the prompt path borrowed its VRAM. Capacities are the post-KV-growth per-layer slot
-// counts. Prompt routes are folded into the normal decayed frequency before choosing each layer's hottest experts.
+// counts. The layout is restored exactly. Prompt routes may update the future decode score, or may be discarded to
+// match PolyStrata's policy that a prompt neither counts nor moves the adaptive cache.
 void Engine::refill_cache_after_prefill(const std::vector<std::vector<int>>& previous_layout) {
     const Config& c = model_.cfg;
     const int NL = c.n_moe_layers(), NE = c.n_expert;
@@ -898,22 +903,27 @@ void Engine::refill_cache_after_prefill(const std::vector<std::vector<int>>& pre
     CUDA_CHECK(cudaMemcpyAsync(route_host_.data(), route_counts_, route_host_.size() * sizeof(uint32_t),
                                cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
-    // The bounded decode path adapts every `adapt_every` tokens, so one update contributes only K*adapt_every
-    // routes per layer. A large prefill supplies hundreds or thousands of tokens at once; adding that raw total
-    // would erase the long-run profile and overfit the cache to the whole prompt. Preserve its distribution while
-    // normalizing its mass to one ordinary adaptation round.
-    std::vector<uint64_t> layer_delta(NL, 0);
-    for (int layer = 0; layer < NL; ++layer)
-        for (int expert = 0; expert < NE; ++expert)
-            layer_delta[layer] += route_host_[(size_t)layer * NE + expert] -
-                                  counts_seen_[(size_t)layer * NE + expert];
-    const double round_mass = (double)c.n_expert_used * std::max(opt_.adapt_every, 1);
-    for (size_t i = 0; i < freq_.size(); ++i) {
-        const uint32_t delta = route_host_[i] - counts_seen_[i];
-        counts_seen_[i] = route_host_[i];
-        const uint64_t total = layer_delta[i / NE];
-        const double normalized = total > 0 ? delta * round_mass / total : 0.0;
-        freq_[i] = freq_[i] * opt_.adapt_decay + normalized;
+    if (opt_.prefill_cache_observe) {
+        // The bounded decode path adapts every `adapt_every` tokens, so one update contributes only K*adapt_every
+        // routes per layer. A large prefill supplies hundreds or thousands of tokens at once; adding that raw total
+        // would erase the long-run profile and overfit the cache to the whole prompt. Preserve its distribution while
+        // normalizing its mass to one ordinary adaptation round.
+        std::vector<uint64_t> layer_delta(NL, 0);
+        for (int layer = 0; layer < NL; ++layer)
+            for (int expert = 0; expert < NE; ++expert)
+                layer_delta[layer] += route_host_[(size_t)layer * NE + expert] -
+                                      counts_seen_[(size_t)layer * NE + expert];
+        const double round_mass = (double)c.n_expert_used * std::max(opt_.adapt_every, 1);
+        for (size_t i = 0; i < freq_.size(); ++i) {
+            const uint32_t delta = route_host_[i] - counts_seen_[i];
+            counts_seen_[i] = route_host_[i];
+            const uint64_t total = layer_delta[i / NE];
+            const double normalized = total > 0 ? delta * round_mass / total : 0.0;
+            freq_[i] = freq_[i] * opt_.adapt_decay + normalized;
+        }
+    } else {
+        // Consume the counters so the next decode round cannot accidentally include prompt routes.
+        counts_seen_ = route_host_;
     }
     std::fill(residency_host_.begin(), residency_host_.end(), -1);
     cache_slots_total_ = 0;
@@ -923,7 +933,7 @@ void Engine::refill_cache_after_prefill(const std::vector<std::vector<int>>& pre
         const int64_t blob = model_.layers[layer].blob_bytes;
         std::vector<int> order = previous_layout[layer];
         int count = std::min((int)order.size(), NE);
-        while (count > 0 && cudaMalloc(&slot_base_[layer], (size_t)count * blob) != cudaSuccess) {
+        while (count > 0 && allocate_device(slot_base_[layer], (size_t)count * blob) != cudaSuccess) {
             cudaGetLastError();
             slot_base_[layer] = nullptr;
             --count;
@@ -949,8 +959,9 @@ void Engine::refill_cache_after_prefill(const std::vector<std::vector<int>>& pre
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     if (cache_residency_host_)
         std::memcpy(cache_residency_host_, residency_host_.data(), residency_host_.size() * sizeof(int32_t));
-    log("phase-switched prefill: refilled %lld expert slots (%.1f MiB) from prompt routing, uploaded %.1f MiB",
-        (long long)cache_slots_total_, cache_bytes_ / 1048576.0, uploaded / 1048576.0);
+    log("phase-switched prefill: restored %lld expert slots (%.1f MiB), prompt routes %s, uploaded %.1f MiB",
+        (long long)cache_slots_total_, cache_bytes_ / 1048576.0,
+        opt_.prefill_cache_observe ? "observed" : "discarded", uploaded / 1048576.0);
 }
 
 void Engine::rebalance_cache() {
@@ -1024,7 +1035,7 @@ void Engine::rebalance_cache() {
     const int64_t old_budget = cache_bytes_;
     for (int k = 0; k < 2; ++k) {
         const int layer = layers[k];
-        CUDA_CHECK(cudaFree(slot_base_[layer]));
+        release_device(slot_base_[layer]);
         slot_base_[layer] = nullptr;
         cache_bytes_ -= (int64_t)old[k].size() * model_.layers[layer].blob_bytes;
         cache_slots_total_ -= old[k].size();
@@ -1032,7 +1043,7 @@ void Engine::rebalance_cache() {
     bool restored = false;
     for (int k = 0; k < 2; ++k) {
         const int layer = layers[k];
-        if (!desired[k].empty() && cudaMalloc(&slot_base_[layer],
+        if (!desired[k].empty() && allocate_device(slot_base_[layer],
             desired[k].size() * (size_t)model_.layers[layer].blob_bytes) != cudaSuccess) {
             cudaGetLastError();
             restored = true;
@@ -1042,14 +1053,14 @@ void Engine::rebalance_cache() {
     if (restored) {
         // Release any partial new layout before restoring.  External allocation pressure can even prevent
         // restoration; halve each slab until it fits, keeping the hottest old experts and valid metadata.
-        for (int layer : layers) { if (slot_base_[layer]) CUDA_CHECK(cudaFree(slot_base_[layer])); slot_base_[layer] = nullptr; }
+        for (int layer : layers) { if (slot_base_[layer]) release_device(slot_base_[layer]); slot_base_[layer] = nullptr; }
         for (int k = 0; k < 2; ++k) {
             const int layer = layers[k];
             desired[k] = old[k];
             std::sort(desired[k].begin(), desired[k].end(), [&](int a, int b) {
                 return freq_[(size_t)layer * NE + a] > freq_[(size_t)layer * NE + b];
             });
-            while (!desired[k].empty() && cudaMalloc(&slot_base_[layer],
+            while (!desired[k].empty() && allocate_device(slot_base_[layer],
                 desired[k].size() * (size_t)model_.layers[layer].blob_bytes) != cudaSuccess) {
                 cudaGetLastError();
                 slot_base_[layer] = nullptr;
@@ -1127,11 +1138,13 @@ void Engine::adapt_cache() {
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     // Exponentially decayed routing frequency: the profile fades, the conversation takes over.
     uint64_t trunk_routes = 0;
+    for (int e = 0; e < NE; ++e) trunk_routes += route_host_[(size_t)e] - counts_seen_[(size_t)e];
+    const double observed = c.n_expert_used > 0 ? (double)trunk_routes / c.n_expert_used : 0;
+    const double keep = opt_.adapt_half_life > 0 ? std::exp2(-observed / opt_.adapt_half_life) : opt_.adapt_decay;
     for (size_t i = 0; i < freq_.size(); ++i) {
         const uint32_t d = route_host_[i] - counts_seen_[i];
-        if (i < (size_t)NE) trunk_routes += d;
         counts_seen_[i] = route_host_[i];
-        freq_[i] = freq_[i] * opt_.adapt_decay + d;
+        freq_[i] = freq_[i] * keep + d;
     }
     if (rebalance_every_ > 0) {
         rebalance_tokens_ += trunk_routes / c.n_expert_used;
@@ -1140,28 +1153,26 @@ void Engine::adapt_cache() {
             rebalance_cache();
         }
     }
-    // Candidate swaps: across layers, the hottest non-resident expert vs its layer's coldest resident one.
+    // Model-independent residency selection; uploads still obey this executor's CUDA events.
     struct Cand { double gain; int layer, slot, expert; };
-    std::vector<Cand> cands;
+    auto& candidates = cache_candidates_;
+    candidates.clear();
+    candidates.reserve((size_t)NL * NE);
     for (int l = 0; l < NL; ++l) {
-        const int n = slots_per_layer_[l];
-        if (n == 0) continue;
-        std::vector<int> res(slot_expert_[l]);
-        std::vector<int> non;
-        for (int e = 0; e < NE; ++e)
-            if (residency_host_[(size_t)l * NE + e] < 0) non.push_back(e);
-        const double* F = freq_.data() + (size_t)l * NE;
-        std::sort(non.begin(), non.end(), [&](int a, int b) { return F[a] > F[b]; });
-        std::vector<int> slots(n);
-        std::iota(slots.begin(), slots.end(), 0);
-        std::sort(slots.begin(), slots.end(), [&](int a, int b) { return F[slot_expert_[l][a]] < F[slot_expert_[l][b]]; });
-        for (size_t k = 0; k < non.size() && k < slots.size() && k < 8; ++k) {
-            const double gain = F[non[k]] - F[slot_expert_[l][slots[k]]];
-            if (gain <= 1.0) break;   // hysteresis: only clear wins
-            cands.push_back({gain, l, slots[k], non[k]});
+        if (slots_per_layer_[l] == 0) continue;
+        for (int e = 0; e < NE; ++e) {
+            const int slot = residency_host_[(size_t)l * NE + e];
+            candidates.push_back({l, e, l, slot, freq_[(size_t)l * NE + e], 0, slot >= 0, false});
         }
     }
-    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.gain > b.gain; });
+    auto& policy = cache_policy_;
+    policy.victim_multiplier = opt_.adapt_score_ratio;
+    policy.margin = opt_.adapt_min_gain;
+    policy.minimum = opt_.adapt_min_score;
+    policy.strict_margin = !opt_.adapt_inclusive;
+    std::vector<Cand> cands;
+    for (const auto& move : policy.plan(candidates, opt_.adapt_swaps))
+        cands.push_back({move.gain, move.incoming.layer, move.outgoing.slot, move.incoming.expert});
     if (async_cache_) {
         if (rebalance_every_ > 0) CUDA_CHECK(cudaEventRecord(cache_upload_started_, copy_stream_));
         std::vector<Cand> selected;
@@ -1189,13 +1200,14 @@ void Engine::adapt_cache() {
                 if (!direct) {
                     // Pageable/file-mapped models still need bounded pinned staging. Keep the same capacity
                     // accounting even for direct uploads, so mixed storage cannot overrun the fallback.
-                    std::memcpy(cache_upload_host_ + offset, source, (size_t)blob);
+                    const strata::runtime::ExpertSegment segment{source, (size_t)blob};
+                    strata::runtime::stage_expert(cache_upload_host_ + offset, cache_upload_capacity_ - offset, &segment, 1);
                     source = cache_upload_host_ + offset;
                 }
                 // Direct sources are immutable after model load. Engine destruction drains copy_stream_
                 // before Model releases the pinned arenas, so every source outlives its queued DMA.
-                CUDA_CHECK(cudaMemcpyAsync(slot_base_[layer] + cd.slot * blob, source,
-                                           (size_t)blob, cudaMemcpyHostToDevice, copy_stream_));
+                CUDA_CHECK(strata::runtime::upload_expert(slot_base_[layer] + cd.slot * blob, (size_t)blob,
+                                                         source, (size_t)blob, copy_stream_));
                 if (direct) ++direct_pinned_uploads_;
                 offset += (size_t)blob;
                 ++stats.swaps;
@@ -2005,102 +2017,94 @@ int Engine::mtp_recur(int prev_draft, int pos) {
 void Engine::spec_step(int tok, const SamplingParams& sp, std::mt19937_64& rng, std::vector<int>& out,
                        const std::vector<int>* stop_tokens, int max_output) {
     SQ_CHECK(max_output > 0, "spec_step: max_output must be positive");
-    out.clear();
     const Config& c = model_.cfg;
-    int D = std::min({mtp_draft(), opt_.ctx - n_past_ - 1, max_output - 1});
-    if (D <= 0 || mtp_k_ <= 0) {
-        feed(&tok, 1);
-        out.push_back(sample(sp, rng));
-        return;
-    }
-    ensure_kv_capacity(n_past_ + D + 1); // reserve the complete possible draft/verify window before writing any of it
-    const double t0 = now_ms();
-    // Fix the subset for this round using the last committed target logits and actual recent token IDs. The
-    // proposal is still one deterministic argmax token: sample_speculative's point-mass correction is unchanged.
+    int D = strata::runtime::draft_window_limit(mtp_draft() + 1, opt_.ctx - n_past_, max_output) - 1;
+    int toks[kMaxT] = {tok};
+    double t0 = 0, t1 = 0;
     struct SubsetScope {
-        MtpDraftSubset* subset;
+        MtpDraftSubset* subset = nullptr;
         ~SubsetScope() { if (subset) subset->active = false; }
-    } subset_scope{mtp_subset_.get()};
-    if (mtp_subset_) {
-        mtp_subset_->prepare(logits_, history_, tok, stream_);
-        mtp_subset_->active = true;
-    }
-    // ---- draft: the pending pairs (ending with tok) give the first draft, the MTP's own hidden state the others.
-    // Drafting stops once the MTP's own probability that all drafts so far are right drops below draft_p: a draft
-    // that is likely rejected costs a verification slot (and its CPU experts) for nothing.
-    int toks[kMaxT];
-    toks[0] = tok;
-    toks[1] = mtp_catch_up(tok);
-    double conf = *prob_host_;
-    int nd = 1;
-    if (conf < 0.5 * opt_.draft_p) nd = 0;   // not even the first one: a plain step
-    for (int i = 2; i <= D && nd == i - 1 && conf >= opt_.draft_p; ++i) {
-        toks[i] = mtp_recur(toks[i - 1], n_past_ + i - 2);
-        conf *= *prob_host_;
-        nd = i;
-    }
-    const double t1 = now_ms();
-    if (mtp_subset_) mtp_subset_->active = false;
-    stats.mtp_ms += t1 - t0;
-    if (nd == 0) {   // the catch-up is done (mtp_k_ = 0): this feeds tok alone
-        ++stats.spec_skipped;
-        feed(&tok, 1);
-        out.push_back(sample(sp, rng));
-        return;
-    }
-    D = nd;
-    // ---- verify [tok, drafts] in one trunk step
-    const int T = D + 1;
-    decode_multi(toks, T);
-    stats.verify_ms += now_ms() - t1;
-    // ---- accept: row i of the logits predicts the token after toks[i]
-    int a = 0;         // tokens of the step kept (tok + accepted drafts)
-    int bonus = -1;    // the trunk's own token after them
+    } subset_scope;
     const bool greedy = sp.greedy();
-    for (int i = 0; i < T; ++i) {
-        a = i + 1;
-        int t;
-        bool acc = false;
-        if (greedy) {
-            t = out_host_[i];
-            acc = i < D && t == toks[i + 1];
-        } else {
-            SamplePen pen{sp.presence_penalty, sp.frequency_penalty, sp.repetition_penalty};
-            k_candidates(logits_ + (size_t)i * c.n_vocab, c.n_vocab, tok_counts_, pen, cand_tmp_, cand_dev_, stream_);
-            CUDA_CHECK(cudaStreamSynchronize(stream_));
-            t = i < D ? sample_speculative(*cand_host_, sp, rng, toks[i + 1], acc) : sample_candidates(*cand_host_, sp, rng);
-            // count it for the penalties of the following rows (in stream order before their candidates; the id
-            // is read from mapped memory, which is rewritten only after the next synchronisation)
-            count_sampled(t);
-        }
-        // The final emitted token stays unfed, exactly as in plain decoding.  Even a matching draft must become
-        // the bonus at EOS/length: committing it (or later drafts) would retain an un-emitted suffix in history,
-        // defeating live-prefix reuse on the next chat turn.  Count only the sampled tokens above for penalties.
-        const bool stop = stop_tokens && std::find(stop_tokens->begin(), stop_tokens->end(), t) != stop_tokens->end();
-        if (!acc || stop || a == max_output) { bonus = t; break; }
-    }
-    commit_step(toks, a, T);
-    for (int i = 1; i < a; ++i) out.push_back(toks[i]);
-    out.push_back(bonus);
-
-    const double dt = now_ms() - t0;
-    stats.decode_ms += dt;
-    for (int i = 0; i < a; ++i) {
-        const float per = (float)(dt / a);
-        if (stats.step_ms.size() < 4096) stats.step_ms.push_back(per);
-        else stats.step_ms[(stats.decode_steps + i) % 4096] = per;
-    }
-    stats.decode_steps += a;
-    ++stats.spec_steps;
-    stats.drafted += D;
-    stats.accepted += a - 1;
-    steps_since_adapt_ += a;
-    if (opt_.adapt_every > 0 && cache_slots_total_ > 0 && steps_since_adapt_ >= opt_.adapt_every) {
-        steps_since_adapt_ = 0;
-        const double ta = now_ms();
-        adapt_cache();
-        stats.adapt_ms += now_ms() - ta;
-    }
+    strata::runtime::run_speculative_round(max_output,
+        stop_tokens ? std::span<const int32_t>(*stop_tokens) : std::span<const int32_t>{}, out,
+        [&]() -> std::span<const int32_t> {
+            if (D <= 0 || mtp_k_ <= 0) return {toks, 1};
+            ensure_kv_capacity(n_past_ + D + 1); // reserve the complete possible draft/verify window before writing any of it
+            t0 = now_ms();
+            // Fix the subset for this round using the last committed target logits and actual recent token IDs. The
+            // proposal is still one deterministic argmax token: sample_speculative's point-mass correction is unchanged.
+            subset_scope.subset = mtp_subset_.get();
+            if (mtp_subset_) {
+                mtp_subset_->prepare(logits_, history_, tok, stream_);
+                mtp_subset_->active = true;
+            }
+            // ---- draft: the pending pairs (ending with tok) give the first draft, the MTP's own hidden state the others.
+            // Drafting stops once the MTP's own probability that all drafts so far are right drops below draft_p: a draft
+            // that is likely rejected costs a verification slot (and its CPU experts) for nothing.
+            double conf = 1;
+            const auto chain = strata::runtime::prepare_draft_chain(std::span<int32_t>(toks), D + 1, tok,
+                [&](int i) { return i == 0 || conf >= opt_.draft_p; },
+                [&](int32_t previous, int i) {
+                    return i == 0 ? mtp_catch_up(previous) : mtp_recur(previous, n_past_ + i - 1);
+                }, [&](int32_t, int i) {
+                    conf = i == 0 ? *prob_host_ : conf * *prob_host_;
+                    return i != 0 || !(conf < 0.5 * opt_.draft_p);
+                });
+            const int nd = (int)chain.size() - 1;
+            t1 = now_ms();
+            if (mtp_subset_) mtp_subset_->active = false;
+            stats.mtp_ms += t1 - t0;
+            if (nd == 0) { ++stats.spec_skipped; return {toks, 1}; }
+            D = nd;
+            return {toks, (size_t)(D + 1)};
+        },
+        [&](auto& output) { feed(&tok, 1); output.push_back(sample(sp, rng)); },
+        [&](auto inputs) {
+            decode_multi(inputs.data(), (int)inputs.size());
+            stats.verify_ms += now_ms() - t1;
+        },
+        [&](int i) -> strata::runtime::VerifiedToken {
+            int t;
+            bool acc = false;
+            if (greedy) {
+                t = out_host_[i];
+                acc = i < D && t == toks[i + 1];
+            } else {
+                SamplePen pen{sp.presence_penalty, sp.frequency_penalty, sp.repetition_penalty};
+                k_candidates(logits_ + (size_t)i * c.n_vocab, c.n_vocab, tok_counts_, pen, cand_tmp_, cand_dev_, stream_);
+                CUDA_CHECK(cudaStreamSynchronize(stream_));
+                t = i < D ? sample_speculative(*cand_host_, sp, rng, toks[i + 1], acc) : sample_candidates(*cand_host_, sp, rng);
+                // count it for the penalties of the following rows (in stream order before their candidates; the id
+                // is read from mapped memory, which is rewritten only after the next synchronisation)
+                count_sampled(t);
+            }
+            return {t, acc};
+        }, [](int32_t) {},
+        [&](auto inputs, const strata::runtime::WindowCommit& plan) {
+            commit_step(inputs.data(), plan.keep, (int)inputs.size());
+        },
+        [&](auto, const strata::runtime::WindowCommit& plan) {
+            const int a = plan.keep;
+            const double dt = now_ms() - t0;
+            stats.decode_ms += dt;
+            for (int i = 0; i < a; ++i) {
+                const float per = (float)(dt / a);
+                if (stats.step_ms.size() < 4096) stats.step_ms.push_back(per);
+                else stats.step_ms[(stats.decode_steps + i) % 4096] = per;
+            }
+            stats.decode_steps += a;
+            ++stats.spec_steps;
+            stats.drafted += D;
+            stats.accepted += a - 1;
+            steps_since_adapt_ += a;
+            if (opt_.adapt_every > 0 && cache_slots_total_ > 0 && steps_since_adapt_ >= opt_.adapt_every) {
+                steps_since_adapt_ = 0;
+                const double ta = now_ms();
+                adapt_cache();
+                stats.adapt_ms += now_ms() - ta;
+            }
+        }, [this] { reset(); });
 }
 
 void Engine::commit_step(const int* toks, int a, int T) {
@@ -2149,7 +2153,14 @@ void Engine::feed(const int* tokens, int n) {
         const double t0 = now_ms();
         // Grow only to this request's end. Lazy KV first returns the necessary cache slots; the remaining slots
         // are then lent to the prompt workspace and restored after the prompt has completed.
-        ensure_kv_capacity(n_past_ + n);
+        // Preserve the established physical-chunk KV/cache eviction schedule.
+        // Jumping directly from2K to16K rounds whole-expert byte eviction once;
+        // the former4K feeds rounded at each growth, changing final residency.
+        // Reserve those capacities now, then keep a single prompt loan/tensor run.
+        for (int reserved = 0; reserved < n;) {
+            reserved += std::min(opt_.prefill_chunk, n - reserved);
+            ensure_kv_capacity(n_past_ + reserved);
+        }
         const std::vector<std::vector<int>> previous_layout = slot_expert_;
         const int64_t lent_bytes = cache_bytes_;
         if (lent_bytes > 0) trim_cache(lent_bytes);
@@ -2158,7 +2169,7 @@ void Engine::feed(const int* tokens, int n) {
         int64_t snapshot_lent = 0;
         if (prefill_snapshot_loan_ && snap_arena_) {
             snapshot_lent = (size_t)opt_.mtp_draft * state_floats_ * sizeof(float);
-            CUDA_CHECK(cudaFree(snap_arena_));
+            release_device(snap_arena_);
             snap_arena_ = nullptr;
         }
         const int64_t head_lent = model_.release_lm_head();
@@ -2176,7 +2187,7 @@ void Engine::feed(const int* tokens, int n) {
             CUDA_CHECK(cudaStreamSynchronize(stream_));
         }
         if (snapshot_lent > 0) {
-            CUDA_CHECK(cudaMalloc(&snap_arena_, (size_t)snapshot_lent));
+            CUDA_CHECK(allocate_device(snap_arena_, (size_t)snapshot_lent));
         }
         refill_cache_after_prefill(previous_layout);
         stats.prefill_ms += now_ms() - t0;

@@ -44,9 +44,16 @@ void bf16_gemv_split(const uint16_t* x, const uint16_t* w, float* y, int64_t n_i
 /// No allocations or synchronization, including when stream is null (the CUDA default stream).
 void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
                          int64_t n_in, int64_t n_out, void* stream);
-/// bf16_gemv_fp32_mmvf for n_tok (1..8) activation rows x[t * ldx], outputs y[t * ldy + j]; one launch,
-/// the weight read once, every output bit-identical to its own single-row call.
+/// bf16_gemv_fp32_mmvf for n_tok (1..524,280) activation rows x[t * ldx], outputs y[t * ldy + j]. Rows are
+/// tiled in groups of at most eight inside one launch; each output is bit-identical to its own single-row call.
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream);
+void bf16_gemv_qwen4_gate_pair(const float* x, const uint16_t* alpha, const uint16_t* beta,
+                              float* out_alpha, float* out_beta, int tokens, void* stream);
+/// Pointer-array variant for token rows that live in separate per-token workspaces. Each row preserves the
+/// exact scalar MMVF accumulation/reduction order while sharing each loaded BF16 weight across up to 8 rows.
+/// n_tok is 1..16; rows_per_cta selects 4, 8, or 16-row weight reuse groups.
+void bf16_gemv_fp32_mmvf_multi_ptrs(const float* const* x, const uint16_t* w, float* const* y,
+                                    int64_t n_in, int64_t n_out, int n_tok, int rows_per_cta, void* stream);
 
 }  // namespace strata::kernels

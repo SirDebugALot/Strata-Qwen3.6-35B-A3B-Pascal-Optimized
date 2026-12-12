@@ -26,6 +26,7 @@
 #include "strata/kernels/s2_gemv_q8.hpp"
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/native_moe.hpp"
 
 #include <cuda_runtime.h>
 
@@ -106,6 +107,32 @@ __device__ __forceinline__ double warp_sum_d(double v) {
     return __shfl_sync(0xFFFFFFFFu, v, 0);
 }
 
+// Keep the same BF16 rounding, FP64 tree and single FP32 scale rounding
+// as scalar_gate_kernel. One block consumes a complete shared-expert row.
+__global__ void qwen4_shared_scale_tile_kernel(const float* __restrict__ x,
+        const uint16_t* __restrict__ weights,float* __restrict__ output) {
+    const int base=blockIdx.x*2048, t=threadIdx.x, lane=t%32, warp=t/32;
+    __shared__ double partial[8];
+    __shared__ float scale;
+    double sum=0;
+#pragma unroll
+    for(int j=0;j<8;++j) {
+        const int i=t+j*256;
+        const float v=f32_from_bf16(bf16_from_f32(x[base+i]));
+        sum+=double(v)*double(f32_from_bf16(weights[i]));
+    }
+    sum=warp_sum_d(sum);
+    if(lane==0) partial[warp]=sum;
+    __syncthreads();
+    if(warp==0) {
+        sum=warp_sum_d(lane<8?partial[lane]:0.0);
+        if(lane==0) scale=float(1.0/(1.0+exp(-sum)));
+    }
+    __syncthreads();
+#pragma unroll
+    for(int j=0;j<8;++j) output[base+t+j*256]*=scale;
+}
+
 __global__ void scalar_gate_kernel(const uint16_t* __restrict__ x_bf16, const uint16_t* __restrict__ w_bf16,
                                    float* __restrict__ out, int n_embd) {
     __shared__ double scratch[8];   // 8 warps: the launch is <<<1, 256>>>
@@ -154,6 +181,60 @@ __global__ void moe_combine_kernel(const float* __restrict__ parts, const float*
     y[j] = (float) acc;
 }
 
+constexpr int MAX_MOE_COMBINE_TOKENS=16;
+struct MoeCombineMultiBatch {
+    const float* parts;
+    strata::kernels::MoeCombineMultiRow rows[MAX_MOE_COMBINE_TOKENS];
+    int n_embd,k,T;
+};
+__global__ void moe_combine_multi_kernel(MoeCombineMultiBatch m) {
+    const int t=blockIdx.y;
+    if(t>=m.T) return;
+    const auto row=m.rows[t];
+    const int j=blockIdx.x*blockDim.x+threadIdx.x;
+    if(j>=m.n_embd) return;
+    double acc=0.0;
+    const float* p=m.parts+(size_t)t*m.k*m.n_embd+j;
+    for(int e=0;e<m.k;++e) acc+=(double)row.weights[e]*(double)p[(size_t)e*m.n_embd];
+    if(row.shared) acc+=(double)row.shared[j];
+    row.output[j]=(float)acc;
+}
+
+struct Qwen4FusedFfnBatch {
+    const float* parts;
+    Qwen4FusedFfnRow rows[kQwen4FusedFfnRows];
+};
+
+template<bool Split>
+__device__ void qwen4_fused_ffn_row(const float* parts,const float* gpu_parts,unsigned gpu_mask,
+                                  const Qwen4FusedFfnRow& row) {
+    constexpr int width=2048, experts=8, streams=4;
+    const int d=blockIdx.x*blockDim.x+threadIdx.x;
+    __shared__ float scale[streams];
+    if(threadIdx.x<streams)
+        scale[threadIdx.x]=2.0f*(1.0f/(1.0f+expf(-row.inject[threadIdx.x]/streams)));
+    __syncthreads();
+    double sum=0.0;
+#pragma unroll
+    for(int e=0;e<experts;++e) {
+        const float value=Split && (gpu_mask & (1u<<e)) ? gpu_parts[e*width+d] : parts[e*width+d];
+        sum+=(double)row.weights[e]*(double)value;
+    }
+    const float output=(float)(sum+(double)row.shared[d]);
+#pragma unroll
+    for(int c=0;c<streams;++c) row.residual[c*width+d]+=output*scale[c];
+}
+
+__global__ void qwen4_fused_ffn_residual_kernel(Qwen4FusedFfnBatch args) {
+    const int t=blockIdx.y;
+    qwen4_fused_ffn_row<false>(args.parts+(size_t)t*8*2048,nullptr,0,args.rows[t]);
+}
+
+__global__ void qwen4_fused_decode_ffn_kernel(const float* cpu_parts,const float* gpu_parts,
+                                            unsigned gpu_mask,Qwen4FusedFfnRow row) {
+    qwen4_fused_ffn_row<true>(cpu_parts,gpu_parts,gpu_mask,row);
+}
+
 }  // namespace
 
 void shared_expert_set_native_bf16(bool enabled) { native_bf16 = enabled; }
@@ -175,10 +256,77 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
     native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
     native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
-    const int n = (int) (n_ff * n_tok);
-    native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
+    shared_expert_activate(gate, up, (int) (n_ff * n_tok), stream);
     native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
     native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    shared_expert_scale(n_tok, x, x_bf16, gate_inp_bf16, g, out, n_embd, stream);
+}
+
+void shared_expert_activate(float* gate, const float* up, int count, void* stream) {
+    native_swiglu_kernel<<<(count + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t)stream>>>(
+        gate, up, gate, count);
+}
+
+namespace {
+__global__ void qwen4_swiglu_split_inplace_kernel(float* gate_up,int rows) {
+    constexpr int n_ff=512;
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=rows*n_ff) return;
+    const int k=i%n_ff;
+    float* row=gate_up+(i/n_ff)*2*n_ff;
+    const float gate=row[k],up=row[n_ff+k];
+    row[k]=gate/(1.0f+__expf(-gate))*up;
+}
+}
+
+void qwen4_swiglu_split_inplace(float* gate_up,int rows,void* stream) {
+    if(rows<=0) return;
+    qwen4_swiglu_split_inplace_kernel<<<rows*2,256,0,(cudaStream_t)stream>>>(gate_up,rows);
+    const auto status=cudaGetLastError();
+    if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+// MMQ stores its packed activation blocks by K block, then token.
+__global__ void qwen4_gather_mmq_activation_kernel(const uint4* source,uint4* output,const int32_t* ids,
+                                                   int source_rows,int rows,int vectors) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=rows*vectors) return;
+    const int row=i/vectors;
+    const int block=blockIdx.y;
+    output[block*rows*vectors+i]=source[(block*source_rows+ids[row])*vectors+i%vectors];
+}
+
+void qwen4_gather_mmq_activation(const void* source,void* output,const int32_t* ids,
+                                int source_rows,int rows,int blocks,int block_bytes,void* stream) {
+    if(block_bytes<1 || block_bytes%sizeof(uint4)!=0) throw std::invalid_argument("unaligned MMQ activation block");
+    const int vectors=block_bytes/sizeof(uint4);
+    const dim3 grid((rows*vectors+255)/256,blocks);
+    qwen4_gather_mmq_activation_kernel<<<grid,256,0,(cudaStream_t)stream>>>(
+        static_cast<const uint4*>(source),static_cast<uint4*>(output),ids,source_rows,rows,vectors);
+    const cudaError_t status=cudaGetLastError();
+    if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+bool qwen4_fuse_scalar_shared(int64_t n_embd,int64_t n_ff) {
+    static const bool enabled=[] {
+        const char* value=std::getenv("STRATA_QWEN4_SHARED_SCALE_DECODE");
+        return value && value[0]=='1' && !value[1];
+    }();
+    return enabled && !native_bf16 && n_embd==2048 && n_ff==512;
+}
+
+bool qwen4_shared_scale_tile(int rows,const float* x,const uint16_t* weights,float* out,void* stream) {
+    if(native_bf16 || rows<=0) return false;
+    qwen4_shared_scale_tile_kernel<<<rows,256,0,static_cast<cudaStream_t>(stream)>>>(x,weights,out);
+    const auto e=cudaGetLastError();
+    if(e!=cudaSuccess) throw std::runtime_error(std::string("Qwen4 shared gate: ")+cudaGetErrorString(e));
+    return true;
+}
+
+void shared_expert_scale(int n_tok, const float* x, const uint16_t* x_bf16,
+                         const uint16_t* gate_inp_bf16, float* g, float* out,
+                         int64_t n_embd, void* stream) {
+    cudaStream_t cs = (cudaStream_t)stream;
     static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     if (native_bf16 && batch && n_tok > 1) {   // one gemv for all rows (outputs identical), one sigmoid launch
         bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
@@ -305,13 +453,15 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     // native branch uses the pinned CUDA FP32 activation contract.
     // `<<<1, 256>>>`: one block, because the output is ONE scalar and a second block would only add a global
     // round trip.  256 threads is the reduction's width, not the problem's size.
+    const bool fused=x_f32 && !use_native && qwen4_fuse_scalar_shared(n_embd,n_ff) &&
+        qwen4_shared_scale_tile(1,x_f32,gate_inp_bf16,out,stream);
     if (use_native) {
         bf16_gemv_fp32_mmvf(x_f32, gate_inp_bf16, g, n_embd, 1, stream);
         native_scalar_sigmoid_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(g);
-    } else {
+    } else if(!fused) {
         scalar_gate_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(x_bf16, gate_inp_bf16, g, (int) n_embd);
     }
-    scale_kernel<<<g_embd, THREADS, 0, (cudaStream_t) stream>>>(out, g, (int) n_embd);
+    if(!fused) scale_kernel<<<g_embd, THREADS, 0, (cudaStream_t) stream>>>(out, g, (int) n_embd);
 
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
@@ -341,6 +491,45 @@ void moe_combine(const float* parts, const float* weights, const float* shared, 
             std::exit(1);
         }
     }
+}
+
+bool moe_combine_multi_supported(int64_t n_embd,int64_t k,int n_tok) noexcept {
+    return n_embd>0 && n_embd<=INT_MAX && k>0 && k<=64 && n_tok>=2 &&
+           n_tok<=MAX_MOE_COMBINE_TOKENS && !strata::kernels::native_moe_combine_enabled();
+}
+
+void qwen4_fused_ffn_residual(const float* parts,const Qwen4FusedFfnRow* rows,int tokens,void* stream) {
+    if(!parts || !rows || !stream || tokens<1 || tokens>kQwen4FusedFfnRows)
+        throw std::invalid_argument("invalid fused Qwen4 FFN tile");
+    Qwen4FusedFfnBatch args{};
+    args.parts=parts;
+    for(int t=0;t<tokens;++t) args.rows[t]=rows[t];
+    qwen4_fused_ffn_residual_kernel<<<dim3(8,tokens),256,0,(cudaStream_t)stream>>>(args);
+    const cudaError_t status=cudaGetLastError();
+    if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+void qwen4_fused_decode_ffn(const float* cpu_parts,const float* gpu_parts,unsigned gpu_mask,
+                           const Qwen4FusedFfnRow& row,void* stream) {
+    qwen4_fused_decode_ffn_kernel<<<8,256,0,(cudaStream_t)stream>>>(cpu_parts,gpu_parts,gpu_mask,row);
+    const cudaError_t status=cudaGetLastError();
+    if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+void moe_combine_multi(const float* parts,const MoeCombineMultiRow* rows,int64_t n_embd,int64_t k,int n_tok,void* stream) {
+    if(!moe_combine_multi_supported(n_embd,k,n_tok) || !parts || !rows || !stream)
+        throw std::invalid_argument("moe_combine_multi: unsupported geometry, numeric mode, or null argument");
+    MoeCombineMultiBatch m{};
+    m.parts=parts; m.n_embd=(int)n_embd; m.k=(int)k; m.T=n_tok;
+    for(int t=0;t<n_tok;++t) {
+        if(!rows[t].weights || !rows[t].output)
+            throw std::invalid_argument("moe_combine_multi: incomplete row arguments");
+        m.rows[t]=rows[t];
+    }
+    const unsigned blocks=(unsigned)((n_embd+THREADS-1)/THREADS);
+    moe_combine_multi_kernel<<<dim3(blocks,(unsigned)n_tok),THREADS,0,(cudaStream_t)stream>>>(m);
+    const cudaError_t e=cudaGetLastError();
+    if(e!=cudaSuccess) throw std::runtime_error(std::string("moe_combine_multi launch: ")+cudaGetErrorString(e));
 }
 
 }  // namespace strata::kernels

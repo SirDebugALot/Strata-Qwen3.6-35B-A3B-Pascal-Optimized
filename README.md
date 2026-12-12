@@ -1,10 +1,47 @@
-# Strata Qwen3.6 35B-A3B — Pascal Optimized
+# Strata Pascal Optimized — Qwen4 and Qwen3.6 35B-A3B
 
-An experimental source fork of Strata's Qwen3.6 engine, tuned for the **NVIDIA GeForce GTX 1050 Ti Mobile 4 GB** (`sm61`). It runs the 35B-A3B MoE model with CPU/GPU expert execution, an adaptive GPU expert cache, MTP drafting, and a long-prompt layer-major prefill path.
+This Strata source fork runs Qwen4 and Qwen3.6 35B-A3B on the **NVIDIA GeForce GTX 1050 Ti Mobile (4 GB, `sm61`)**. The native Qwen4 engine batches prefill and uses an adaptive GPU expert cache alongside AVX2 CPU expert execution. Qwen3.6 retains its own optimized profile and benchmark below.
 
-This repository contains source code and reproducible Windows build/run scripts. It does **not** commit the model, binaries, DLLs, benchmark logs, or release archives. Tagged builds are compiled by GitHub Actions and attached separately on the [Releases page](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases).
+## Qwen4 results on a 4 GB GTX 1050 Ti Mobile
 
-## Performance on the GTX 1050 Ti Mobile
+Both engines received identical input token IDs for a synthetic English news article and a Python coding task, using two shards of **Unsloth Qwen4-35B-A3B `UD-IQ2_XXS`** at revision `93903a4`. Results are in tokens per second.
+
+| Context | Task | Strata prefill | llama.cpp prefill | Strata decode | llama.cpp decode |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4K | News summary | **157.61** | 76.09 | **11.39** | 9.62 |
+| 4K | Python coding | **167.14** | 77.01 | **12.51** | 9.75 |
+| 8K | News summary | **166.26** | 108.26 | **11.91** | 7.87 |
+| 8K | Python coding | **163.25** | 108.04 | **12.42** | 7.56 |
+| 16K | News summary | **162.81** | 77.49 | **11.76** | 6.19 |
+| 16K | Python coding | **164.48** | 77.02 | **12.55** | 6.19 |
+
+The comparison used one first request per engine, task and context, with a 256-token output cap. Strata used its native Pascal preset and llama.cpp used the official b13171 Windows CUDA 12.4 build. See exact input sizes, first-token latency, settings and the follow-up coding checks in the [full Qwen4 benchmark](docs/qwen4-pascal-benchmark.md).
+
+## Build and run Qwen4 on Windows
+
+Download both Unsloth GGUF shards from the benchmark revision and keep them in the same directory. Together they use 23.40 GB of disk space. The 4 GB figure refers to GPU memory. The benchmark machine has 48 GB of system RAM.
+
+- [`Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/93903a4ac761af2b3f55e5f42e42a5264031f542/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf)
+- [`Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/93903a4ac761af2b3f55e5f42e42a5264031f542/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf)
+
+The [Qwen4 benchmark](docs/qwen4-pascal-benchmark.md) lists the verified SHA-256 for each shard. Use the revision links above to reproduce the test. Unsloth updated shard 1 on its main branch after the benchmark copy was downloaded.
+
+Use Windows 10 or 11, an AVX2-capable CPU and Python 3.10 or newer. Open the Visual Studio 2022 x64 Native Tools Command Prompt with CUDA Toolkit 12.9, Git, CMake and Ninja on `PATH` and run these commands from the repository root.
+
+```bat
+BUILD-PASCAL-SM61.bat --unified
+py -3 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+RUN-QWEN4-PASCAL.bat "D:\models\Qwen4-35B-A3B\UD-IQ2_XXS"
+```
+
+The launcher uses the [measured 16K preset](presets/qwen4-pascal-iq2-xxs.json) and opens [local chat](http://127.0.0.1:8005/). Press Ctrl+C to stop the server. For another CUDA toolkit location, pass `--cuda-bin "D:\CUDA\v12.9\bin"`. For benchmark reproduction, the [launcher](tools/run_qwen4_pascal.py) can also export a populated config with `--write-config`.
+
+## Qwen3.6 benchmark and setup
+
+The original Qwen3.6 benchmark, model download and launcher instructions follow. The [existing tagged Windows releases](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases) package the Qwen3.6 target.
+
+### Qwen3.6 performance on the GTX 1050 Ti Mobile
 
 Same machine, model, prompt token IDs, 25,088-token effective context, single stream, greedy sampling, and 1,000 generated tokens:
 
@@ -23,7 +60,7 @@ Test system: Intel Core i7-8750H, 48 GB RAM, Windows 11, NVIDIA driver 577.00. T
 
 The untouched original commit does not build for `sm61` or import all expert tensor types in this GGUF. Its measured row therefore uses the smallest required Pascal/import compatibility changes while retaining the original inference path. These are throughput measurements, not model-quality scores; the fixed-length document answers exposed factual or structural review flags across the tested engines.
 
-## Model
+### Qwen3.6 model
 
 Download the exact tested model from Hugging Face:
 
@@ -33,7 +70,7 @@ Download the exact tested model from Hugging Face:
 
 The file is about 14.1 GB. Git LFS is not required for this source repository because the GGUF is not included.
 
-## Windows build for Pascal `sm61`
+### Qwen3.6 Windows build for Pascal `sm61`
 
 Requirements:
 
@@ -57,7 +94,7 @@ build-sm61\strata-qwen35moe.exe
 
 No prebuilt executable is committed.
 
-## Prebuilt Windows release
+### Qwen3.6 prebuilt Windows release
 
 The `Windows Pascal release` GitHub Actions workflow builds the same `sm61` target with CUDA Toolkit 12.9. A pushed `v*` tag creates a GitHub Release containing a ZIP and its SHA-256 checksum. The ZIP contains the engine, required cuBLAS and Visual C++ runtime DLLs, the optimized launcher, and the web/API server. It does not contain the GGUF model.
 
@@ -69,7 +106,7 @@ START-OPTIMIZED-PASCAL.bat "D:\models\Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf"
 
 See [BINARY-RELEASE.md](BINARY-RELEASE.md) for requirements and complete instructions.
 
-## Run the optimized profile
+### Run the optimized Qwen3.6 profile
 
 Create the Python environment once:
 
@@ -94,6 +131,61 @@ START-OPTIMIZED-PASCAL.bat MODEL.gguf --tokenizer D:\path\to\tokenizer
 ```
 
 The tested profile assumes one inference stream and a 4 GB Pascal GPU. Display workloads also consume VRAM; start the server after connecting the monitors you intend to use.
+
+## Unified native engine in development
+
+Active development uses the single `engines/strata` CMake target, producing one native
+`strata-engine.exe`. It detects Qwen4, `qwen35moe` and `gemma4` from GGUF metadata. The Qwen3.6 and Gemma paths
+use actual common CPU scheduling, CUDA lanes, expert residency planning and uploads,
+workspace ownership, prompt/decode control and speculative-round execution. Model hooks
+retain architecture-specific tensor math. It does not launch separate model executables.
+
+This integration remains in progress: architecture memory-loan hooks and layer scheduling
+still need consolidation, and numerical/throughput validation is continuing. The existing
+Qwen and Gemma standalone targets remain compatibility references. The publication
+benchmark above describes the earlier optimized Qwen3.6 target. The Qwen4 benchmark
+uses the unified native engine.
+
+The Gemma hooks accept the Unsloth IQ2_M recipe (native IQ2_XXS/IQ2_S and IQ4_NL tensors),
+IQ4_NL and other supported mixed quantizations without expanding routed experts to Q6.
+The Pascal preset loans prompt-only MMQ/workspace memory to the decode cache and enables
+lossless CPU prepacking and repeated-expert GPU weight reuse. Native `--logit-probe` can
+compare scalar and window logits with forced tokens and frozen, fixed-size caching.
+
+Gemma's CPU scheduling experiments keep `--threads` as the total expert-compute
+participant count. The default `STRATA_GEMMA4_CPU_CALLER=1` uses five background
+workers plus the caller for `--threads 6`. Setting it to `0` uses six background
+workers. This switch alone leaves GPU submission as a worker-queue task.
+With dedicated workers, `STRATA_GEMMA4_CPU_SUBMIT_HOST=1` instead submits GPU work
+on the caller while the common executor computes CPU experts asynchronously.
+The submission default is `0`; invalid values or host submission with caller
+participation fail explicitly. Both callbacks finish before activation buffers
+can be reused, even if submission fails. These controls are experimental and
+require balanced performance and numerical comparison before promotion.
+
+`STRATA_GEMMA4_CPU_ORCHESTRATION=1` is a separate opt-in experiment requiring
+caller=1 and submit-host=0. A common runtime orchestration worker executes CPU
+activation preparation and the complete expert pipeline while the application
+thread submits GPU work immediately after routing. With `--threads 6`, five
+compute workers plus that orchestration worker remain six compute participants.
+Both branches are joined before buffers can be reused or an error can escape.
+Host routing still waits for its GPU event; this does not claim GPU dispatch
+before the router copy. The default is 0 pending balanced measurements.
+
+See [source provenance](SOURCE-PROVENANCE.md) for the shared-core implementation and
+credits, and [the Gemma model guide](engines/gemma4/README.md) for GGUF/MTP links and
+model-specific controls. Gemma development measurements are separate from the Qwen
+publication benchmark above.
+
+For a 25K context ceiling when most requests stay near 6K, Gemma's elastic global-KV mode
+reserves stable virtual addresses for all 25K rows but initially backs only 6,144 rows
+with VRAM, then maps 2,048-row chunks before a longer request needs them. The full-attention
+KV remains resident on the GPU, so this does not add per-token host-KV traffic. On the
+development GTX 1050 Ti Mobile, a balanced 1,024-prompt/256-output comparison measured
+207.80/14.21 prefill/decode t/s for elastic 25K versus 206.20/13.87 t/s for fixed 6K; the
+small differences are treated as performance parity. A 7,168-token grow/no-grow control
+produced the same eight greedy output IDs. The current implementation grows monotonically
+until the process restarts.
 
 ## How the optimization works
 

@@ -32,10 +32,12 @@
 #include <stdexcept>
 #include <algorithm>
 
-#include "strata/artifact/gguf_split.hpp"
+#include "gguf_split.hpp"
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX   // windows.h's min/max macros would break std::min/std::max in every file that includes this one
 #endif
@@ -96,6 +98,8 @@ inline const char* ggml_type_name(uint32_t t) {
         return "IQ2_S";
     case 23:
         return "IQ4_XS";
+    case 24:
+        return "I8";
     case 30:
         return "BF16";
     case 34:
@@ -187,6 +191,14 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 20:
         elems = 32;
         bytes = 18;
+        return true;
+    case 19: // IQ1_S
+        elems = 256;
+        bytes = 50;
+        return true;
+    case 24: // I8, including the optional FP8 PLE table's raw storage
+        elems = 1;
+        bytes = 1;
         return true;
     case 21:   // IQ3_S
         elems = 256;
@@ -349,6 +361,24 @@ public:
     uint64_t alignment() const { return alignment_; }
     const std::string& path() const { return path_; }
 
+    // Arrays in metadata() retain only their first 64 entries. Scan the mapped
+    // vocabulary when exact token IDs are requested, without retaining every
+    // MetaValue or mistaking the sampled metadata for a complete vocabulary.
+    std::vector<int32_t> token_ids(const std::vector<std::string>& names) const {
+        std::vector<int32_t> result(names.size(), -1);
+        const auto* tokens = get("tokenizer.ggml.tokens");
+        if (!tokens || tokens->type != MetaType::ARRAY || tokens->elem != MetaType::STRING ||
+            token_vocab_offset_ >= size_) return result;
+        Cursor c(base_ + token_vocab_offset_, (size_t)(size_ - token_vocab_offset_));
+        if ((MetaType)c.read<uint32_t>() != MetaType::STRING) return result;
+        const uint64_t count = c.read<uint64_t>();
+        for (uint64_t i = 0; i < count; ++i) {
+            const std::string token = c.str();
+            for (size_t j = 0; j < names.size(); ++j) if (token == names[j]) result[j] = (int32_t)i;
+        }
+        return result;
+    }
+
     const TensorInfo* find(const std::string& name) const {
         for (const auto& t : tensors_)
             if (t.name == name) return &t;
@@ -425,6 +455,7 @@ private:
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string key = c.str();
             MetaType t = (MetaType)c.read<uint32_t>();
+            if (key == "tokenizer.ggml.tokens" && t == MetaType::ARRAY) token_vocab_offset_ = c.pos();
             meta_.emplace(std::move(key), read_value(c, t));
         }
         tensors_.reserve((size_t)n_tensors);
@@ -455,6 +486,7 @@ private:
     std::string path_;
     const uint8_t* base_ = nullptr;
     uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
+    uint64_t token_vocab_offset_ = UINT64_MAX;
     uint32_t version_ = 0;
 #ifdef _WIN32
     void* file_ = nullptr;

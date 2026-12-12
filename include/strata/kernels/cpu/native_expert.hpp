@@ -46,4 +46,21 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1);
 
+// Direct mapped GGUF roles, each pointing to one expert. The format and row
+// geometry are the same as native_fmt; no combined expert blob is required.
+// These scalar-token baseline hooks use ggml's vec_dot and allow the worker
+// pool to partition rows without copying the 18 GiB model expert set.
+void native_gu_rows_mapped(const NativeFmt& f, const uint8_t* gate, const uint8_t* up,
+                           const void* act, float* ff, int r0, int r1);
+void native_down_rows_mapped(const NativeFmt& f, const uint8_t* down, const void* hq,
+                             float* out, int r0, int r1);
+
+/// Mapped multi-token variants used when a prompt tile routes several rows to the same expert. These preserve
+/// ggml-cpu's per-row dot arithmetic while keeping a routed expert's rows together in the worker's cache.
+void native_gu_rows_mapped_multi(const NativeFmt& f, const uint8_t* gate, const uint8_t* up,
+                                 const void* const* act, int nt, float* const* ff,
+                                 int r0, int r1);
+void native_down_rows_mapped_multi(const NativeFmt& f, const uint8_t* down, const void* const* hq,
+                                   int nt, float* const* out, int r0, int r1);
+
 }  // namespace strata::kernels::cpu

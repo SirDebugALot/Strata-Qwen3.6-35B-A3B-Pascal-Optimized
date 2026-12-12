@@ -178,8 +178,8 @@ uint64_t CpuMoe::iq3_down_cache_rows() const {
 }
 
 void CpuMoe::start(int n_threads, int n_layer, const std::vector<ExpertLayerDesc>& layers, Mailbox* mb, Result* res,
-                   bool pin_threads) {
-    SQ_CHECK(threads_.empty(), "CPU worker pool must be stopped before start");
+                   bool pin_threads, strata::runtime::RuntimeContext* runtime) {
+    SQ_CHECK(!executor_, "CPU worker pool must be stopped before start");
     n_threads_ = n_threads;
     n_layer_ = n_layer;
     worker_spins_ = 200000;
@@ -246,109 +246,53 @@ void CpuMoe::start(int n_threads, int n_layer, const std::vector<ExpertLayerDesc
         SQ_CHECK(candidate->build(layers_, n_threads, error), "STRATA_CPU_IQ3_NIBBLE initialization failed: %s", error.c_str());
         iq3_down_cache_ = std::move(candidate);
     }
-    quit_ = false;
-    const uint32_t gen0 = job_gen_.load();
+    timed_out_ = false;
     try {
-        for (int t = 0; t < n_threads; ++t) {
-            threads_.emplace_back([this, t, gen0] { worker(t, gen0); });
-            if (pin_threads) {
+        const strata::runtime::CpuConfiguration config{n_threads, false, worker_spins_, notify_completion_};
+        executor_ = strata::runtime::acquire_cpu_executor(runtime, config,
+            [pin_threads](int t) {
+                if (!pin_threads) return;
                 const int ncpu = (int)std::thread::hardware_concurrency();
-                // SMT siblings are adjacent logical processors on Windows (and on most Linux systems with this
-                // numbering, cores first is the other common one; pinning is only a hint there): one worker per core.
                 const int cpu = ncpu >= 2 ? (2 * t) % ncpu + (2 * t / ncpu) % 2 : 0;
 #ifdef _WIN32
-                if (cpu < 64) SetThreadAffinityMask(threads_.back().native_handle(), 1ull << cpu);
-                SetThreadPriority(threads_.back().native_handle(), THREAD_PRIORITY_ABOVE_NORMAL);
+                if (cpu < 64) SetThreadAffinityMask(GetCurrentThread(), 1ull << cpu);
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #else
                 cpu_set_t set;
                 CPU_ZERO(&set);
                 CPU_SET(cpu, &set);
-                pthread_setaffinity_np(threads_.back().native_handle(), sizeof(set), &set);
+                pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
 #endif
-            }
-        }
+            });
     } catch (const std::exception& exception) {
-        stop(); // Join any partially created group before releasing its immutable derived weights.
+        stop();
         die("CPU worker startup failed: %s", exception.what());
     }
 }
 
 void CpuMoe::stop() {
-    if (threads_.empty()) { iq3_down_cache_.reset(); phase_workers_.reset(); return; }
-    quit_ = true;
-    job_gen_.fetch_add(1);
-    job_gen_.notify_all();
-    for (auto& t : threads_) t.join();
-    threads_.clear();
-    // Normal stop is between drained jobs. Worker join also makes partial-startup cleanup safe; never
-    // manufacture a sample from an abandoned job whose end_layer was not called.
+    // An interrupted mapped-mailbox job must leave its wait before worker join.
+    timed_out_.store(true, std::memory_order_relaxed);
+    strata::runtime::release_cpu_executor(executor_);
     if (phase_enabled_ && !phase_logged_ && phase_profile_.sampled_jobs) phase_log(true);
     phase_workers_.reset();
     iq3_down_cache_.reset();
 }
 
 void CpuMoe::dispatch(std::function<void(int)> job) {
-    job_ = std::move(job);
-    job_left_.store(n_threads_, std::memory_order_relaxed);
-    job_gen_.fetch_add(1, std::memory_order_release);
-    job_gen_.notify_all();
+    SQ_CHECK(executor_ != nullptr, "CPU worker pool is not ready");
+    executor_->begin_broadcast(std::move(job));
 }
 
 void CpuMoe::wait_job(bool prompt) {
-    const int budget = prompt ? prompt_completion_spins_ : completion_spins_;
-    if (budget >= 0) {
-        int spins = 0;
-        for (int left; (left = job_left_.load(std::memory_order_acquire)) > 0;) {
-            if (spins < budget) {
-                ++spins;
-                _mm_pause();
-            } else {
-                // wait compares again before sleeping: a worker finishing between the load and wait cannot
-                // lose the final notification. Intermediate decrements need no wake; only zero completes a
-                // job. The sole host scheduler cannot dispatch a new job while it is blocked here (no ABA).
-                job_left_.wait(left, std::memory_order_acquire);
-            }
-        }
-        return;
-    }
-    int spins = 0;
-    while (job_left_.load(std::memory_order_acquire) > 0) {
-        if (++spins < 1 << 16) _mm_pause();
-        else std::this_thread::yield();
-    }
+    if (executor_) executor_->finish(prompt ? prompt_completion_spins_ : completion_spins_);
 }
 
 void CpuMoe::parallel_for_workers(std::function<void(int)> job) {
-    SQ_CHECK(n_threads_ > 0 && !threads_.empty() && (bool)job, "CPU worker pool is not ready");
-    wait_job();  // Never overwrite a callback while an earlier MoE job still owns it.
+    SQ_CHECK(n_threads_ > 0 && executor_ && (bool)job, "CPU worker pool is not ready");
+    wait_job();
     dispatch(std::move(job));
     wait_job();
-}
-
-void CpuMoe::worker(int tid, uint32_t seen) {
-    for (;;) {
-        // Spin briefly (decode steps arrive back to back), then sleep on the generation counter.
-        // The cached budget is immutable while workers run. A zero budget waits immediately; wait(seen)
-        // checks the generation value again, so dispatch between this load and wait cannot lose a wake-up.
-        uint32_t g;
-        int spins = 0;
-        while ((g = job_gen_.load(std::memory_order_acquire)) == seen) {
-            if (spins < worker_spins_) {
-                ++spins; // bounded by at most one million; never increases once the worker starts waiting
-                _mm_pause();
-            } else {
-                job_gen_.wait(seen, std::memory_order_acquire);
-            }
-        }
-        seen = g;
-        if (quit_) return;
-        job_(tid);
-        // The release sequence publishes every callback's writes to the host's acquire load/wait. Notify
-        // only on the final decrement, after the callback returned, if either immutable wait mode may
-        // sleep. stop() joins workers before those settings or the atomic object can be destroyed.
-        if (job_left_.fetch_sub(1, std::memory_order_acq_rel) == 1 && notify_completion_)
-            job_left_.notify_all();
-    }
 }
 
 void CpuMoe::reset_sync() {

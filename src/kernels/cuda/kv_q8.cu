@@ -26,17 +26,18 @@ void validate(const QsaShapes& s, const char* what) {
     }
 }
 
-// One block = one 64-value group of one KV head of K (blockIdx.z = 0) or V (1); 64 threads, one value each.
+// One block = one 64-value group of one KV head, one token and one side (K or V).
 __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
                                     uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                     const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
-                                    int head_dim, int page_size, KvHostPools host) {
-    const long long pos = (long long) __ldg(step + kStepPos);
+                                    int head_dim, int page_size, KvHostPools host, long long first_pos) {
+    const int token=blockIdx.z/2;
+    const long long pos=step?(long long)__ldg(step+kStepPos):first_pos+token;
     const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
-    const bool is_v = blockIdx.z == 1;
+    const bool is_v = (blockIdx.z & 1) != 0;
     const int groups = head_dim / KV_Q8_GROUP;
-    const float x = (is_v ? vcur : kcur)[h * head_dim + g * KV_Q8_GROUP + t];
+    const float x = (is_v ? vcur : kcur)[(token*kv_heads+h)*head_dim+g*KV_Q8_GROUP+t];
     // max |x| over the 64 values: two warps, then combine through shared memory in a fixed order
     float a = fabsf(x);
     for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
@@ -107,8 +108,19 @@ void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), 2);
     kv_append_q8_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{});
+        (int) s.page_size, host ? *host : KvHostPools{}, 0);
     check("kv_append_q8 launch");
+}
+
+void kv_append_q8_batch(int8_t* k_q,int8_t* v_q,uint16_t* k_scale,uint16_t* v_scale,const int32_t* page_table,
+                        int64_t pos,const float* keys,const float* values,int tokens,const QsaShapes& s,void* stream) {
+    validate(s,"kv_append_q8_batch");
+    if(tokens<=0) return;
+    const dim3 grid((unsigned)s.n_head_kv,(unsigned)(s.head_dim/KV_Q8_GROUP),2u*tokens);
+    kv_append_q8_kernel<<<grid,KV_Q8_GROUP,0,(cudaStream_t)stream>>>(
+        k_q,v_q,k_scale,v_scale,page_table,nullptr,keys,values,(int)s.n_head_kv,(int)s.head_dim,
+        (int)s.page_size,KvHostPools{},pos);
+    check("kv_append_q8_batch launch");
 }
 
 void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_scale, const uint16_t* v_scale,

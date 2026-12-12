@@ -24,6 +24,10 @@
 
 namespace strata::kernels {
 
+/// Pack the normalized token embedding and four-stream residual into Qwen4's nextn input.
+void qwen4_mtp_pack_input(const float* embedding,const float* enorm,const float* residual,
+                          const float* hnorm,float* packed,void* stream);
+
 /// Select the activation precision for subsequent gr_read launches (default: false/BF16).
 /// Configure before creating/capturing a session, and do not mutate concurrently with gr_read.
 /// A captured graph retains the kernel variants chosen at capture; changing this flag cannot alter it.
@@ -37,6 +41,8 @@ void gr_set_fp32_activations(bool enabled);
 /// Layer reads use fused HC pre; the final mixer (null w_inject) retains its unfused graph order.
 /// Subsequent gr_write calls select pinned sigmoid/scatter arithmetic under the same setting.
 void gr_set_native_mmvf(bool enabled);
+/// Selects 4, 8, or 16 rows for the opt-in native-MMVF prefill weight reuse kernel.
+void gr_set_native_mmvf_multi_rows(int rows);
 
 /// Geometry of the hyper-connection.  The real model: n_embd = 2560, hc = 4, hc_lr = 320.
 struct GrShapes {
@@ -70,6 +76,50 @@ struct GrWorkspace {
     /// first call instead of silent corruption - which is what a mis-ordered region table used to produce.
     size_t bytes = 0;
 };
+
+/// One row's inputs/workspace/output for layer-major GR reads. The batch path
+/// accepts up to eight rows that share the same projection weights.
+struct GrReadMultiArgs {
+    const float* R = nullptr;
+    GrWorkspace ws{};
+    float* mixed = nullptr;
+    float* inject = nullptr;
+};
+
+/// Maximum token rows processed together by the geometry-matched GR read kernel.
+constexpr int kGrReadMultiMaxTokens = 16;
+
+constexpr int kGrDenseRows = 128;
+void gr_seed_residual_rows(const float* embeddings, float* const* residuals, int rows, void* stream);
+constexpr int kGrDenseMaxRows = 512;
+constexpr int kGrDenseWidth = 8192;
+constexpr int kGrDenseRank = 256;
+constexpr int kGrDenseStreams = 4;
+constexpr size_t gr_dense_floats(int rows) {
+    return kGrDenseWidth * (kGrDenseRank + kGrDenseStreams) +
+        size_t(rows) * (2 * kGrDenseWidth + 2 * kGrDenseRank + kGrDenseStreams);
+}
+struct GrDensePrefill {
+    float* scratch = nullptr;
+    void* context = nullptr;
+    void (*gemm)(void*, const float*, const float*, float*, int, int, int) = nullptr;
+    void* packed_context = nullptr;
+    bool (*packed_up)(void*, const void*, const float*, float*, int, void*) = nullptr;
+    bool (*packed_down)(void*, const void*, const float*, float*, int, void*) = nullptr;
+    bool split_injection=false;
+    int rows = kGrDenseRows;
+    float* expanded_up = nullptr;
+    mutable const uint16_t* prepared_down = nullptr;
+    mutable bool expanded_down_valid=false;
+    mutable const uint16_t* prepared_up = nullptr;
+    mutable const uint16_t* prepared_inject = nullptr;
+};
+void gr_read_dense_prefill(const GrReadMultiArgs*, int tokens, const float* norm, const uint16_t* down,
+                           const uint16_t* up, const uint16_t* inject, const GrDensePrefill&, void* stream,
+                           float* contiguous_mixed = nullptr, const void* q4k_up = nullptr,
+                           const void* q8_down = nullptr);
+void gr_route_dense_prefill(const float* input, const uint16_t* weight, float* logits, int tokens,
+                            int width, int experts, const GrDensePrefill&, void* stream);
 
 /// Carves `base` (which must be DEVICE memory, or null to size only) into `out` and returns the bytes needed.
 /// 16-byte aligned between regions.
@@ -109,7 +159,14 @@ inline size_t gr_workspace_bytes(const GrShapes& s) { GrWorkspace w; return gr_w
 /// warp-per-row mapping makes them unnecessary.
 void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const uint16_t* w_up,
              const uint16_t* w_inject, float eps, const GrShapes& s, const GrWorkspace& ws, float* mixed,
-             float* inject, void* stream);
+             float* inject, void* stream, const void* packed_q4_up=nullptr,const void* packed_q8_down=nullptr);
+
+/// Batched equivalent of gr_read for up to kGrReadMultiMaxTokens rows sharing the weights.
+/// Uses the selected scalar arithmetic contract. The native-MMVF variant groups BF16-weight projections across
+/// rows while preserving each row's scalar FMA and reduction order.
+bool gr_read_multi_supported(const GrShapes& s, int n_tok) noexcept;
+void gr_read_multi(const GrReadMultiArgs* a, int n_tok, const float* w_norm, const uint16_t* w_down,
+                  const uint16_t* w_up, const uint16_t* w_inject, float eps, const GrShapes& s, void* stream);
 
 /// `build_hc_combine`.  `R_out[i] = R[i] + block_out[d] * w[c]` with `w[c] = 2*sigmoid(inject[c]/hc)`.
 ///
@@ -118,5 +175,16 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
 /// identically; only the weight is per-stream.
 void gr_write(const float* R, const float* block_out, const float* inject, const GrShapes& s, float* R_out,
               void* stream);
+
+/// Batched independent GR writes used by layer-major prefill. Each row retains the scalar kernel's
+/// per-element sigmoid and residual arithmetic; the batch only shares the launch geometry.
+struct GrWriteMultiArgs {
+    const float* R = nullptr;
+    const float* block_out = nullptr;
+    const float* inject = nullptr;
+    float* out = nullptr;
+};
+bool gr_write_multi_supported(const GrShapes& s, int n_tok) noexcept;
+void gr_write_multi(const GrWriteMultiArgs* a, int n_tok, const GrShapes& s, void* stream);
 
 }  // namespace strata::kernels

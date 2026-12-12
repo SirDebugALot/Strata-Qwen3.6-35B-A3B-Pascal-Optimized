@@ -38,6 +38,7 @@ import threading
 import time
 import urllib.request
 import uuid
+import jinja2
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator, Protocol
@@ -46,7 +47,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve.frontend import (ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
+from serve.frontend import (ChatTemplate, Event, OutputParser, GemmaOutputParser, anthropic_to_messages,  # noqa: E402
                             images_of, openai_to_messages)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.winjob import contain  # noqa: E402
@@ -167,10 +168,10 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None):
         self.spawn = (exe, list(args), cwd, log, env)   # to start it again after it died (issue #27)
-        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
-        self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
+        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack", "--model", "-m")}
+        self.model_path = paths.get("--model") or paths.get("-m") or paths.get("--native") or paths.get("--pack", "pack/full")
         self.log_path = log
-        self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
+        self.log = open(log, "a", encoding="utf-8") if log else None  # no log: keep native errors visible
         loading = threading.Event()                     # set once READY: the narrator below stops
         if log:
             threading.Thread(target=narrate_start, args=(log, os.path.getsize(log), args, loading),
@@ -412,6 +413,10 @@ class StrataEngine:
             self.proc.wait(timeout=10)
         except Exception:
             self.proc.kill()
+            self.proc.wait(timeout=10)
+        finally:
+            if self.log is not None:
+                self.log.close()
 
 
 class Vision:
@@ -572,6 +577,39 @@ def child_env(cfg: dict) -> dict:
     return env
 
 
+def load_frontend(cfg: dict, directory: Path, required: bool = True):
+    """Load model text metadata; all inference still belongs to StrataEngine.
+
+    Unified native presets can read tokenizer/template directly from the same
+    GGUF passed to strata-engine. Existing exported tokenizer packs still work.
+    """
+    if cfg.get("tokenizer_gguf"):
+        import strata_tokenizer as ST
+        from gguf_reader import GGUFFile
+        gguf = cfg["tokenizer_gguf"]
+        if gguf is True:
+            args = cfg.get("args", [])
+            paths = {k:v for k,v in zip(args,args[1:]) if k in ("--model", "-m")}
+            gguf = paths.get("--model") or paths.get("-m")
+            if not gguf:
+                raise ValueError("tokenizer_gguf=true needs the native --model argument")
+        path = Path(gguf)
+        tok = ST.Tokenizer.from_gguf(path)
+        template = GGUFFile(path).metadata.get("tokenizer.chat_template")
+        if not isinstance(template, str) or not template:
+            raise ValueError(f"the GGUF has no chat template: {path}")
+        return tok, ChatTemplate(source=template)
+    if (directory / "vocab.json").exists():
+        import strata_tokenizer as ST
+        tok = ST.Tokenizer.from_dir(directory)
+    elif required:
+        raise ValueError(f"the model's tokenizer is missing ({directory / 'vocab.json'}); run setup again")
+    else:
+        tok = ByteTokenizer()
+    template = directory / "chat_template.jinja"
+    return tok, ChatTemplate(template if template.exists() else ROOT / "serve/chat_template.jinja")
+
+
 class ByteTokenizer:
     """Tiny stand-in tokenizer for tests without the pack: one id per UTF-8 byte, specials as ids >= 256."""
     SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
@@ -632,6 +670,8 @@ class Service:
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
+        self.gemma_channels = getattr(tokenizer, "pre", "") == "gemma4"
+        self.reasoning_wrap_up = "\n<channel|>" if self.gemma_channels else REASONING_WRAP_UP
         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
         self.shared_path = None                       # where they are kept between starts (next to the config)
         self.fifo = threading.Lock()
@@ -656,8 +696,23 @@ class Service:
         self.before_load = None
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.effort_budgets = {}                         # Strata-Qwen36: reasoning levels as thinking budgets
-        self.stop_ids = set(tokenizer.encode(IM_END, parse_special=True) +
-                            tokenizer.encode("<|endoftext|>", parse_special=True))
+        # ChatML models have a one-token <|im_end|>. Gemma 4 does not; use the
+        # end-token ids carried by its GGUF instead of treating an ordinary
+        # byte-piece from that spelling as a stop token.
+        im_end = tokenizer.encode(IM_END, parse_special=True)
+        if len(im_end) == 1:
+            self.stop_ids = set(im_end + tokenizer.encode("<|endoftext|>", parse_special=True))
+        else:
+            special = getattr(tokenizer, "special_ids", None) or {}
+            self.stop_ids = {special[k] for k in ("tokenizer.ggml.eos_token_id",
+                                                  "tokenizer.ggml.eot_token_id",
+                                                  "tokenizer.ggml.eom_token_id") if k in special}
+        # Some chat templates, including Gemma 4's, refer to these names
+        # directly. ChatML templates ignore the extra keyword arguments.
+        special = getattr(tokenizer, "special_ids", None) or {}
+        self.template_tokens = {name: tokenizer.decode([special[key]]) for name, key in (
+            ("bos_token", "tokenizer.ggml.bos_token_id"),
+            ("eos_token", "tokenizer.ggml.eos_token_id")) if key in special}
 
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
@@ -933,7 +988,13 @@ class Service:
     def prepare(self, messages, tools, kwargs, max_new=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context."""
-        prompt = self.template.render(messages, tools=tools, **kwargs)
+        kwargs = dict(kwargs)
+        if self.gemma_channels:
+            if tools:
+                raise ValueError("Gemma native text serving does not yet support tool-call parsing")
+            if kwargs.get("reasoning_effort") and "enable_thinking" not in kwargs:
+                kwargs["enable_thinking"] = True
+        prompt = self.template.render(messages, tools=tools, **{**self.template_tokens, **kwargs})
         ids = self.tok.encode(prompt, parse_special=True)
         self.embeddings.path = None
         images = images_of(messages)
@@ -981,7 +1042,7 @@ class Service:
                 raise ValueError(f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
                                  f"({self.engine.max_context}); requests are never truncated")
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
-        return ids, kwargs.get("enable_thinking", True) is not False, max_new
+        return ids, kwargs.get("enable_thinking", not self.gemma_channels) is not False, max_new
 
     def _note(self, n, evs):
         with self.status_lock:
@@ -1026,7 +1087,8 @@ class Service:
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
-        parser = OutputParser(thinking=thinking, tools=tools, stream_tools=True)
+        parser_type = GemmaOutputParser if self.gemma_channels else OutputParser
+        parser = parser_type(thinking=thinking, tools=tools, stream_tools=True)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
@@ -1101,7 +1163,7 @@ class Service:
                         # short wrap-up and </think>) and let it answer: the next pass's prompt is this one plus what
                         # was generated plus the wrap-up, so the engine continues from the prefix it already holds.
                         budget = None
-                        extra = self.tok.encode(REASONING_WRAP_UP, parse_special=True)
+                        extra = self.tok.encode(self.reasoning_wrap_up, parse_special=True)
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
                         print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
@@ -1960,7 +2022,8 @@ def main() -> int:
     ap.add_argument("--script", action="append",
                     help="the mock engine's answer (default: a short greeting); given more than once, requests get "
                          "them in turn and the last one repeats")
-    ap.add_argument("--port", type=int, default=8095)
+    ap.add_argument("--port", type=int, default=None,
+                    help="config port, otherwise8080 for Strata or8095 for mock")
     ap.add_argument("--gpu", help="the GPU to run on, as nvidia-smi numbers them, or several for a layer split "
                                   "(\"0,2\"; also \"gpu\" in the config)")
     ap.add_argument("--tokenizer", default=str(ROOT / "pack/full/tokenizer"),
@@ -1985,6 +2048,7 @@ def main() -> int:
                                           "server's model; also \"before_load\" in the config, a string or a list)")
     a = ap.parse_args()
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else {}   # Notepad adds a BOM
+    a.port = a.port if a.port is not None else int(cfg.get("port", 8080 if a.engine == "strata" else 8095))
     if a.gpu is not None:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
@@ -1995,19 +2059,11 @@ def main() -> int:
                  f"Close it, or start this one with a different --port")
     if cfg.get("tokenizer"):
         a.tokenizer = cfg["tokenizer"]
-    tok = ByteTokenizer()
     tpath = Path(a.tokenizer)
-    if a.engine == "strata" and not (tpath / "vocab.json").exists():
-        ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
-    if (tpath / "vocab.json").exists():
-        import strata_tokenizer as ST
-        vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
-        tokens = [None] * len(vocab)
-        for t, i in vocab.items():
-            tokens[i] = t
-        merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
-        types = json.loads((tpath / "token_type.json").read_text())
-        tok = ST.Tokenizer(tokens, merges, types)
+    try:
+        tok, template = load_frontend(cfg, tpath, required=a.engine == "strata")
+    except (OSError, ValueError, jinja2.exceptions.TemplateError) as e:
+        ap.error(str(e))
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.engine == "strata":
         if not cfg:
@@ -2031,8 +2087,7 @@ def main() -> int:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."]), None, {}
     # the model's own chat template (exported with its tokenizer), else the original model's
-    tpl = tpath / "chat_template.jinja"
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
+    svc = Service(engine, tok, template,
                   model_name=cfg.get("model_name", "qwen3.8-flash-next"), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)

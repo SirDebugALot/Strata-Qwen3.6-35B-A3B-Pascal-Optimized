@@ -65,8 +65,13 @@ std::wstring wide_path(const std::string& s) {
 }  // namespace
 
 Model::~Model() {
-    if (head_dev_) cudaFree(head_dev_);
-    if (dev_arena_) cudaFree(dev_arena_);
+    // The common context outlives this tensor owner. Failed CUDA frees remain
+    // tracked for the context/local-workspace teardown retry.
+    for (auto* allocation : {head_dev_, dev_arena_}) {
+        if (allocation && weight_workspace().owns(allocation)) {
+            try { weight_workspace().release(allocation); } catch (...) {}
+        }
+    }
     for (auto* p : pinned_) cudaFreeHost(p);
 #ifdef _WIN32
     if (expert_cache_base_) UnmapViewOfFile(expert_cache_base_);
@@ -77,7 +82,7 @@ Model::~Model() {
 
 int64_t Model::release_lm_head() {
     if (!phase_lm_head || !head_dev_) return 0;
-    CUDA_CHECK(cudaFree(head_dev_));
+    weight_workspace().release(head_dev_);
     head_dev_ = nullptr;
     lm_head.qs = nullptr;
     lm_head.d = nullptr;
@@ -90,7 +95,9 @@ void Model::restore_lm_head() {
     const size_t qb = head_qs_.size();
     const size_t db = head_d_.size() * sizeof(uint16_t);
     head_dev_bytes_ = (int64_t)(qb + db);
-    CUDA_CHECK(cudaMalloc(&head_dev_, (size_t)head_dev_bytes_));
+    void* allocated = nullptr;
+    CUDA_CHECK(weight_workspace().try_allocate(allocated, (size_t)head_dev_bytes_));
+    head_dev_ = static_cast<uint8_t*>(allocated);
     CUDA_CHECK(cudaMemcpy(head_dev_, head_qs_.data(), qb, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(head_dev_ + qb, head_d_.data(), db, cudaMemcpyHostToDevice));
     lm_head.qs = (const int8_t*)head_dev_;
@@ -361,7 +368,9 @@ const float* Model::upload_vec(const GgufTensor& t) {
     return w;
 }
 
-bool Model::load(const std::string& path, bool with_mtp, std::string& err) {
+bool Model::load(const std::string& path, bool with_mtp, std::string& err,
+                 strata::runtime::DeviceWorkspace* weights) {
+    borrowed_weights_ = weights;
     const double t0 = now_ms();
     const char* fast_env = std::getenv("STRATA_EXPERT_CONVERSION_FAST");
     fast_expert_conversion_ = fast_env && std::string(fast_env) == "1";
@@ -445,7 +454,9 @@ bool Model::load(const std::string& path, bool with_mtp, std::string& err) {
         q8({&gguf.need(blk(c.n_layer, "nextn.eh_proj.weight"))});
     }
     dev_cap_ = need + (1 << 20);
-    CUDA_CHECK(cudaMalloc(&dev_arena_, dev_cap_));
+    void* allocated = nullptr;
+    CUDA_CHECK(weight_workspace().try_allocate(allocated, (size_t)dev_cap_));
+    dev_arena_ = static_cast<uint8_t*>(allocated);
     dense_bytes = dev_cap_;
     if (native_dense_q6) log("dense Q6: original packed GGUF weights on GPU; other dense types retain Q8/F32 imports");
     if (native_dense_q6_repack) log("dense Q6: lossless row-word planes with 32-byte row alignment; original values/scales retained");

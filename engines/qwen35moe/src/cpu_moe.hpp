@@ -10,6 +10,7 @@
 #pragma once
 
 #include "quant.hpp"
+#include "strata/runtime/cpu_resources.hpp"
 
 #include <atomic>
 #include <memory>
@@ -110,7 +111,7 @@ public:
     ~CpuMoe();
     /// `mb`/`res` are host pointers to n_layer mailboxes/results (mapped memory).
     void start(int n_threads, int n_layer, const std::vector<ExpertLayerDesc>& layers, Mailbox* mb, Result* res,
-               bool pin_threads);
+               bool pin_threads, strata::runtime::RuntimeContext* runtime = nullptr);
     void stop();
     int threads() const { return n_threads_; }
     size_t iq3_down_cache_bytes() const;
@@ -143,7 +144,6 @@ public:
 private:
     void dispatch(std::function<void(int)> job);
     void wait_job(bool prompt = false);
-    void worker(int tid, uint32_t gen0);
     /// Returns true on the thread that finished the layer's last output rows.  x / out: n_tok rows of 2048.
     bool run_layer(int tid, int layer, const float (*x)[2048], const int* ids, const float (*w)[kMaxT], int n, int n_tok,
                    float (*out)[2048]);
@@ -169,12 +169,7 @@ private:
     std::unique_ptr<CpuIq3DownCache> iq3_down_cache_; // immutable after start; freed after worker join
     Mailbox* mb_ = nullptr;
     Result* res_ = nullptr;
-    std::vector<std::thread> threads_;
-
-    std::function<void(int)> job_;
-    std::atomic<uint32_t> job_gen_{0};
-    std::atomic<int> job_left_{0};
-    std::atomic<bool> quit_{false};
+    std::shared_ptr<strata::runtime::CpuExecutor> executor_; // common runtime owner; local fallback otherwise
     std::atomic<bool> timed_out_{false};
     // Work is handed out in row chunks through per-layer counters, not split statically: a worker the OS preempts
     // only delays the chunk it holds, and the others finish the layer without it.

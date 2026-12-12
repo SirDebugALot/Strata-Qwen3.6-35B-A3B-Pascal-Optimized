@@ -128,6 +128,8 @@ public:
 
 private:
     friend class NativeDense;
+    friend class Qwen4LayerWeights;
+    friend class Qwen4Globals;
     std::map<std::string, WeightRef> table_;
     LoadReport report_;
 };

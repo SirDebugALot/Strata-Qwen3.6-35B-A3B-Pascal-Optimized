@@ -10,6 +10,9 @@
 #include <cstdint>
 
 namespace strata::kernels::cpu {
+/// Single-token AVX2 gate/up pair for GGUF tensors in independent mappings.
+bool iq256_gu_separate(int type,const uint8_t* gate,const uint8_t* up,size_t stride,
+                       int width,const void* activation,float* ff,int begin,int end);
 
 bool iq256_supported(int ggml_type) noexcept;
 /// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]), rows [r0, r1); gate rows at blob, up rows at blob + up_off.

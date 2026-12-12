@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+namespace strata::runtime { class CudaResources; }
 
 namespace strata::prefill::mmq {
 
@@ -14,6 +15,8 @@ namespace strata::prefill::mmq {
 bool built();
 /// MMQ covers this ggml type (the i-quants and Q2_0 the packs use; IQ1_M is not covered).
 bool supported(int ggml_type);
+/// A packed MMQ tile exists for this type and output-row geometry on the active CUDA device.
+bool fits(int ggml_type, int64_t weight_rows);
 /// Bytes of one expert's gate+up ([2*n_ff, n_embd]) or down ([n_embd, n_ff]) weights in `ggml_type`.
 size_t matrix_bytes(int ggml_type, int64_t rows, int64_t cols);
 /// Bytes of `rows` activation rows of `cols` values quantized for MMQ (the row padded to 512 values).
@@ -38,6 +41,9 @@ struct Product {
     const int32_t* bounds = nullptr;
     const int32_t* ids = nullptr;
     int64_t total_rows = 0, max_rows = 0;
+    // Optional output row extent when ids maps into a larger destination than the packed input.
+    // Zero preserves the original behavior (destination rows == total_rows).
+    int64_t destination_rows = 0;
     float* dst = nullptr;
     int64_t ld_dst = 0;
 };
@@ -46,6 +52,7 @@ struct Product {
 class Context {
 public:
     Context();
+    explicit Context(strata::runtime::CudaResources* resources);
     ~Context();
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
@@ -59,6 +66,13 @@ private:
 /// slot: gate rows then up rows at `gu_dst`, down at `d_dst`.
 void gather_native(const void* gate, const void* up, size_t gu_half_bytes, const void* down, size_t d_bytes,
                    void* gu_dst, void* d_dst, void* stream);
+constexpr int kGatherGroupMax = 16;
+struct GatherGroup {
+    const uint8_t* blob[kGatherGroupMax] = {};
+    int first = 0, n = 0;
+};
+bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gu_half_bytes, size_t down_off, size_t d_bytes,
+                         void* gu_dst, size_t gu_stride, void* d_dst, size_t d_stride, void* stream);
 /// A Strata-pack Q2_0 expert blob (codes and fp16 scales in separate planes, gate/up rows interleaved) into GGUF
 /// Q2_0 blocks: gate/up [1280, 2560] at `gu_dst` (rows stay interleaved), down [2560, 640] at `d_dst`.  Same values.
 void gather_strata_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream);

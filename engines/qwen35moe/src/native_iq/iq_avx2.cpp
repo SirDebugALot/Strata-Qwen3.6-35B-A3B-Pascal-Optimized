@@ -559,6 +559,16 @@ bool iq256_supported(int type) noexcept {
     return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23;
 }
 
+bool iq256_gu_separate(int type,const uint8_t* gate,const uint8_t* up,size_t stride,
+                       int width,const void* activation,float* ff,int begin,int end) {
+    switch(type) {
+#define PAIR(T) case T: plain::paired_gu_split<T>(gate,up,stride,width,&activation,&ff,begin,end); return true
+        PAIR(16); PAIR(17); PAIR(18); PAIR(21); PAIR(22); PAIR(23);
+#undef PAIR
+        default: return false;
+    }
+}
+
 int iq256_variant() noexcept {
     // STRATA_IQ256_GATHER=0/1 for every core; unset, where the calling thread's core gathers faster (per thread: a
     // hybrid CPU's pool runs on P- and E-cores).  AVX-VNNI where cpu_avxvnni_ok().  The same bits either way.
@@ -598,8 +608,79 @@ void iq256_gu_rows_v(int variant, int type, const uint8_t* blob, size_t gu_row, 
     else plain::gu_type<false>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1);
 }
 
+// Single-token IQ2_XXS. Use independent integer sums for the two halves
+// of each group, as in ggml's x86 IQ2_XXS dot. Preserve the Q8K layout
+// and the order of floating-point accumulation used by the native executor.
+// Decode all 256 grids x 128 even-parity sign patterns once. Keep the
+// activation-side psignb (including its -128 convention) and original scales.
+struct alignas(64) SignedIq2Grid {
+    long long entries[32768];
+    SignedIq2Grid() {
+        for(int s=0;s<128;++s) for(int g=0;g<256;++g)
+            entries[s*256+g]=_mm_cvtsi128_si64(_mm_sign_epi8(
+                _mm_cvtsi64_si128(iq2xxs_grid[g]),_mm_cvtsi64_si128(even_signs.v[s])));
+    }
+    inline void decode(const uint8_t* q,__m256i& g,__m256i& signs,__m256i& sc) const {
+        const uint32_t w=u32(q+4);
+        signs=_mm256_set_epi64x(entries[q[3]+256*((w>>21)&127)],entries[q[2]+256*((w>>14)&127)],
+                                entries[q[1]+256*((w>>7)&127)],entries[q[0]+256*(w&127)]);
+        g=_mm256_abs_epi8(signs);
+        sc=sc32(2*int(w>>28)+1);
+    }
+};
+template<bool Packed>
+static void iq2_split_rows(const uint8_t* w,size_t row_bytes,int blocks,const sq::Q8K* y,
+                           float* out,int r0,int r1) {
+    const int pf=prefetch_distance();
+    const SignedIq2Grid* table=nullptr;
+    if constexpr(Packed) {
+        static const SignedIq2Grid grid{};
+        table=&grid;
+    }
+    for(int r=r0;r<r1;++r) {
+        const uint8_t* row=w+size_t(r)*row_bytes;
+        __m256 sum=_mm256_setzero_ps();
+        for(int i=0;i<blocks;++i) {
+            const auto* b=row+size_t(i)*Fmt32<16>::bytes;
+            rows_ahead(b,pf);
+            __m256i a=_mm256_setzero_si256(),c=_mm256_setzero_si256();
+            for(int j=0;j<4;++j) {
+                __m256i g0,s0,d0,g1,s1,d1;
+                if constexpr(Packed) {
+                    table->decode(b+2+j*16,g0,s0,d0);
+                    table->decode(b+10+j*16,g1,s1,d1);
+                } else {
+                    Fmt32<16>::decode(b,j,0,g0,s0,d0);
+                    Fmt32<16>::decode(b,j,1,g1,s1,d1);
+                }
+                const auto* x=reinterpret_cast<const __m256i*>(y[i].nat+64*j);
+                const auto y0=_mm256_sign_epi8(_mm256_loadu_si256(x),s0);
+                const auto y1=_mm256_sign_epi8(_mm256_loadu_si256(x+1),s1);
+                a=_mm256_add_epi32(a,_mm256_madd_epi16(_mm256_maddubs_epi16(g0,y0),d0));
+                c=_mm256_add_epi32(c,_mm256_madd_epi16(_mm256_maddubs_epi16(g1,y1),d1));
+            }
+            const float scale=h2f(u16(b))*Fmt32<16>::K*y[i].d;
+            sum=_mm256_fmadd_ps(_mm256_set1_ps(scale),_mm256_cvtepi32_ps(_mm256_add_epi32(a,c)),sum);
+        }
+        out[r]=hsum8(sum);
+    }
+}
+
 void iq256_rows_v(int variant, int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                   float* const* out, int r0, int r1) {
+    static const bool split=[] {
+        const char* v=std::getenv("STRATA_QWEN4_IQ2_SPLIT_SUM");
+        return v && std::strcmp(v,"1")==0;
+    }();
+    if(split && type==16 && nt==1 && variant==0) {
+        static const bool packed=[] {
+            const char* v=std::getenv("STRATA_QWEN4_IQ2_PREDECODE");
+            return v && std::strcmp(v,"1")==0;
+        }();
+        const auto kernel=packed?iq2_split_rows<true>:iq2_split_rows<false>;
+        kernel(w,row_bytes,n/QK_K,static_cast<const sq::Q8K*>(act[0]),out[0],r0,r1);
+        return;
+    }
     const bool g = (variant & kIq256Gather) != 0;
     const bool compact = (variant & kIq256CompactScales) != 0;
 #if STRATA_AVXVNNI

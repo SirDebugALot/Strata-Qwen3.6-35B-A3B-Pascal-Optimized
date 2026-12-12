@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <type_traits>
 #include <vector>
 
 namespace k = strata::kernels;
@@ -136,6 +137,45 @@ int main() {
     // |x - q*sf| <= sf/2 (the stored scale keeps |x|/sf <= 127.06, so no clamping), plus the fp16 rounding of each
     // side: at most 2^-11 relative of a value up to 127*sf, i.e. 127/2048 = 0.062 steps each -> 0.5 + 0.124
     if (!(worst <= 0.5 + 2.0 * 127.0 / 2048.0 + 1e-3)) { std::fprintf(stderr, "FAIL: INT8 vs FP16 error %.3f steps\n", worst); ++g_fail; }
+    // Batched positions cross a permuted page boundary. Both codes and scales
+    // must match a step-by-step append of the same input.
+    constexpr int batch=5;
+    const int first=P-2;
+    const size_t values_per_row=static_cast<size_t>(H)*D;
+    std::vector<float> host_keys(batch*values_per_row),host_values(host_keys.size());
+    for(auto& value:host_keys) value=nd(rng);
+    for(auto& value:host_values) value=nd(rng);
+    auto* keys=dalloc<float>(host_keys.size());
+    auto* values=dalloc<float>(host_values.size());
+    ck(cudaMemcpy(keys,host_keys.data(),host_keys.size()*sizeof(float),cudaMemcpyHostToDevice),"batch keys");
+    ck(cudaMemcpy(values,host_values.data(),host_values.size()*sizeof(float),cudaMemcpyHostToDevice),"batch values");
+    for(int t=0;t<batch;++t) {
+        int32_t hstep[k::kStepCount]={first+t};
+        ck(cudaMemcpy(step,hstep,sizeof hstep,cudaMemcpyHostToDevice),"batch reference position");
+        k::kv_append_q8_step(kq,vq,ks,vs,d_table,step,keys+t*values_per_row,values+t*values_per_row,s,nullptr);
+    }
+    auto compare_batch=[&](auto* dest,auto* reference,size_t width) {
+        using Type=std::remove_pointer_t<decltype(dest)>;
+        std::vector<Type> actual(width),expected(width);
+        for(int pos=first;pos<first+batch;++pos) for(int h=0;h<H;++h) {
+            const size_t row=(static_cast<size_t>(table[pos/P])*H+h)*P+pos%P;
+            ck(cudaMemcpy(actual.data(),dest+row*width,width*sizeof(Type),cudaMemcpyDeviceToHost),"batch output");
+            ck(cudaMemcpy(expected.data(),reference+row*width,width*sizeof(Type),cudaMemcpyDeviceToHost),"batch reference");
+            if(actual!=expected) ++g_fail;
+        }
+    };
+    auto* batch_kq=dalloc<int8_t>(hkq.size());
+    auto* batch_vq=dalloc<int8_t>(hvq.size());
+    auto* batch_ks=dalloc<uint16_t>(hks.size());
+    auto* batch_vs=dalloc<uint16_t>(hvs.size());
+    k::kv_append_q8_batch(batch_kq,batch_vq,batch_ks,batch_vs,d_table,first,keys,values,batch,s,nullptr);
+    compare_batch(batch_kq,kq,D);
+    compare_batch(batch_vq,vq,D);
+    compare_batch(batch_ks,ks,G);
+    compare_batch(batch_vs,vs,G);
+    for(void* ptr:{static_cast<void*>(keys),static_cast<void*>(values),static_cast<void*>(batch_kq),
+                   static_cast<void*>(batch_vq),static_cast<void*>(batch_ks),static_cast<void*>(batch_vs)})
+        ck(cudaFree(ptr),"release batch");
     std::printf("kv_q8_parity: %s (worst INT8-vs-FP16 error %.3f quantization steps)\n", g_fail ? "FAILED" : "OK", worst);
     return g_fail ? 1 : 0;
 }

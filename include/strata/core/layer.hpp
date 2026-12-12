@@ -45,6 +45,8 @@
 #include <cstdint>
 #include <string>
 
+namespace strata::runtime { class Qwen4Ple; }
+namespace strata::prefill { class Gemm; }
 namespace strata::core {
 
 /// Select pinned CUDA BF16/F32 projections for SSM gates, routing and the sparse indexer.
@@ -98,6 +100,43 @@ void gdn_buffers_zero_state(const GdnBuffers& b, const ModelGeometry& g, void* s
 /// asserted the shapes at load time.
 bool gdn_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const GdnBuffers& b,
                const float* mixed, float* out, void* stream, std::string& err);
+
+/// Scratch for a bounded Qwen4 GDN prefill tile. Rows are token-major; the recurrent state still advances
+/// in token order. The large quantized projections are multi-column MMVQ, while conv/scan and BF16 gates
+/// retain the scalar operation order.
+struct GdnPrefillBuffers {
+    using DensePair = bool (*)(void*, const WeightRef&, const WeightRef&, const float*,
+                              float*, float*, int, int, int, int, void*);
+    DensePair dense_pair = nullptr;
+    using DenseOut = bool (*)(void*, const WeightRef&, const float*, float*, int, int, int, void*);
+    DenseOut dense_out = nullptr;
+    // Optional normalized output directly packed into the MMQ input.
+    using NormOut = bool (*)(void*, const WeightRef&, const float*, const float*, const float*,
+                             float*, int, float, void*);
+    NormOut norm_out = nullptr;
+    void* dense_context = nullptr;
+    float* mixed = nullptr;  ///< capacity * n_embd
+    float* qkv = nullptr;    ///< capacity * ssm_conv_channels, raw projected input
+    float* z = nullptr;      ///< capacity * ssm_value_dim
+    float* y = nullptr;      ///< capacity * ssm_value_dim
+    float* out = nullptr;    ///< capacity * n_embd
+    float* alpha = nullptr;  ///< capacity * ssm_v_heads, exact batched BF16 MMVF projections
+    float* beta = nullptr;   ///< capacity * ssm_v_heads, exact batched BF16 MMVF projections
+    float* chunk_gcum = nullptr; ///< capacity * ssm_v_heads, optional Qwen4 chunk32 scan workspace
+    float* chunk_a = nullptr;    ///< [ceil(capacity/32), heads, 32, 32], GDN chunk32 solve matrix
+    float* chunk_p = nullptr;    ///< [ceil(capacity/32), heads, 32, 32], GDN chunk32 output matrix
+    int capacity = 0;
+};
+constexpr int kGdnPrefillTileDefault = 512;
+constexpr int kGdnPrefillTileMax = 1024;
+uint64_t gdn_prefill_buffers_bytes(const ModelGeometry& g, int capacity);
+uint64_t gdn_prefill_buffers_init(const ModelGeometry& g, int capacity, void* base, GdnPrefillBuffers& b);
+bool gdn_layer_prefill_eligible(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int tokens);
+bool gdn_layer_prefill(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const GdnBuffers& b,
+                       const float* mixed, float* out, int tokens, GdnPrefillBuffers& scratch,
+                       void* stream, std::string& err, strata::prefill::Gemm* qkv_gemm = nullptr,
+                       float* qkv_gemm_weight_scratch = nullptr, int qkv_gemm_rows = 0,
+                       int ssm_out_gemm_rows = 0);
 
 // ================================ the MoE block ================================
 
@@ -191,6 +230,10 @@ bool moe_combine_parts(const ModelGeometry& g, int64_t layer, int64_t k, const M
 /// Must be set before capture.  `false` restores the shared expert inside `post[l]` (A/B arm).
 void layer_set_shared_early(bool enabled);
 bool layer_shared_early();
+
+/// Opt-in single-token Qwen4 GDN Q4_K QKV row mapping (2, 4, or 8 rows/CTA).
+/// Zero selects the established four-warp-per-row native MMVQ path.
+void layer_set_q4k_decode_rows(int rows_per_block);
 
 // ================================ the QSA mixer ================================
 
@@ -297,6 +340,9 @@ inline int qsa_kv_format(const QsaState& st) {
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0);
+/// Refresh the state's fixed-address pinned QSA step/position sources for a new decode position.
+/// This is also used before replaying a graph that captured the copies from these source buffers.
+void qsa_state_prepare_step(QsaState& st, const ModelGeometry& g, int64_t pos, int32_t pos_base = 0);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
@@ -304,6 +350,14 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
+
+/// A verify window advances the QSA state by several positions and may have to discard a suffix.  K/V cells
+/// need no rollback (a rejected position is overwritten before it can be read), but the indexer's raw tail,
+/// pooled keys and block position do: a rejected key can land in a block the accepted prefix still owns.
+/// These copy exactly that part of one layer's state.  `qsa_indexer_bytes` is the destination size.
+uint64_t qsa_indexer_bytes(const ModelGeometry& g, const QsaState& st);
+void qsa_indexer_save(const QsaState& st, const ModelGeometry& g, void* dst, void* stream);
+void qsa_indexer_restore(const QsaState& st, const ModelGeometry& g, const void* src, void* stream);
 
 // ================================ PER-STAGE TIMING, DEBUG ONLY ================================
 //
@@ -326,6 +380,15 @@ void stage_timing_report(int64_t n_layers);
 /// 0-15 are the in-layer marks and are only meaningful with `--no-capture`.
 void stage_mark_begin(int64_t layer, int slot, void* stream);
 void stage_mark_end(int64_t layer, int slot, void* stream);
+/// Prompt-only detailed timings for Qwen4 GDN stages (slots 20-29).
+void stage_timing_prefill_reset();
+void stage_timing_prefill_accumulate();
+void stage_timing_prefill_report(int64_t prompt_tokens);
+bool stage_timing_prefill_projections_enable();
+/// Allocate repeated event pairs for slots 27/32/33 so recursive mixer-GR chunks are all included.
+bool stage_timing_prefill_samples_enable();
+void stage_mark_prefill_projection_begin(int64_t layer, int projection, int subtile, void* stream);
+void stage_mark_prefill_projection_end(int64_t layer, int projection, int subtile, void* stream);
 
 /// Scratch for one QSA layer.  Every buffer here is overwritten by every token.
 struct QsaBuffers {
@@ -340,6 +403,7 @@ struct QsaBuffers {
     float* q_idx = nullptr;        ///< idx_q_heads * idx_key_dim
     float* cell_scores = nullptr;  ///< max_cells
     int32_t* ids = nullptr;        ///< cap = qsa_selection_width(kTopkMaxCells, s)
+    int32_t* identity_ids = nullptr; ///< immutable ascending IDs, independent of sparse top-k writes
     uint16_t* k_scratch = nullptr; ///< cap * n_head_kv * head_dim
     uint16_t* v_scratch = nullptr;
     float* attn = nullptr;         ///< n_head * head_dim
@@ -351,6 +415,43 @@ struct QsaBuffers {
     uint8_t* attn_q8k = nullptr;
     float* attn_scratch = nullptr;   ///< plan v0.3 P3: split-K decode attention partials
 };
+
+/// Tile scratch for batching Qwen4 QSA's large K/V/Q projections. The cache append, indexer, and attention
+/// steps remain ordered per token because they mutate causal state.
+struct QsaPrefillBuffers {
+    using DenseIn = bool (*)(void*, const WeightRef&, const float*, float*, int, int, int, void*, bool);
+    DenseIn dense_in = nullptr;
+    GdnPrefillBuffers::DenseOut dense_out = nullptr;
+    using PackedOut = void (*)(void*, const WeightRef&, float*, int, void*);
+    PackedOut packed_out = nullptr;
+    void* packed_tile = nullptr;
+    void* dense_context = nullptr;
+    float* gated_tile = nullptr;
+    float* mixed = nullptr; ///< capacity * n_embd
+    float* qfull = nullptr; ///< capacity * n_head * 2 * head_dim
+    float* k = nullptr;     ///< capacity * n_head_kv * head_dim
+    float* v = nullptr;     ///< capacity * n_head_kv * head_dim
+    float* idx_raw = nullptr; ///< capacity * idx_key_dim, raw indexer K rows for batched identity-prefix append
+    float* q_batch = nullptr;       ///< bounded attention batch * n_head * head_dim
+    float* attn_batch = nullptr;    ///< bounded attention batch * n_head * head_dim
+    float* gated_batch = nullptr;   ///< bounded attention batch * n_head * head_dim
+    float* attn_scratch = nullptr;  ///< bounded split-K workspace for qsa_decode_attn_batch
+    int32_t* steps = nullptr;       ///< capacity * kStepCount device rows
+    int32_t* positions = nullptr;   ///< capacity * n_head device RoPE positions
+    int32_t* identity_ids = nullptr;///< attention batch * selection capacity
+    int32_t* host_step = nullptr; ///< per-QSA-layer pinned step-upload rows
+    int32_t* host_pos = nullptr;  ///< per-QSA-layer pinned query-position rows
+    int32_t* host_pos_k = nullptr;///< per-QSA-layer pinned K RoPE-position rows
+    int host_staging_layers = 0;   ///< number of independent host staging slices
+    int capacity = 0;
+};
+constexpr int kQsaPrefillTileDefault = 128;
+constexpr int kQsaPrefillTileMax = 256;
+constexpr int kQsaPrefillAttentionBatch = 8;
+uint64_t qsa_prefill_buffers_bytes(const ModelGeometry& g, int capacity);
+uint64_t qsa_prefill_buffers_init(const ModelGeometry& g, int capacity, void* base, QsaPrefillBuffers& b,
+                                  int host_capacity=0);
+void qsa_prefill_buffers_free(QsaPrefillBuffers& b) noexcept;
 
 uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells);
 uint64_t qsa_buffers_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaBuffers& b);
@@ -373,6 +474,10 @@ uint64_t qsa_buffers_init(const ModelGeometry& g, int64_t max_cells, void* base,
 bool qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base,
                const QsaState& st, const QsaBuffers& b, const float* x, float* out, void* stream,
                std::string& err, float* dump = nullptr);
+bool qsa_layer_prefill_eligible(const WeightTable& tables, int64_t layer, int tokens);
+bool qsa_layer_prefill(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base,
+                       const QsaState& st, const QsaBuffers& b, const float* mixed, float* out, int tokens,
+                       QsaPrefillBuffers& scratch, void* stream, std::string& err, float* const* dumps = nullptr);
 
 // ================================ THE DOORBELL ================================
 
@@ -410,6 +515,9 @@ struct Doorbell {
     float* d_weights = nullptr;
     uint32_t* d_seq = nullptr;
     uint32_t* d_flag = nullptr;
+    // Optional caller-owned cudaEvent_t recorded by moe_route immediately
+    // after publishing the activation and IDs, before shared-expert GPU work.
+    void* ready_event = nullptr;
 };
 
 /// Allocates the four mapped-pinned regions.  Returns the bytes, or 0 on failure.
@@ -425,6 +533,7 @@ void doorbell_reset(const Doorbell& db);
 /// `R` is (hc, n_embd) and is BOTH the input and the output: `hc` residual streams, each n_embd wide, which is
 /// what `gr_read`/`gr_write` exist for.  It is not one vector with a gate.
 struct BlockBuffers {
+    const strata::kernels::GrDensePrefill* prompt_gr_dense = nullptr;
     float* R = nullptr;                       ///< (hc, n_embd)
     float* mixed = nullptr;                   ///< n_embd: what the mixer consumes
     float* block_out = nullptr;               ///< n_embd: what a half produces
@@ -445,6 +554,8 @@ struct BlockBuffers {
     /// are recorded as nodes of the per-layer captured graph and replay with the layer they belong to.  Null
     /// means no dumping, which is the default and costs nothing.
     float* dump = nullptr;
+    bool packed_hc_up = false;                ///< Use the resident Qwen4 Q4_K up projection in scalar decode.
+    bool packed_hc_down = false;              ///< Use the resident Qwen4 Q8_0 down projection in scalar decode.
 };
 
 uint64_t block_buffers_bytes(const ModelGeometry& g);
@@ -529,6 +640,11 @@ struct PleRun {
     /// Null when the PLE is not wired (no table, or a pack without `blk.1.ple_*`).  Then `block_layer_pre`
     /// SKIPS the module entirely, which is what every measurement before this change did.
     strata::kernels::PleTable* table = nullptr;
+    // Qwen4 q4_lite's 128-value rows use GGUF metadata rather than the
+    // Flash-Next table constants. The mapping is owned by the model.
+    const strata::runtime::Qwen4Ple* qwen4_table = nullptr;
+    int hidden_size = strata::kernels::NG_N_EMBD;
+    mutable bool qwen4_pending = false;
     strata::kernels::PleWeights w;
     /// The session's PLE state, by pointer so `block_layer_pre` needs no `SessionState`.
     const int32_t* token = nullptr;    ///< the token being decoded
@@ -538,12 +654,17 @@ struct PleRun {
     /// writes HOST memory (the table is a host mapping) and the block wants the device.
     float* emb_dev = nullptr;
     float* emb_host = nullptr;
+    float* projected_key = nullptr;   ///< optional independent prompt projection, consumed at layer 1
+    const float* projected_value = nullptr;
     /// Internal workspace plus a disjoint normalized export for the next history row.
     /// Allocate ple_run_scratch_bytes(), not merely the lower-level ple_block_scratch_bytes().
     float* scratch = nullptr;
     strata::kernels::PleConsts consts;
     bool ready() const {
-        return table != nullptr && table->is_open() && hist != nullptr && emb_dev != nullptr &&
+        const bool table_ready = (table != nullptr && table->is_open() && qwen4_table == nullptr &&
+                                  hidden_size == strata::kernels::NG_N_EMBD) ||
+                                 (qwen4_table != nullptr && table == nullptr && hidden_size == 2048);
+        return table_ready && hist != nullptr && emb_dev != nullptr &&
                emb_host != nullptr && scratch != nullptr && token != nullptr && prev != nullptr &&
                ((w.key_codes != nullptr && w.key_scales != nullptr) || w.key_bf16 != nullptr ||
                 w.key_native_data != nullptr) &&
@@ -567,6 +688,7 @@ bool ple_finish_token(const PleRun& p, void* stream, std::string& err);
 
 /// Internal PLE workspace plus one separate hc_dim normalized row for advancing history.
 uint64_t ple_run_scratch_bytes();
+uint64_t ple_run_scratch_bytes_for_hidden(int n_embd);
 
 /// `ple` is the layer-1 PLE, or null to skip it (which is what every measurement before LEDGER L123 did).
 /// It is applied INSIDE `pre[1]`, before layer 1's own `gr_read`, because the block's output is
@@ -600,6 +722,8 @@ bool block_layer(const WeightTable& tables, const ModelGeometry& g, int64_t laye
 ///
 ///     1 = stages 0..2   gr_read -> attention -> gr_write        the MIXER
 ///     2 = stages 3..4   gr_read -> moe_route                    the FFN front and the ROUTER
+///     3 = GR input only, for a mixer that is run by the layer-major tile path
+///     4 = stages 3..4 with the fused residual read retained after that tile mixer
 ///     0 = both, which is what every caller before this used and what `session_loop` still uses
 ///
 /// **A half is not a free-standing call.**  `2` reads what `1` left in `bb.mixed`/`bb.inject`, exactly as
@@ -609,10 +733,24 @@ bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t 
                      int32_t pos_base, const GdnBuffers& gb, const QsaState& qst, const QsaBuffers& qb,
                      const MoEBuffers& mb, int64_t k, const BlockBuffers& bb, void* stream, std::string& err,
                      const Doorbell* db = nullptr, const PleRun* ple = nullptr, int half = 0,
-                     int stage_prefix = 0);
+                     int stage_prefix = 0, bool skip_shared = false, bool skip_mixer_gr_read = false);
+
+/// Layer-major GDN mixer path for a short Qwen4 prefill tile. Each token's hyper-connection read (and layer-1
+/// PLE update) is prepared first, then QKV/gate/output projections are batched while the GDN recurrence stays
+/// sequential. The FFN/router half remains the caller's responsibility via block_layer_pre(..., half=2).
+bool block_gdn_prefill(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos,
+                       int32_t pos_base, const GdnBuffers& gb, const QsaState& qst, const QsaBuffers& qb,
+                       const MoEBuffers* mb, int64_t k, const BlockBuffers* bb, const PleRun* ple, int tokens,
+                       GdnPrefillBuffers& scratch, void* stream, std::string& err, bool batch_gr_read = false,
+                       strata::prefill::Gemm* qkv_gemm = nullptr, float* qkv_gemm_weight_scratch = nullptr,
+                       int qkv_gemm_rows = 0, int ssm_out_gemm_rows = 0);
+bool block_qsa_prefill(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos,
+                       int32_t pos_base, const GdnBuffers& gb, const QsaState& qs, const QsaBuffers& qb,
+                       const MoEBuffers* mb, int64_t k, const BlockBuffers* bb, const PleRun* ple, int tokens,
+                       QsaPrefillBuffers& scratch, void* stream, std::string& err, bool batch_gr_read = false);
 
 bool block_layer_post(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k,
                       const MoEBuffers& mb, const BlockBuffers& bb, const float* parts, void* stream,
-                      std::string& err);
+                      std::string& err, bool defer_gr_write = false, bool precombined = false);
 
 }  // namespace strata::core

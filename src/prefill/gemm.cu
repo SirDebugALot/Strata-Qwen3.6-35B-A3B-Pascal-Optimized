@@ -390,6 +390,36 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
        "cublasGemmEx f16");
 }
 
+void Gemm::f32(const float* X, const float* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+               float beta) {
+    if (T <= 0 || N <= 0) return;
+    if (ldy <= 0) ldy = N;
+    const float alpha = 1.0f;
+#if !defined(__HIPCC__) && !defined(GGML_USE_HIP)
+    // Target the two Qwen4 hyper-connection projections independently of
+    // the router and dense GDN projections that also use this handle.
+    static const int hc_algo = [] {
+        const char* value = std::getenv("STRATA_QWEN4_HC_FP32_ALGO");
+        if (value && std::strcmp(value,"6")==0) return 6;
+        if (value && std::strcmp(value,"2")==0) return 2;
+        if (value && std::strcmp(value,"0")==0) return 0;
+        return -1;
+    }();
+    if (hc_algo >= 0 && T >= 32 && beta == 0.0f && ldy == N &&
+        ((N == 8192 && K == 256) || (N == 260 && K == 8192))) {
+        const auto status = cublasGemmEx((cublasHandle_t)handle_, CUBLAS_OP_T, CUBLAS_OP_N,
+            (int)N, (int)T, (int)K, &alpha, W, CUDA_R_32F, (int)K, X, CUDA_R_32F, (int)K,
+            &beta, Y, CUDA_R_32F, (int)ldy, CUBLAS_COMPUTE_32F, static_cast<cublasGemmAlgo_t>(hc_algo));
+        if (status == CUBLAS_STATUS_SUCCESS) return;
+        if (status != CUBLAS_STATUS_NOT_SUPPORTED && status != CUBLAS_STATUS_ARCH_MISMATCH)
+            ck(status,"Qwen4 HC FP32 GEMM");
+    }
+#endif
+    ck(cublasSgemm((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K,
+                   &alpha, W, (int) K, X, (int) K, &beta, Y, (int) ldy),
+       "cublasSgemm f32");
+}
+
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta) {
     if (N * K > scratch_elems_) {

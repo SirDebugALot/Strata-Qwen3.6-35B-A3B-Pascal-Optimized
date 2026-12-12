@@ -30,6 +30,7 @@
 #include <mutex>
 #include <vector>
 
+#include <stdexcept>
 namespace strata::kernels {
 namespace {
 
@@ -896,6 +897,35 @@ void coupled_check(const char* what) {
     }
 }
 }  // namespace
+
+__global__ void qwen4_validate_logits(const float* x,int n,RankedToken* status) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<n && !isfinite(x[i])) atomicExch(&status->id,1);
+}
+
+__global__ void qwen4_merge_lists(const int2* parts,int blocks,int k,int nv,RankedToken* dst) {
+    __shared__ int2 lists[kSplitMaxBlocks*kSelMax];
+    const int lane=threadIdx.x;
+    for(int j=lane;j<blocks*k;j+=32) lists[j]=parts[j];
+    __syncwarp();
+    warp_merge_lists(lists,blocks,k,k,nv,[&](int i,float v,int id) {
+        if(lane==0) dst[i]={id,v};
+    });
+}
+
+void qwen4_top_k(const float* logits,int nv,int k,void* scratch,RankedToken* out,void* stream) {
+    if(!logits || !scratch || !out || nv<=0 || nv>kSplitMaxBlocks*kSplitBlockSpan || k<1 || k>kSelMax || k>nv)
+        throw std::invalid_argument("invalid Qwen4 device top-k arguments");
+    auto cs=static_cast<cudaStream_t>(stream);
+    const int blocks=coupled_blocks(nv);
+    auto* parts=static_cast<int2*>(scratch);
+    const auto status=cudaMemsetAsync(out+k,0,sizeof(RankedToken),cs);
+    if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    qwen4_validate_logits<<<(nv+255)/256,256,0,cs>>>(logits,nv,out+k);
+    sampler_split_part_kernel<<<dim3(blocks,1),kSplitWarps*32,0,cs>>>(
+        logits,nv,nullptr,0,SamplerParams{},k,blocks,parts);
+    qwen4_merge_lists<<<1,32,0,cs>>>(parts,blocks,k,nv,out);
+}
 
 size_t coupled_draft_scratch_bytes(int nv) {
     if (nv <= 0 || coupled_blocks(nv) > kSplitMaxBlocks) return 0;

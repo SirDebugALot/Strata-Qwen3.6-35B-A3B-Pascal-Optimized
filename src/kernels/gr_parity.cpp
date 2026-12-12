@@ -746,6 +746,92 @@ int main(int argc, char** argv) {
         cudaFree(dR); cudaFree(dN); cudaFree(dD); cudaFree(dU); cudaFree(dJ); cudaFree(dM); cudaFree(dI);
     }
 
+    // Qwen4 uses 2048/4/256, which is deliberately separate from the Qwen3.6-only fused-GR shape above.
+    // The layer-major path must keep every activation and output identical to the scalar GR contract.
+    {
+        constexpr int rn=2048,rhc=4,rlr=256,T=strata::kernels::kGrReadMultiMaxTokens,rdim=rhc*rn;
+        const strata::kernels::GrShapes rsh{rn,rhc,rlr};
+        std::mt19937 rrng(4401);
+        std::normal_distribution<float> rg(0.0f,1.0f);
+        auto make_bf16=[&](size_t n,float sigma) {
+            std::vector<float> v(n);
+            for(auto& x:v) x=to_bf16(rg(rrng)*sigma);
+            return v;
+        };
+        std::vector<float> rR((size_t)T*rdim),rnorm((size_t)rdim),rdown=make_bf16((size_t)rlr*rdim,0.2f),
+            rup=make_bf16((size_t)rdim*rlr,0.2f),rinj=make_bf16((size_t)rhc*rdim,0.05f);
+        for(auto& x:rR) x=rg(rrng);
+        for(auto& x:rnorm) x=1.0f+0.1f*rg(rrng);
+        std::vector<uint16_t> qdown(rdown.size()),qup(rup.size()),qinj(rinj.size());
+        for(size_t i=0;i<rdown.size();++i) qdown[i]=bf16_bits(rdown[i]);
+        for(size_t i=0;i<rup.size();++i) qup[i]=bf16_bits(rup[i]);
+        for(size_t i=0;i<rinj.size();++i) qinj[i]=bf16_bits(rinj[i]);
+        float *dR=nullptr,*dN=nullptr,*dM=nullptr,*dI=nullptr;
+        uint16_t *dD=nullptr,*dU=nullptr,*dJ=nullptr;
+        check(cudaMalloc(&dR,rR.size()*sizeof(float)),"q4 GR R");
+        check(cudaMalloc(&dN,rnorm.size()*sizeof(float)),"q4 GR norm");
+        check(cudaMalloc(&dD,qdown.size()*sizeof(uint16_t)),"q4 GR down");
+        check(cudaMalloc(&dU,qup.size()*sizeof(uint16_t)),"q4 GR up");
+        check(cudaMalloc(&dJ,qinj.size()*sizeof(uint16_t)),"q4 GR inject");
+        check(cudaMalloc(&dM,(size_t)T*rn*sizeof(float)),"q4 GR mixed");
+        check(cudaMalloc(&dI,(size_t)T*rhc*sizeof(float)),"q4 GR inject out");
+        check(cudaMemcpy(dR,rR.data(),rR.size()*sizeof(float),cudaMemcpyHostToDevice),"copy q4 GR R");
+        check(cudaMemcpy(dN,rnorm.data(),rnorm.size()*sizeof(float),cudaMemcpyHostToDevice),"copy q4 GR norm");
+        check(cudaMemcpy(dD,qdown.data(),qdown.size()*sizeof(uint16_t),cudaMemcpyHostToDevice),"copy q4 GR down");
+        check(cudaMemcpy(dU,qup.data(),qup.size()*sizeof(uint16_t),cudaMemcpyHostToDevice),"copy q4 GR up");
+        check(cudaMemcpy(dJ,qinj.data(),qinj.size()*sizeof(uint16_t),cudaMemcpyHostToDevice),"copy q4 GR inject");
+        std::vector<void*> raw(T,nullptr);
+        std::vector<strata::kernels::GrReadMultiArgs> args(T);
+        for(int t=0;t<T;++t) {
+            check(cudaMalloc(&raw[t],strata::kernels::gr_workspace_bytes(rsh)),"q4 GR workspace");
+            args[t].R=dR+(size_t)t*rdim;
+            strata::kernels::gr_workspace_init(rsh,raw[t],args[t].ws);
+            args[t].mixed=dM+(size_t)t*rn;
+            args[t].inject=dI+(size_t)t*rhc;
+        }
+        select_activation_mode(0);
+        cudaStream_t batch_stream=nullptr;
+        check(cudaStreamCreateWithFlags(&batch_stream,cudaStreamNonBlocking),"q4 GR stream");
+        strata::kernels::gr_read_multi(args.data(),T,dN,dD,dU,dJ,eps,rsh,batch_stream);
+        check(cudaStreamSynchronize(batch_stream),"q4 GR batch sync");
+        std::vector<float> batch_m((size_t)T*rn),batch_i((size_t)T*rhc),scalar_m((size_t)T*rn),scalar_i((size_t)T*rhc);
+        check(cudaMemcpy(batch_m.data(),dM,batch_m.size()*sizeof(float),cudaMemcpyDeviceToHost),"read q4 GR batch mixed");
+        check(cudaMemcpy(batch_i.data(),dI,batch_i.size()*sizeof(float),cudaMemcpyDeviceToHost),"read q4 GR batch inject");
+        std::vector<std::vector<float>> batch_xn(T),scalar_xn(T),batch_gated(T),scalar_gated(T);
+        std::vector<std::vector<uint16_t>> batch_xq(T),scalar_xq(T),batch_lq(T),scalar_lq(T);
+        for(int t=0;t<T;++t) {
+            const auto& ws=args[t].ws;
+            batch_xn[t].resize(rdim); scalar_xn[t].resize(rdim); batch_xq[t].resize(rdim); scalar_xq[t].resize(rdim);
+            batch_lq[t].resize(rlr); scalar_lq[t].resize(rlr); batch_gated[t].resize(rdim); scalar_gated[t].resize(rdim);
+            check(cudaMemcpy(batch_xn[t].data(),ws.xn,rdim*sizeof(float),cudaMemcpyDeviceToHost),"read batch xn");
+            check(cudaMemcpy(batch_xq[t].data(),ws.xq,rdim*sizeof(uint16_t),cudaMemcpyDeviceToHost),"read batch xq");
+            check(cudaMemcpy(batch_lq[t].data(),ws.lq,rlr*sizeof(uint16_t),cudaMemcpyDeviceToHost),"read batch lq");
+            check(cudaMemcpy(batch_gated[t].data(),ws.gated,rdim*sizeof(float),cudaMemcpyDeviceToHost),"read batch gated");
+            strata::kernels::gr_read(args[t].R,dN,dD,dU,dJ,eps,rsh,ws,dM+(size_t)t*rn,dI+(size_t)t*rhc,batch_stream);
+        }
+        check(cudaStreamSynchronize(batch_stream),"q4 GR scalar sync");
+        check(cudaMemcpy(scalar_m.data(),dM,scalar_m.size()*sizeof(float),cudaMemcpyDeviceToHost),"read scalar mixed");
+        check(cudaMemcpy(scalar_i.data(),dI,scalar_i.size()*sizeof(float),cudaMemcpyDeviceToHost),"read scalar inject");
+        bool exact=std::memcmp(batch_m.data(),scalar_m.data(),batch_m.size()*sizeof(float))==0 &&
+                   std::memcmp(batch_i.data(),scalar_i.data(),batch_i.size()*sizeof(float))==0;
+        for(int t=0;t<T;++t) {
+            const auto& ws=args[t].ws;
+            check(cudaMemcpy(scalar_xn[t].data(),ws.xn,rdim*sizeof(float),cudaMemcpyDeviceToHost),"read scalar xn");
+            check(cudaMemcpy(scalar_xq[t].data(),ws.xq,rdim*sizeof(uint16_t),cudaMemcpyDeviceToHost),"read scalar xq");
+            check(cudaMemcpy(scalar_lq[t].data(),ws.lq,rlr*sizeof(uint16_t),cudaMemcpyDeviceToHost),"read scalar lq");
+            check(cudaMemcpy(scalar_gated[t].data(),ws.gated,rdim*sizeof(float),cudaMemcpyDeviceToHost),"read scalar gated");
+            exact &= std::memcmp(batch_xn[t].data(),scalar_xn[t].data(),rdim*sizeof(float))==0 &&
+                     std::memcmp(batch_xq[t].data(),scalar_xq[t].data(),rdim*sizeof(uint16_t))==0 &&
+                     std::memcmp(batch_lq[t].data(),scalar_lq[t].data(),rlr*sizeof(uint16_t))==0 &&
+                     std::memcmp(batch_gated[t].data(),scalar_gated[t].data(),rdim*sizeof(float))==0;
+        }
+        std::printf("\n  Qwen4 GR 2048/4/256 batched T=%d vs scalar: %s\n",T,exact?"byte-identical":"*** FAIL ***");
+        if(!exact) ++bad;
+        check(cudaStreamDestroy(batch_stream),"destroy q4 GR stream");
+        for(auto p:raw) cudaFree(p);
+        cudaFree(dR); cudaFree(dN); cudaFree(dD); cudaFree(dU); cudaFree(dJ); cudaFree(dM); cudaFree(dI);
+    }
+
     bad += scalar_activation_contract();
     std::printf("\ngr_read/gr_write: %d failures\n", bad);
     if (bad) return 1;

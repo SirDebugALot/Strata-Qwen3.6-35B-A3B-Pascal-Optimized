@@ -4,11 +4,11 @@
 #include "strata/prefill/moe_mmq.hpp"
 
 #include "common.cuh"
-#include "mmq.cuh"
-#include "quantize.cuh"
+#include "strata/runtime/mmq_backend.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 
 namespace strata::prefill::mmq {
 namespace {
@@ -20,7 +20,6 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
-int64_t pad512(int64_t n) { return (n + 511) / 512 * 512; }
 
 __global__ void copy16_kernel(const uint4* __restrict__ a, int64_t na, const uint4* __restrict__ b, int64_t nb,
                               uint4* __restrict__ ab_dst, const uint4* __restrict__ c, int64_t nc, uint4* __restrict__ c_dst) {
@@ -146,16 +145,11 @@ bool fits(int t, int64_t w_rows) {
     if (!supported(t)) return false;
     // mul_mat_q_case's choice: the "fallback" configs when the rows are not a multiple of 128; then
     // mul_mat_q_switch_J's loop - a tile size whose config exists for this card and fits its shared memory
-    const bool fallback = w_rows % 128 != 0;
     const ggml_cuda_device_info& info = ggml_cuda_info();
     for (int id = 0; id < info.device_count; ++id) {
         const int cc = info.devices[id].cc;
         const size_t smpbo = info.devices[id].smpbo;
-        bool any = false;
-        for (int J = 8; J <= 128 && !any; J += 8) {
-            const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config((ggml_type) t, J, fallback, cc);
-            any = c.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(c, cc) <= smpbo;
-        }
+        const bool any = strata::runtime::MmqBackend::fits_device(t, w_rows, id);
         if (!any) {
             static bool said[GGML_TYPE_COUNT] = {};
             if (t >= 0 && t < GGML_TYPE_COUNT && !said[t]) {
@@ -175,64 +169,28 @@ size_t matrix_bytes(int t, int64_t rows, int64_t cols) {
 }
 
 size_t q8_bytes(int64_t rows, int64_t cols) {
-    return (size_t) rows * (size_t) pad512(cols) * sizeof(block_q8_1_mmq) / (4 * QK8_1) + 128 * sizeof(block_q8_1_mmq);
+    return strata::runtime::MmqBackend::q8_bytes(rows, cols);
 }
 
 void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows, void* stream) {
-    if (rows <= 0) return;
-    quantize_mmq_q8_1_cuda(x, ids, xq, (ggml_type) t, cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,
-                           (cudaStream_t) stream);
-    ck(cudaGetLastError(), "quantize");
+    strata::runtime::MmqBackend::quantize(x, ids, xq, t, cols, ld, rows, stream);
 }
 
-Context::Context() {
-    int dev = 0;
-    cudaGetDevice(&dev);
-    ctx_ = new ggml_backend_cuda_context(dev);
+using SharedMmq = std::shared_ptr<strata::runtime::MmqBackend>;
+Context::Context() : Context(nullptr) {}
+Context::Context(strata::runtime::CudaResources* resources)
+    : ctx_(new SharedMmq(strata::runtime::acquire_mmq_backend(resources))) {}
+Context::~Context() {
+    auto* backend = static_cast<SharedMmq*>(ctx_);
+    (*backend)->release_scratch(); // caller has drained prompt compute/upload lanes
+    delete backend;
 }
-Context::~Context() { delete (ggml_backend_cuda_context*) ctx_; }
-
 void Context::run(const Product& p, void* stream) {
     if (p.n <= 0 || p.max_rows <= 0) return;
-    const ggml_type t = (ggml_type) p.type;
-    const int64_t qk = ggml_blck_size(t), bpr = p.w_cols / qk;
-    const mmq_args a = {(const char*) p.w, t, (const int*) p.xq, p.ids, p.bounds, p.dst, nullptr,
-                        p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
-                        p.n, p.n, (int64_t) (p.expert_bytes / ggml_type_size(t)), 0, 0,
-                        1, 1, 0, 0, 0,
-                        p.max_rows, p.max_rows};
-    auto& ctx = *(ggml_backend_cuda_context*) ctx_;
-    const cudaStream_t s = (cudaStream_t) stream;
-    switch (t) {
-#ifdef STRATA_ORCA_Q4KS_MMQ
-        case GGML_TYPE_Q5_0: mul_mat_q_case<GGML_TYPE_Q5_0>(ctx, a, s); break;
-#endif
-        case GGML_TYPE_Q2_0: mul_mat_q_case<GGML_TYPE_Q2_0>(ctx, a, s); break;
-        case GGML_TYPE_IQ2_XXS: mul_mat_q_case<GGML_TYPE_IQ2_XXS>(ctx, a, s); break;
-        case GGML_TYPE_IQ2_XS: mul_mat_q_case<GGML_TYPE_IQ2_XS>(ctx, a, s); break;
-        case GGML_TYPE_IQ2_S: mul_mat_q_case<GGML_TYPE_IQ2_S>(ctx, a, s); break;
-        case GGML_TYPE_IQ3_XXS: mul_mat_q_case<GGML_TYPE_IQ3_XXS>(ctx, a, s); break;
-        case GGML_TYPE_IQ3_S: mul_mat_q_case<GGML_TYPE_IQ3_S>(ctx, a, s); break;
-        case GGML_TYPE_IQ4_NL: mul_mat_q_case<GGML_TYPE_IQ4_NL>(ctx, a, s); break;
-        case GGML_TYPE_IQ4_XS: mul_mat_q_case<GGML_TYPE_IQ4_XS>(ctx, a, s); break;
-        case GGML_TYPE_Q8_0: mul_mat_q_case<GGML_TYPE_Q8_0>(ctx, a, s); break;
-#ifdef STRATA_MMQ_Q23_K
-        case GGML_TYPE_Q2_K: mul_mat_q_case<GGML_TYPE_Q2_K>(ctx, a, s); break;
-        case GGML_TYPE_Q3_K: mul_mat_q_case<GGML_TYPE_Q3_K>(ctx, a, s); break;
-#endif
-#ifdef STRATA_MMQ_KQUANTS
-        case GGML_TYPE_Q4_K: mul_mat_q_case<GGML_TYPE_Q4_K>(ctx, a, s); break;
-        case GGML_TYPE_Q5_K: mul_mat_q_case<GGML_TYPE_Q5_K>(ctx, a, s); break;
-#if defined(__HIPCC__) || defined(STRATA_Q6K_EXPERTS)
-        case GGML_TYPE_Q6_K: mul_mat_q_case<GGML_TYPE_Q6_K>(ctx, a, s); break;
-#endif
-        case GGML_TYPE_Q5_1: mul_mat_q_case<GGML_TYPE_Q5_1>(ctx, a, s); break;
-#endif
-        default:
-            std::fprintf(stderr, "prefill mmq: type %d is not covered\n", (int) t);
-            std::exit(1);
-    }
-    ck(cudaGetLastError(), "mul_mat_q");
+    if (!supported(p.type)) throw std::invalid_argument("Qwen MMQ tensor type is not enabled");
+    const strata::runtime::MmqProduct product{p.w, p.type, p.w_rows, p.w_cols, p.expert_bytes, p.n,
+        p.xq, p.bounds, p.ids, p.total_rows, p.max_rows, p.destination_rows, p.dst, p.ld_dst};
+    (*static_cast<SharedMmq*>(ctx_))->run(product, stream);
 }
 
 void gather_native(const void* gate, const void* up, size_t gu_half_bytes, const void* down, size_t d_bytes,

@@ -1,0 +1,98 @@
+#include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/runtime/qwen4_tensor_views.hpp"
+#include "cpu_moe.hpp"
+#include "native_iq/iq_avx2.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <map>
+#include <stdexcept>
+#include <string>
+
+namespace cpu = strata::kernels::cpu;
+
+struct GgmlQ8KBlock {
+    float scale;
+    int8_t values[256];
+    int16_t sums[16];
+};
+static_assert(sizeof(GgmlQ8KBlock)==292);
+
+int main(int argc,char** argv) {
+    try {
+        if(argc!=2) throw std::invalid_argument("expected a Qwen4 GGUF shard path");
+        const auto model=strata::GgufModel::open(argv[1]);
+        std::map<int,float> max_error;
+        for(int layer=0;layer<40;++layer) {
+            const auto views=strata::runtime::qwen4_expert_views(model,layer);
+            cpu::NativeFmt fmt{};
+            std::string error;
+            if(!cpu::native_fmt(views.gate.type,views.down.type,2048,512,fmt,error))
+                throw std::runtime_error(error);
+            for(int id:{0,53,201}) for(bool down:{false,true}) {
+                const int type=down?fmt.d_type:fmt.gu_type;
+                const int64_t width=down?fmt.n_ff:fmt.n_embd;
+                const size_t row_bytes=down?fmt.d_row:fmt.gu_row;
+                const auto* weights=down?views.down.expert_data(id):views.gate.expert_data(id);
+                if((down?fmt.d_act:fmt.gu_act)!=15 || !cpu::iq256_supported(type)) continue;
+                auto dot=fmt;
+                dot.d_type=type;
+                dot.d_act=15;
+                dot.d_row=row_bytes;
+                dot.n_ff=width;
+                // Quantize through the same ggml Q8_K path used by decode.
+                std::array<float,2048> activation{};
+                for(int i=0;i<width;++i)
+                    activation[i]=std::sin(0.017f*static_cast<float>(id+i))*0.1f+
+                                  std::cos(0.051f*static_cast<float>(i+2*layer))*0.03f;
+                std::array<GgmlQ8KBlock,8> ggml{};
+                cpu::native_quant_h(dot,activation.data(),ggml.data());
+                std::array<GgmlQ8KBlock,8> vector_quant{};
+                cpu::q8k_quant_avx2(activation.data(),vector_quant.data(),width);
+                if(std::memcmp(ggml.data(),vector_quant.data(),(width/256)*sizeof(GgmlQ8KBlock))!=0)
+                    throw std::runtime_error("AVX2 Q8_K quantization differs from the native CPU path");
+                std::array<sq::Q8K,8> avx{};
+                constexpr std::array<int,8> pair_order{0,64,32,96,128,192,160,224};
+                for(int b=0;b<width/256;++b) {
+                    std::copy_n(ggml[b].values,256,avx[b].nat);
+                    for(size_t chunk=0;chunk<pair_order.size();++chunk)
+                        std::copy_n(ggml[b].values+pair_order[chunk],32,avx[b].pair+chunk*32);
+                    std::copy_n(ggml[b].sums,16,avx[b].bsums);
+                    avx[b].d=ggml[b].scale;
+                }
+                std::array<float,64> expected{},actual{};
+                cpu::native_down_rows_mapped(dot,weights,ggml.data(),expected.data(),0,64);
+                const void* input=avx.data();
+                float* output=actual.data();
+                cpu::iq256_rows(type,weights,row_bytes,static_cast<int>(width),&input,1,&output,0,64);
+                for(size_t i=0;i<actual.size();++i) {
+                    if(!std::isfinite(actual[i])) throw std::runtime_error("nonfinite expert projection");
+                    max_error[type]=std::max(max_error[type],std::abs(actual[i]-expected[i]));
+                }
+                if(!down) {
+                    const auto* up=views.up.expert_data(id);
+                    cpu::native_gu_rows_mapped(fmt,weights,up,ggml.data(),expected.data(),0,64);
+                    if(!cpu::iq256_gu_separate(type,weights,up,row_bytes,static_cast<int>(width),
+                                               input,actual.data(),0,64))
+                        throw std::runtime_error("paired gate/up missing for supported expert type");
+                    for(size_t i=0;i<actual.size();++i) {
+                        if(!std::isfinite(actual[i])) throw std::runtime_error("nonfinite paired gate/up");
+                        max_error[type]=std::max(max_error[type],std::abs(actual[i]-expected[i]));
+                    }
+                }
+            }
+        }
+        bool passed=!max_error.empty();
+        for(const auto& [type,error]:max_error) {
+            std::cout << "type=" << type << " max_abs=" << error << '\n';
+            passed=passed && error<0.0001f;
+        }
+        return passed?0:1;
+    } catch(const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

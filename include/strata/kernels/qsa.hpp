@@ -183,6 +183,12 @@ void qsa_step_fill(int32_t* host_step, int64_t pos, const QsaShapes& s);
 void kv_append(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, int64_t pos,
                const float* kcur, const float* vcur, const QsaShapes& s, void* stream);
 
+/// Append T consecutive FP32 K/V rows to the FP16 paged cache in one launch. Each K row must already be
+/// normed and rotary encoded. This is the resident-cache prefill form of kv_append; streamed KV uses its
+/// dedicated staging/resolve path instead.
+void kv_append_batch(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, int64_t pos0,
+                     const float* K, const float* V, int64_t T, const QsaShapes& s, void* stream);
+
 /// The selected cells through the page table into a contiguous scratch.
 ///
 ///   ids            (n_ids,) i32, logical cells, ASCENDING and unique as `topk_512` returns them
@@ -322,6 +328,9 @@ void qsa_gate_apply(const float* attn, const float* q_full, const QsaShapes& s, 
 /// The arithmetic is IDENTICAL to `qsa_gate_apply`'s up to the last step, and the multiply is in double in both
 /// - so switching between them changes exactly one rounding, which is the point.
 void qsa_gate_apply_f32(const float* attn, const float* q_full, const QsaShapes& s, float* out, void* stream);
+/// Token-major multi-row equivalent; preserves the FP64 gate arithmetic of qsa_gate_apply_f32.
+void qsa_gate_apply_f32_multi(const float* attn, const float* q_full, const QsaShapes& s,
+                              float* out, int64_t rows, void* stream);
 
 // ================= THE CAPTURABLE ENTRY POINTS =================
 //

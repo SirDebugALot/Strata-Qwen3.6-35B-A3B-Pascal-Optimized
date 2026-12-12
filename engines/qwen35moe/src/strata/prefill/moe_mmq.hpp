@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+namespace strata::runtime { class CudaResources; }
 
 namespace strata::prefill::mmq {
 
@@ -44,6 +45,7 @@ struct Product {
     const int32_t* bounds = nullptr;
     const int32_t* ids = nullptr;
     int64_t total_rows = 0, max_rows = 0;
+    int64_t destination_rows = 0;
     float* dst = nullptr;
     int64_t ld_dst = 0;
 };
@@ -52,6 +54,7 @@ struct Product {
 class Context {
 public:
     Context();
+    explicit Context(strata::runtime::CudaResources* resources);
     ~Context();
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;

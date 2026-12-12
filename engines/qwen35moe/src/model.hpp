@@ -10,6 +10,7 @@
 #pragma once
 
 #include "gguf.hpp"
+#include "strata/runtime/workspace.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -123,7 +124,8 @@ public:
     int64_t expert_bytes = 0;   // pinned host bytes of experts
 
     /// with_mtp: load the MTP block when the file has one.
-    bool load(const std::string& path, bool with_mtp, std::string& err);
+    bool load(const std::string& path, bool with_mtp, std::string& err,
+              strata::runtime::DeviceWorkspace* weights = nullptr);
     int64_t release_lm_head();  // returns device bytes lent; valid only when phase_lm_head is enabled
     void restore_lm_head();
     void embed(int token, float* out) const;   // dequantize one embedding row (host)
@@ -132,6 +134,9 @@ public:
     GgufFile gguf;
 
 private:
+    strata::runtime::DeviceWorkspace local_weights_;
+    strata::runtime::DeviceWorkspace* borrowed_weights_ = nullptr;
+    strata::runtime::DeviceWorkspace& weight_workspace() { return borrowed_weights_ ? *borrowed_weights_ : local_weights_; }
     uint8_t* dev_arena_ = nullptr;
     int64_t dev_used_ = 0, dev_cap_ = 0;
     std::vector<uint8_t*> pinned_;

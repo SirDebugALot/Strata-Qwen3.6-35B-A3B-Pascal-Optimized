@@ -103,15 +103,24 @@ struct PleOut {
 /// `ple_block: scratch: operation not permitted when stream is capturing`.  Same defect, same fix as
 /// `shared_expert`.
 uint64_t ple_block_scratch_bytes();
+// Qwen4 q4_lite uses 2048 hidden channels and four HC streams. The legacy
+// 2560-wide API remains available for existing callers.
+uint64_t ple_block_scratch_bytes_for_hidden(int n_embd);
 
 void ple_block(const float* emb, const float* hidden, const float* hist_rows, const PleWeights& w,
                PleOut& out, void* scratch, void* stream);
+void ple_block_for_hidden(int n_embd, const float* emb, const float* hidden, const float* hist_rows,
+                          const PleWeights& w, PleOut& out, void* scratch, void* stream,
+                          float* projected_key = nullptr, const float* projected_value = nullptr);
+bool ple_project_value_batch(const float* embeddings, const uint16_t* weights,
+                             uint16_t* rounded, float* values, int tokens, void* stream);
 
 /// Advance the row-fastest normalized history by one token: hist[r,c] = old_hist[r+1,c], then append
 /// normalized[c] at row NG_HIST-1. One thread owns each channel, making the in-place shift well-defined.
 /// hist and normalized must be nonnull, disjoint device regions of NG_HIST*NG_HC_DIM and NG_HC_DIM floats.
 /// Async on stream, allocation-free and capture-safe. Throws on null or overlapping regions.
 void ple_history_advance(float* hist, const float* normalized, void* stream);
+void ple_history_advance_for_hidden(int n_embd, float* hist, const float* normalized, void* stream);
 
 /// Whether the CUDA path is available.  The host hash and the table read work without it; the block does not.
 bool ple_block_available();

@@ -12,11 +12,11 @@ namespace strata::kernels {
 // The translation unit must use --use_fast_math, as the pinned CUDA oracle does.
 //
 // Shapes use GGUF order: n_in is the contiguous reduction dimension, n_out is
-// the weight row count, and ncols is the activation column/token count, 1..8
-// (plan v0.3 P3). Columns are contiguous: activation column j is x + j * n_in
+// the weight row count, and ncols is the activation column/token count, 1..16.
+// Columns are contiguous: activation column j is x + j * n_in
 // (its Q8_1 blocks at j * n_in / 32) and output column j is y + j * n_out. See
 // native_mmvq_set_multi_exact for how ncols > 1 relates to ncols == 1.
-// n_in must be a positive multiple of 32 for quantization/Q4_0/Q5_0/Q8_0/IQ4_NL,
+// Exact multi-column variants support 1..16 columns. n_in must be a positive multiple of 32 for quantization/Q4_0/Q5_0/Q8_0/IQ4_NL,
 // 64 for Q2_0, or 256 for the other formats. n_out must be positive. Weights remain
 // unmodified row-major GGUF blocks: Q3_K=110, Q4_K=144, Q5_K=176, Q6_K=210 and
 // IQ4_XS=136 bytes per 256 elements; Q2_0 is 18 bytes per 64 elements.
@@ -65,6 +65,20 @@ void native_iq4_xs_f32(const void* weights, const float* x, void* scratch_q8_1,
 
 void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream);
+
+// Experimental Pascal decode mapping for the Qwen4 GDN QKV projection (2048 -> 8192).
+// One warp owns each output row; a CTA stages the 2048-element Q8_1 activation once
+// and reuses it across 2, 4, or 8 rows. This preserves the baseline Q4_K/Q8_1 dot
+// expression and accumulation order. The generic native_q4_k_mmvq remains the default.
+struct NativeQ4KRowsInfo {
+    int registers_per_thread = 0;
+    int active_blocks_per_sm = 0;
+    int warps_per_block = 0;
+    std::size_t static_shared_bytes = 0;
+};
+void native_q4_k_mmvq_rows(const void* weights, const void* x_q8_1, float* y,
+                           int n_in, int n_out, int rows_per_block, void* stream);
+NativeQ4KRowsInfo native_q4_k_mmvq_rows_info(int rows_per_block);
 
 void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream);

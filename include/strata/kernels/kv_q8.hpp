@@ -31,6 +31,8 @@ inline uint64_t kv_q8_bytes_per_cell(const QsaShapes& s) {
 void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, const int32_t* page_table,
                        const int32_t* step, const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
                        const KvHostPools* host = nullptr);
+void kv_append_q8_batch(int8_t* k_q,int8_t* v_q,uint16_t* k_scale,uint16_t* v_scale,const int32_t* page_table,
+                        int64_t pos,const float* keys,const float* values,int tokens,const QsaShapes& s,void* stream);
 
 /// Gather step[kStepWidth] cells named by `ids` into FP16 scratch `[id][kv_head][head_dim]`; the grid is sized by
 /// `max_ids` (capacity), the kernel reads the real count from `step`.

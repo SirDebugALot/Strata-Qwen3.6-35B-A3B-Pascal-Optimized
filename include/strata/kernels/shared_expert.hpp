@@ -72,6 +72,18 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
 /// multi-column MMVQ, so the weights are read once; every token is bitwise `shared_expert` on that token.
 /// `x` (n_tok, n_embd) f32, `x_bf16` the same rounded (only read when the native BF16 gate is off), `gate`/`up`
 /// (n_tok, n_ff) scratch, `g` n_tok floats, `out` (n_tok, n_embd).  `nw.q8_1` must hold n_tok columns of n_embd.
+void shared_expert_activate(float* gate, const float* up, int count, void* stream);
+/// Write the gated result to the first half of each 512+512 GDN-style expert row.
+void qwen4_swiglu_split_inplace(float* gate_up,int rows,void* stream);
+void qwen4_gather_mmq_activation(const void* source,void* output,const int32_t* ids,
+                                int source_rows,int rows,int blocks,int block_bytes,void* stream);
+// False selects the native BF16 projection fallback without modifying out.
+bool qwen4_fuse_scalar_shared(int64_t n_embd,int64_t n_ff);
+bool qwen4_shared_scale_tile(int rows, const float* x, const uint16_t* weights,
+                             float* out, void* stream);
+void shared_expert_scale(int n_tok, const float* x, const uint16_t* x_bf16,
+                         const uint16_t* gate_inp_bf16, float* g, float* out,
+                         int64_t n_embd, void* stream);
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream);
@@ -97,5 +109,27 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
 /// it, because the sum has to happen once over all k and not once per worker.
 void moe_combine(const float* parts, const float* weights, const float* shared, float* y, int64_t n_embd,
                  int64_t k, void* stream);
+
+/// Exact double-accumulation counterpart of moe_combine for independent token rows. The routed `parts`
+/// tensor is contiguous [n_tok, k, n_embd]; weights/shared/output pointers may be independently allocated.
+/// This path is disabled when the opt-in native F32 combine contract is selected.
+struct MoeCombineMultiRow {
+    const float* weights = nullptr;
+    const float* shared = nullptr;
+    float* output = nullptr;
+};
+bool moe_combine_multi_supported(int64_t n_embd, int64_t k, int n_tok) noexcept;
+constexpr int kQwen4FusedFfnRows=64;
+struct Qwen4FusedFfnRow {
+    const float* weights;
+    const float* shared;
+    const float* inject;
+    float* residual;
+};
+void qwen4_fused_ffn_residual(const float* parts,const Qwen4FusedFfnRow* rows,int tokens,void* stream);
+void qwen4_fused_decode_ffn(const float* cpu_parts,const float* gpu_parts,unsigned gpu_mask,
+                           const Qwen4FusedFfnRow& row,void* stream);
+void moe_combine_multi(const float* parts, const MoeCombineMultiRow* rows, int64_t n_embd,
+                       int64_t k, int n_tok, void* stream);
 
 }  // namespace strata::kernels

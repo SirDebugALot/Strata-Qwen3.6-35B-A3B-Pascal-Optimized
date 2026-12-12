@@ -2,6 +2,7 @@
 // Exercises both legacy and opt-in host waits using the real pool and public handoff methods.
 #include "common.hpp"
 #include "cpu_moe.hpp"
+#include "strata/runtime/context.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -44,13 +45,14 @@ void stress(const char* completion, const char* prompt_completion, int workers, 
     set_env("STRATA_CPU_WORKER_SPINS", "0");
     auto mailbox = std::make_unique<sq::Mailbox>();
     auto result = std::make_unique<sq::Result>();
+    strata::runtime::RuntimeContext runtime;
     auto pool = std::make_unique<sq::CpuMoe>();
     std::array<uint64_t, 6> output{};
     std::array<int, 6> calls{};
     uint32_t sequence = 1;
     for (int lifecycle = 0; lifecycle < 3; ++lifecycle) {
         set_env("STRATA_PROMPT_COMPLETION_SPINS", prompt_completion);
-        pool->start(workers, 1, {sq::ExpertLayerDesc{}}, mailbox.get(), result.get(), false);
+        pool->start(workers, 1, {sq::ExpertLayerDesc{}}, mailbox.get(), result.get(), false, &runtime);
         // This deliberately invalid runtime value must never be parsed by a waiter or worker. The
         // explicit startup budget remains immutable until stop joins every worker, then restart reloads.
         set_env("STRATA_PROMPT_COMPLETION_SPINS", "not-a-runtime-setting");
@@ -102,7 +104,11 @@ void stress(const char* completion, const char* prompt_completion, int workers, 
         // Shutdown after completed work must wake idle workers, and the same pool must restart without
         // inheriting a stale job count, generation or callback. Concurrent host schedulers are unsupported.
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        // A mapped-mailbox callback may still be waiting for the GPU when its
+        // model is interrupted. Returning borrowed workers must cancel/drain it.
+        pool->begin_step(sequence + 1000000, 0, 1);
         pool->stop();
+        ++jobs;
         pool->stop();
     }
     sq::log("CPU completion wait lifecycle/publication PASS: setting=%s prompt=%s workers=%d",
