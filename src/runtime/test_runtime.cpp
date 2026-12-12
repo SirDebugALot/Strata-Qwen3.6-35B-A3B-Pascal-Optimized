@@ -68,7 +68,15 @@ public:
     }
 };
 std::string model_architecture(const std::string& path) { return path; }
-std::array<int32_t, 3> model_prompt_markers(const std::string&, int32_t*) { return {{-1, -1, -1}}; }
+std::array<int32_t, 3> model_prompt_markers(const std::string&, int32_t*, std::array<int32_t,2>*) { return {{-1, -1, -1}}; }
+// Keep this host-only scheduler test independent of GGUF and CUDA. The
+// dedicated test_model_metadata target exercises the real Qwen4 vocabulary.
+ModelMetadata inspect_model_metadata(const std::string&, bool) {
+    throw std::logic_error("unexpected GGUF inspection in host-only scheduler test");
+}
+std::unique_ptr<ModelExecutor> make_qwen4(const Options&, RuntimeContext&) {
+    throw std::logic_error("unexpected Qwen4 GPU construction in host-only scheduler test");
+}
 std::unique_ptr<ModelExecutor> make_qwen(const Options&, RuntimeContext& runtime) {
     if (fail_model_load) throw std::runtime_error("simulated tensor import failure");
     loaded = 1; return std::make_unique<Fake>(false, runtime);

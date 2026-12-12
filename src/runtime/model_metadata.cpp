@@ -115,11 +115,13 @@ std::vector<int32_t> model_stop_tokens(const std::string& path) {
     }
     return ids;
 }
-std::array<int32_t, 3> model_prompt_markers(const std::string& path, int32_t* assistant_role) {
+std::array<int32_t, 3> model_prompt_markers(const std::string& path, int32_t* assistant_role,
+                                          std::array<int32_t, 2>* think_markers) {
     const auto model = strata::GgufModel::open(path);
     const auto& file = model.meta();
-    const auto ids = file.token_ids({"<|im_start|>", "<|im_end|>", "\xC4\x8A", "assistant"});
+    const auto ids = file.token_ids({"<|im_start|>", "<|im_end|>", "\xC4\x8A", "assistant", "<think>", "</think>"});
     if (assistant_role) *assistant_role = ids[3];
+    if (think_markers) *think_markers = {{ids[4], ids[5]}};
     return {{ids[0], ids[1], ids[2]}};
 }
 }

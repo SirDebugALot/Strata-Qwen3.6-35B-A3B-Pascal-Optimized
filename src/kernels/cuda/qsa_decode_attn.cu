@@ -82,7 +82,7 @@ __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long lo
     } else load8_q4(p, value, row, d0, out);
 }
 
-template <int KV_MODE, int G, bool striped=false, int VBatch=4, bool Thin=false>
+template <int KV_MODE, int G, bool striped=false, int VBatch=4, bool Thin=false, int Cells=64, bool Page4=false>
 __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                              const int32_t* __restrict__ ids,
                                                              const int32_t* __restrict__ step, int n_kv_heads,
@@ -98,14 +98,14 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
     __shared__ __align__(16) float sq[G][HD];     // 12 KB: this KV head's query heads
-    __shared__ float sp[G][CHUNK];                // scores, then probabilities
+    __shared__ float sp[G][Cells];                // scores, then probabilities
     using Row = std::conditional_t<Thin,int,long long>;
-    __shared__ Row srow[CHUNK];             // pool row of each cell (page, kv head, slot)
+    __shared__ Row srow[Cells];             // pool row of each cell (page, kv head, slot)
     const int n_ids = __ldg(step + kStepWidth);
     const int chunk = blockIdx.x, kvh = blockIdx.y;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int c0 = chunk * CHUNK;
-    const int n_here = min(CHUNK, n_ids - c0);
+    const int c0 = chunk * Cells;
+    const int n_here = min(Cells, n_ids - c0);
     const int slot = kvh * n_chunks + chunk;
     if (n_here <= 0) {
         if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
@@ -123,9 +123,21 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     } else {
         for (int i = t; i < G * HD; i += THREADS) sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i];
     }
-    if (t < CHUNK) {
+    if (t < Cells) {
         long long r = -1;
-        if (t < n_here) {
+        if constexpr(Page4) {
+            // Broadcast only the lookup. Unaligned or partially selected
+            // pages still resolve each cell against its actual page index.
+            const int cell=t<n_here?ids[c0+t]:-1;
+            const int first=__shfl_sync(0xffffffffu,cell,0,4);
+            int page=-1;
+            if((lane&3)==0 && first>=0) page=p.page_table[first/4];
+            page=__shfl_sync(0xffffffffu,page,0,4);
+            if(cell>=0) {
+                if((cell>>2)!=(first>>2)) page=p.page_table[cell>>2];
+                if(page>=0) r=(static_cast<long long>(page)*n_kv_heads+kvh)*4+(cell&3);
+            }
+        } else if (t < n_here) {
             const int cell = ids[c0 + t];
             const long long page = (long long) p.page_table[cell / page_size];
             // a block the KV streaming could not make resident keeps page -1 (ctl[3]); its cells are masked
@@ -136,7 +148,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     }
     __syncthreads();
     // scores: each warp takes cells warp, warp+8, ...; each lane holds 8 of the 256 dimensions.
-    for (int c = warp; c < CHUNK; c += WARPS) {
+    for (int c = warp; c < Cells; c += WARPS) {
         if (c >= n_here || srow[c] < 0) {
             if (lane < G) sp[lane][c] = -FLT_MAX;
             continue;
@@ -157,12 +169,24 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     // per-head chunk max and exp-sum: warp w handles heads w and w+8.
     for (int h = warp; h < G; h += WARPS) {
         const float a = sp[h][lane], b = sp[h][lane + 32];
-        const float m = warp_max(fmaxf(a, b));
+        float hi=fmaxf(a,b);
+        if constexpr(Cells==128) hi=fmaxf(hi,fmaxf(sp[h][lane+64],sp[h][lane+96]));
+        const float m=warp_max(hi);
         const float ea = (lane < n_here && srow[lane] >= 0) ? __expf(a - m) : 0.0f;
         const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? __expf(b - m) : 0.0f;
         sp[h][lane] = ea;
         sp[h][lane + 32] = eb;
-        const float l = warp_sum(ea + eb);
+        float sum=ea+eb;
+        if constexpr(Cells==128) {
+#pragma unroll
+            for(int j=64;j<128;j+=32) {
+                const int i=lane+j;
+                const float v=i<n_here && srow[i]>=0?__expf(sp[h][i]-m):0.f;
+                sp[h][i]=v;
+                sum+=v;
+            }
+        }
+        const float l=warp_sum(sum);
         if (lane == 0) { part_m[slot * G + h] = m; part_l[slot * G + h] = l; }
     }
     __syncthreads();
@@ -575,7 +599,13 @@ static void qsa_decode_attn_batch_impl(const float* q, const QsaAttnPools& pools
     }
     const int kv_mode = pools.k_q4 != nullptr ? 2 : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3
                         : (pools.k_q != nullptr ? 1 : 0));
-    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
+    static const bool use4=qsa_opt("STRATA_QWEN4_QSA_PAGE4");
+    static const bool big=qsa_opt("STRATA_QWEN4_QSA_CHUNK128");
+    const bool tuned=kv_mode==1 && G==8 && striped_q8_enabled() && s.page_size==4 &&
+                     s.n_head_kv==2 && !gate.identity_q8_pair && n_q>1;
+    const bool two=tuned && big && cap>=128;
+    const int cells=two?128:CHUNK;
+    const int n_chunks=int((cap+cells-1)/cells);
     // per query: [acc: n_chunks*n_head*HD][m: n_chunks*n_head][l: n_chunks*n_head], all offsets from one stride
     const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
     float* part_acc = scratch;
@@ -584,7 +614,15 @@ static void qsa_decode_attn_batch_impl(const float* q, const QsaAttnPools& pools
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
-    if (kv_mode == 3)
+    if(tuned && (two || use4)) {
+        auto launch=[&]<int C,bool Pages>() {
+            attn_chunk_kernel<1,8,true,4,false,C,Pages><<<grid,THREADS,0,st>>>(q,pools,ids,steps,2,4,
+                scale,part_acc,part_m,part_l,n_chunks,(int)cap,stride,ids_stride);
+        };
+        if(!two) launch.template operator()<64,true>();
+        else if(use4) launch.template operator()<128,true>();
+        else launch.template operator()<128,false>();
+    } else if (kv_mode == 3)
         attn_chunk_kernel<3, G><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride, ids_stride);
     else if (kv_mode == 2)
@@ -606,7 +644,8 @@ static void qsa_decode_attn_batch_impl(const float* q, const QsaAttnPools& pools
     const dim3 merge((unsigned)s.n_head,(unsigned)n_q);
     if(gate.packed) {
         if(G!=8 || s.n_head!=16) throw std::invalid_argument("packed QSA requires 16 query heads");
-        qsa_merge_gated_q8(scratch,gate.q_full,gate.packed,(int)cap,gate.first,(int)n_q,gate.tokens,stream);
+        if(two) attn_merge_kernel<8,false,true><<<merge,HD,0,st>>>(part_acc,part_m,part_l,n_chunks,nullptr,stride,gate);
+        else qsa_merge_gated_q8(scratch,gate.q_full,gate.packed,(int)cap,gate.first,(int)n_q,gate.tokens,stream);
     } else if(shared && G==8 && n_chunks<=64)
         attn_merge_kernel<G,true><<<merge,HD,0,st>>>(part_acc,part_m,part_l,n_chunks,attn,stride);
     else

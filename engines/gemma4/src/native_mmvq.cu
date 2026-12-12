@@ -35,6 +35,8 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
+#include "../../../include/strata/kernels/sampler.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -279,7 +281,7 @@ __device__ __forceinline__ float q5_q8_dot(const Q5KBlock* __restrict__ bq5,
 
 // The generic ncols=1 oracle uses 4 warps and 1 row (or 4 rows for small K),
 // eight weight blocks per K iteration, warp-ascending shared sum, then XOR tree.
-template<bool SmallK>
+template<bool SmallK,bool Best=false>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
@@ -315,7 +317,20 @@ __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
 #pragma unroll
         for (int l = 0; l < WARPS - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
         tmp[i] = warp_sum(tmp[i]);
-        if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
+        if constexpr(!Best) {
+            if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
+        }
+    }
+    if constexpr(Best) {
+        // The normal 2048-wide head uses lane zero for every output.
+        if(threadIdx.x==0) {
+            RankedToken best{row0,tmp[0]};
+#pragma unroll
+            for(int i=1;i<ROWS;++i)
+                if(!isfinite(tmp[i]) || (isfinite(best.logit) && tmp[i]>best.logit))
+                    best={row0+i,tmp[i]};
+            reinterpret_cast<RankedToken*>(y)[blockIdx.x]=best;
+        }
     }
 }
 
@@ -2508,6 +2523,8 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
         gate, up, static_cast<Q81Block*>(x_q8_1), n_total);
     launch_check();
 }
+
+#include "../../../src/kernels/cuda/qwen4_head.cuh"
 
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {

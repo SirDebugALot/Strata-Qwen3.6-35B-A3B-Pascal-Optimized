@@ -479,6 +479,10 @@ bool gdn_layer_prefill(const WeightTable& tables, const ModelGeometry& g, int64_
     const WeightRef* conv=v.get("ssm_conv1d.weight"); const WeightRef* dt=v.get("ssm_dt.bias");
     const WeightRef* ssm_a=v.get("ssm_a"); const WeightRef* norm=v.get("ssm_norm.weight");
     const bool batch_alpha_beta = native_bf16_projections && !native_gdn_enabled() && qwen4_batched_gdn_ab_enabled();
+    scratch.joined_ready=false;
+    if(!batch_alpha_beta || !qwen4_gdn_sequence_prefill_enabled() || g.ssm_d_conv!=4 ||
+       g.ssm_k_heads!=16 || g.ssm_v_heads!=32 || g.ssm_state_size!=128)
+        scratch.joined_pair=nullptr;
     stage_mark_begin(layer,26,stream);
     if (std::getenv("STRATA_QWEN4_PREFILL_PROFILE_DETAIL")) {
         static bool printed[40]{};
@@ -498,9 +502,13 @@ bool gdn_layer_prefill(const WeightTable& tables, const ModelGeometry& g, int64_
         const bool qkv_sgemm = qkv_gemm && qkv_gemm_weight_scratch && qkv_gemm_rows > 0 &&
             qkv->native_type == 12 && dequant_bf16_supported(qkv->native_type) &&
             tokens <= kGdnPrefillTileMax && g.n_embd == 2048 && g.ssm_conv_channels == 8192;
-        if (!qkv_sgemm && scratch.dense_pair && tokens >= 32 &&
+        const bool try_pair=!qkv_sgemm && scratch.dense_pair && tokens>=32;
+        if(try_pair) stage_mark_begin(layer,20,stream);
+        const bool packed_pair=try_pair &&
             scratch.dense_pair(scratch.dense_context, *qkv, *gate, mixed, scratch.qkv, scratch.z,
-                               tokens, g.n_embd, g.ssm_conv_channels, g.ssm_value_dim, stream)) {
+                               tokens, g.n_embd, g.ssm_conv_channels, g.ssm_value_dim, stream);
+        if(try_pair) stage_mark_end(layer,20,stream);
+        if (packed_pair) {
             // The packed MMQ input is shared by QKV and the output gate.
         } else if (qkv_sgemm) {
             // Keep one converted Q4_K matrix live for this prompt tile. The following SGEMMs split only
@@ -613,11 +621,13 @@ bool gdn_layer_prefill(const WeightTable& tables, const ModelGeometry& g, int64_
             stage_mark_begin(layer,22,stream);
             if(tokens>=32 && g.ssm_conv_channels==8192 && g.ssm_k_heads==16 &&
                g.ssm_v_heads==32 && g.ssm_value_dim==4096 && g.ssm_state_size==128 &&
-               g.ssm_d_conv==4 && qwen4_env_enabled("STRATA_QWEN4_CONV_NORM_TILE")) {
+               g.ssm_d_conv==4 && (scratch.joined_ready || qwen4_env_enabled("STRATA_QWEN4_FAST_CONV") ||
+                                  qwen4_env_enabled("STRATA_QWEN4_CONV_NORM_TILE"))) {
                 // The scan writes scratch.y only after this pair of launches.
                 // Its T*4096 floats cover ceil(T/16)*3*8192 for every T>=32.
-                qwen4_conv_norm(b.conv_state,scratch.qkv,scratch.qkv,(const float*)conv->data,
-                                tokens,scratch.y,1e-6f,1.0f/std::sqrt(128.f),stream);
+                qwen4_conv_norm(b.conv_state,scratch.joined_ready?scratch.joined_pair:scratch.qkv,
+                                scratch.qkv,(const float*)conv->data,tokens,scratch.y,1e-6f,1.0f/std::sqrt(128.f),
+                                stream,scratch.joined_ready?scratch.z:nullptr,qwen4_env_enabled("STRATA_QWEN4_FAST_CONV"));
             } else {
                 gdn_conv_silu_sequence(b.conv_state,scratch.qkv,(const float*)conv->data,tokens,
                                        (int)g.ssm_conv_channels,(int)g.ssm_d_conv,stream);
@@ -1222,42 +1232,21 @@ uint64_t qsa_buffers_init(const ModelGeometry& g, int64_t max_cells, void* base,
 // **IT CANNOT BE USED WITH CAPTURED GRAPHS.**  An event record inside a stream capture is silently dropped
 // (round 199: 2 nodes for two kernels plus an event record, and the event never completed across a 41 ms
 // graph), so this is gated on the `--no-capture` path where the layers are ordinary launches.
-constexpr int STAGE_SLOTS = 34;
-
+constexpr int STAGE_SLOTS = 44;
 struct StageTimer {
-    static constexpr int kProjectionKinds=3, kProjectionSubtiles=32;
-    // Qwen4 mixer GR batching can split one prompt tile into as many as 128
-    // 16-row chunks. Keep one event pair per chunk so the HC breakdown sums
-    // the whole tile instead of silently retaining only its final chunk.
-    static constexpr int kSampledSlots=3, kPrefillSamples=128;
-    bool on = false;
-    cudaEvent_t a[64][STAGE_SLOTS] = {};
-    cudaEvent_t b[64][STAGE_SLOTS] = {};
-    bool recorded[64][STAGE_SLOTS] = {};
-    cudaEvent_t sample_a[64][kSampledSlots][kPrefillSamples] = {};
-    cudaEvent_t sample_b[64][kSampledSlots][kPrefillSamples] = {};
-    uint16_t sample_count[64][kSampledSlots] = {};
-    bool sample_open[64][kSampledSlots] = {};
-    uint64_t sample_overflow[kSampledSlots] = {};
-    bool samples_on = false;
-    cudaEvent_t projection_a[kProjectionKinds][kProjectionSubtiles] = {};
-    cudaEvent_t projection_b[kProjectionKinds][kProjectionSubtiles] = {};
-    int projection_count[kProjectionKinds] = {};
-    double projection_ms[kProjectionKinds] = {};
-    bool projection_on = false;
-    const char* names[STAGE_SLOTS] = {};
-    double prefill_ms[STAGE_SLOTS] = {};
-    int nslots = 0;
+    bool on=false, samples_on=false, collecting=false;
+    cudaEvent_t a[64][STAGE_SLOTS]={},b[64][STAGE_SLOTS]={};
+    bool recorded[64][STAGE_SLOTS]={};
+    struct Pair { cudaEvent_t start{},stop{}; int slot=-1; bool closed=false; };
+    // One pair per invocation, reused only after the tile is drained.
+    std::vector<Pair> events;
+    size_t used=0, open[64][STAGE_SLOTS]={};
+    uint64_t calls[STAGE_SLOTS]={}, measured[STAGE_SLOTS]={};
+    const char* names[STAGE_SLOTS]={};
+    double prefill_ms[STAGE_SLOTS]={};
+    int nslots=0;
 };
-
 static StageTimer g_st;
-
-static int sampled_stage_index(int slot) {
-    return slot == 27 ? 0 : (slot == 32 ? 1 : (slot == 33 ? 2 : -1));
-}
-static int sampled_stage_id(int sample) {
-    return sample == 0 ? 27 : (sample == 1 ? 32 : 33);
-}
 
 bool stage_timing_enable() {
     if (g_st.on) return true;
@@ -1278,180 +1267,81 @@ void stage_timing_name(int slot, const char* name) {
     }
 }
 
-void stage_mark_begin(int64_t layer, int slot, void* stream) {
-    const int sampled_slot = sampled_stage_index(slot);
-    if (g_st.samples_on && layer >= 0 && layer < 64 && sampled_slot >= 0) {
-        const uint16_t sample = g_st.sample_count[layer][sampled_slot];
-        if (sample >= StageTimer::kPrefillSamples) {
-            ++g_st.sample_overflow[sampled_slot];
-            g_st.sample_open[layer][sampled_slot] = false;
-            return;
-        }
-        cudaEventRecord(g_st.sample_a[layer][sampled_slot][sample], (cudaStream_t)stream);
-        g_st.sample_open[layer][sampled_slot] = true;
-        return;
-    }
-    st_begin(layer, slot, stream);
+void stage_mark_begin(int64_t layer,int slot,void* stream) {
+    if(!g_st.on || layer<0 || layer>=64 || slot<0 || slot>=STAGE_SLOTS) return;
+    if(!g_st.collecting || slot<16) { st_begin(layer,slot,stream); return; }
+    ++g_st.calls[slot];
+    auto& index=g_st.open[layer][slot];
+    index=0;
+    if(g_st.used==g_st.events.size()) return;
+    auto& e=g_st.events[g_st.used];
+    if(cudaEventRecord(e.start,(cudaStream_t)stream)!=cudaSuccess) return;
+    e.slot=slot; e.closed=false;
+    index=++g_st.used;
 }
-void stage_mark_end(int64_t layer, int slot, void* stream) {
-    const int sampled_slot = sampled_stage_index(slot);
-    if (g_st.samples_on && layer >= 0 && layer < 64 && sampled_slot >= 0) {
-        const uint16_t sample = g_st.sample_count[layer][sampled_slot];
-        if (sample >= StageTimer::kPrefillSamples || !g_st.sample_open[layer][sampled_slot]) return;
-        cudaEventRecord(g_st.sample_b[layer][sampled_slot][sample], (cudaStream_t)stream);
-        ++g_st.sample_count[layer][sampled_slot];
-        g_st.sample_open[layer][sampled_slot] = false;
-        return;
-    }
-    st_end(layer, slot, stream);
+void stage_mark_end(int64_t layer,int slot,void* stream) {
+    if(!g_st.on || layer<0 || layer>=64 || slot<0 || slot>=STAGE_SLOTS) return;
+    if(!g_st.collecting || slot<16) { st_end(layer,slot,stream); return; }
+    auto& index=g_st.open[layer][slot];
+    if(!index) return;
+    auto& e=g_st.events[index-1];
+    e.closed=cudaEventRecord(e.stop,(cudaStream_t)stream)==cudaSuccess;
+    index=0;
 }
-
 bool stage_timing_prefill_samples_enable() {
-    if (!g_st.on) return false;
-    if (g_st.samples_on) return true;
-    for (int l = 0; l < 64; ++l) {
-        for (int s = 0; s < StageTimer::kSampledSlots; ++s) {
-            for (int i = 0; i < StageTimer::kPrefillSamples; ++i) {
-                if (cudaEventCreate(&g_st.sample_a[l][s][i]) != cudaSuccess ||
-                    cudaEventCreate(&g_st.sample_b[l][s][i]) != cudaSuccess) {
-                    for (int ll = 0; ll < 64; ++ll) {
-                        for (int ss = 0; ss < StageTimer::kSampledSlots; ++ss) {
-                            for (int ii = 0; ii < StageTimer::kPrefillSamples; ++ii) {
-                                if (g_st.sample_a[ll][ss][ii]) cudaEventDestroy(g_st.sample_a[ll][ss][ii]);
-                                if (g_st.sample_b[ll][ss][ii]) cudaEventDestroy(g_st.sample_b[ll][ss][ii]);
-                                g_st.sample_a[ll][ss][ii] = nullptr;
-                                g_st.sample_b[ll][ss][ii] = nullptr;
-                            }
-                        }
-                    }
-                    return false;
-                }
+    if(!g_st.on || g_st.samples_on) return g_st.samples_on;
+    g_st.events.resize(32768);
+    for(auto& e:g_st.events) {
+        if(cudaEventCreate(&e.start)!=cudaSuccess || cudaEventCreate(&e.stop)!=cudaSuccess) {
+            for(auto& pair:g_st.events) {
+                if(pair.start) cudaEventDestroy(pair.start);
+                if(pair.stop) cudaEventDestroy(pair.stop);
             }
+            g_st.events.clear();
+            return false;
         }
     }
-    g_st.samples_on = true;
-    return true;
+    return g_st.samples_on=true;
 }
-
 void stage_timing_prefill_reset() {
-    for (int s = 16; s < STAGE_SLOTS; ++s) {
-        g_st.prefill_ms[s] = 0.0;
-        for (int l = 0; l < 64; ++l) g_st.recorded[l][s] = false;
-    }
-    for (int l = 0; l < 64; ++l) {
-        for (int s = 0; s < StageTimer::kSampledSlots; ++s) {
-            g_st.sample_count[l][s] = 0;
-            g_st.sample_open[l][s] = false;
-        }
-    }
-    for (int s = 0; s < StageTimer::kSampledSlots; ++s) g_st.sample_overflow[s] = 0;
-    for (int p = 0; p < StageTimer::kProjectionKinds; ++p) {
-        g_st.projection_ms[p] = 0.0;
-        g_st.projection_count[p] = 0;
+    g_st.collecting=g_st.samples_on;
+    g_st.used=0;
+    for(auto& row:g_st.open) for(auto& i:row) i=0;
+    for(int s=16;s<STAGE_SLOTS;++s) {
+        g_st.prefill_ms[s]=0;
+        g_st.measured[s]=g_st.calls[s]=0;
     }
 }
-
-bool stage_timing_prefill_projections_enable() {
-    if (!g_st.on && !stage_timing_enable()) return false;
-    if (g_st.projection_on) return true;
-    for (int p = 0; p < StageTimer::kProjectionKinds; ++p) {
-        for (int t = 0; t < StageTimer::kProjectionSubtiles; ++t) {
-            if (cudaEventCreate(&g_st.projection_a[p][t]) != cudaSuccess ||
-                cudaEventCreate(&g_st.projection_b[p][t]) != cudaSuccess) {
-                for (int q = 0; q < StageTimer::kProjectionKinds; ++q) {
-                    for (int u = 0; u < StageTimer::kProjectionSubtiles; ++u) {
-                        if (g_st.projection_a[q][u]) cudaEventDestroy(g_st.projection_a[q][u]);
-                        if (g_st.projection_b[q][u]) cudaEventDestroy(g_st.projection_b[q][u]);
-                        g_st.projection_a[q][u] = nullptr;
-                        g_st.projection_b[q][u] = nullptr;
-                    }
-                }
-                return false;
-            }
-        }
-    }
-    g_st.projection_on = true;
-    return true;
+bool stage_timing_prefill_projections_enable() { return stage_timing_prefill_samples_enable(); }
+void stage_mark_prefill_projection_begin(int64_t l,int p,int,void* stream) {
+    if(g_st.collecting && p>=0 && p<3) stage_mark_begin(l,36+p,stream);
 }
-
-void stage_mark_prefill_projection_begin(int64_t layer, int projection, int subtile, void* stream) {
-    if (!g_st.projection_on || layer != 0 || projection < 0 || projection >= StageTimer::kProjectionKinds ||
-        subtile < 0 || subtile >= StageTimer::kProjectionSubtiles) return;
-    cudaEventRecord(g_st.projection_a[projection][subtile], (cudaStream_t)stream);
-    g_st.projection_count[projection] = std::max(g_st.projection_count[projection], subtile + 1);
+void stage_mark_prefill_projection_end(int64_t l,int p,int,void* stream) {
+    if(g_st.collecting && p>=0 && p<3) stage_mark_end(l,36+p,stream);
 }
-
-void stage_mark_prefill_projection_end(int64_t layer, int projection, int subtile, void* stream) {
-    if (!g_st.projection_on || layer != 0 || projection < 0 || projection >= StageTimer::kProjectionKinds ||
-        subtile < 0 || subtile >= StageTimer::kProjectionSubtiles) return;
-    cudaEventRecord(g_st.projection_b[projection][subtile], (cudaStream_t)stream);
-}
-
 void stage_timing_prefill_accumulate() {
-    if (!g_st.on) return;
-    // Profiling-only fence: collect tile-local event pairs before the next tile
-    // overwrites them. This path is never enabled in timed production runs.
-    cudaDeviceSynchronize();
-    for (int s = 16; s < STAGE_SLOTS; ++s) {
-        for (int64_t l = 0; l < 40; ++l) {
-            if (!g_st.recorded[l][s]) continue;
-            float ms = 0.0f;
-            if (cudaEventElapsedTime(&ms, g_st.a[l][s], g_st.b[l][s]) == cudaSuccess)
-                g_st.prefill_ms[s] += ms;
-            g_st.recorded[l][s] = false;
+    // Called after the prompt stream's tile completion, including partial tiles.
+    for(size_t i=0;i<g_st.used;++i) {
+        const auto& e=g_st.events[i];
+        float ms=0;
+        if(e.closed && cudaEventElapsedTime(&ms,e.start,e.stop)==cudaSuccess) {
+            g_st.prefill_ms[e.slot]+=ms;
+            ++g_st.measured[e.slot];
         }
     }
-    if (g_st.samples_on) {
-        for (int l = 0; l < 40; ++l) {
-            for (int s = 0; s < StageTimer::kSampledSlots; ++s) {
-                for (uint16_t i = 0; i < g_st.sample_count[l][s]; ++i) {
-                    float ms = 0.0f;
-                    if (cudaEventElapsedTime(&ms, g_st.sample_a[l][s][i], g_st.sample_b[l][s][i]) == cudaSuccess)
-                        g_st.prefill_ms[sampled_stage_id(s)] += ms;
-                }
-                g_st.sample_count[l][s] = 0;
-                g_st.sample_open[l][s] = false;
-            }
-        }
-    }
-    for (int p = 0; p < StageTimer::kProjectionKinds; ++p) {
-        for (int t = 0; t < g_st.projection_count[p]; ++t) {
-            float ms = 0.0f;
-            if (cudaEventElapsedTime(&ms, g_st.projection_a[p][t], g_st.projection_b[p][t]) == cudaSuccess)
-                g_st.projection_ms[p] += ms;
-        }
-        g_st.projection_count[p] = 0;
-    }
+    g_st.used=0;
 }
-
-void stage_timing_prefill_report(int64_t prompt_tokens) {
-    if (!g_st.on) return;
-    double total = 0.0;
-    // QSA slots 16/17 and 19 are nested inside the QSA total (18); slot 26 is
-    // the GDN total. Keep the parent totals in the subtotal and show children
-    // as diagnostics without double-counting them.
-    for (int s = 16; s < STAGE_SLOTS; ++s)
-        if (s != 16 && s != 17 && s != 19 && s != 26 && s != 32 && s != 33)
-            total += g_st.prefill_ms[s];
-    std::fprintf(stderr, "Qwen4 PREFILL_STAGE_PROFILE prompt_tokens=%lld (CUDA stream ms summed across tiles/layers):\n",
-                 (long long) prompt_tokens);
-    for (int s = 16; s < STAGE_SLOTS; ++s) {
-        const double ms = g_st.prefill_ms[s];
-        const bool nested = s == 16 || s == 17 || s == 19 || s == 26 || s == 32 || s == 33;
-        std::fprintf(stderr, "  %-24s %9.3f ms  %7.3f ms/token  %5.1f%% of measured stages\n",
-                     g_st.names[s] ? g_st.names[s] : "(unnamed)", ms,
-                     prompt_tokens > 0 ? ms / prompt_tokens : 0.0,
-                     (!nested && total > 0.0) ? 100.0 * ms / total : 0.0);
-    }
-    std::fprintf(stderr, "  %-24s %9.3f ms\n", "subtotal (nested phases excluded)", total);
-    if (g_st.sample_overflow[0] || g_st.sample_overflow[1] || g_st.sample_overflow[2])
-        std::fprintf(stderr, "  sampled-event overflow: HC total=%llu row prep=%llu GR batch=%llu (reported times are incomplete)\n",
-            (unsigned long long)g_st.sample_overflow[0], (unsigned long long)g_st.sample_overflow[1],
-            (unsigned long long)g_st.sample_overflow[2]);
-    static const char* projection_names[StageTimer::kProjectionKinds]={"layer0 qkv projection","layer0 gate projection","layer0 ssm_out projection"};
-    std::fprintf(stderr,"Qwen4 GDN projection split (layer 0 sampled across prompt tiles):\n");
-    for(int p=0;p<StageTimer::kProjectionKinds;++p)
-        std::fprintf(stderr,"  %-24s %9.3f ms\n",projection_names[p],g_st.projection_ms[p]);
+void stage_timing_prefill_report(int64_t tokens) {
+    g_st.collecting=false;
+    const auto* m=g_st.prefill_ms;
+    std::fprintf(stderr,"Qwen4 PREFILL_STAGE_PROFILE prompt_tokens=%lld, inclusive stream times\n",(long long)tokens);
+    for(int s=16;s<STAGE_SLOTS;++s) if(g_st.calls[s])
+        std::fprintf(stderr,"  %2d %-32s %9.3f ms calls=%llu measured=%llu dropped=%llu\n",
+            s,g_st.names[s]?g_st.names[s]:"unnamed",m[s],(unsigned long long)g_st.calls[s],
+            (unsigned long long)g_st.measured[s],(unsigned long long)(g_st.calls[s]-g_st.measured[s]));
+    std::fprintf(stderr,"  mixer parents %.3f ms; GDN residual %.3f ms; QSA residual %.3f ms; HC residual %.3f ms\n",
+        m[18]+m[26]+m[27],m[26]-m[20]-m[21]-m[22]-m[23]-m[24]-m[25],
+        m[18]-m[19]-m[34]-m[35],m[27]-m[32]-m[33]);
 }
 
 static void st_begin(int64_t layer, int slot, void* stream) {
@@ -2025,11 +1915,14 @@ bool qsa_layer_prefill(const WeightTable& tables,const ModelGeometry& g,int64_t 
         }
         int32_t* sparse_ids=nullptr;
         if(sparse_batch) {
+            stage_mark_begin(layer,34,stream);
             // K has already been appended. Reuse its 512 floats per row
             // for the indexer's 4 x 128 query, in the same stream.
             float* iq=scratch.k;
             const int64_t dim=g.idx_key_dim, heads=g.idx_q_heads;
-            bf16_gemv_fp32_mmvf_multi(mixed,g.n_embd,(const uint16_t*)idx_query->data,
+            if(scratch.index_query && heads*dim==512 && tokens>=32)
+                scratch.index_query(scratch.dense_context,(const uint16_t*)idx_query->data,mixed,iq,tokens,stream);
+            else bf16_gemv_fp32_mmvf_multi(mixed,g.n_embd,(const uint16_t*)idx_query->data,
                                      iq,heads*dim,g.n_embd,heads*dim,tokens,stream);
             if(cudaMemcpy2DAsync(scratch.positions,heads*sizeof(int32_t),scratch.host_pos,
                     g.n_head*sizeof(int32_t),heads*sizeof(int32_t),tokens,cudaMemcpyHostToDevice,
@@ -2053,6 +1946,7 @@ bool qsa_layer_prefill(const WeightTable& tables,const ModelGeometry& g,int64_t 
                              scratch.attn_scratch,stream,sparse_blocks);
             qsa_block_topk(scratch.attn_scratch,scratch.steps,tokens,sparse_blocks,cap,shapes,sparse_ids,stream);
             stage_mark_end(layer,16,stream);
+            stage_mark_end(layer,34,stream);
             static bool reported=false;
             if(!reported) {
                 std::fprintf(stderr,"QSA sparse batch: pos=%lld rows=%d blocks=%lld cap=%lld\n",
@@ -2128,21 +2022,29 @@ bool qsa_layer_prefill(const WeightTable& tables,const ModelGeometry& g,int64_t 
                 }
                 continue;
             }
-            if(cudaMemcpy2DAsync(scratch.q_batch,(size_t)g.head_dim*sizeof(float),qfull,
-                    (size_t)2*g.head_dim*sizeof(float),(size_t)g.head_dim*sizeof(float),
-                    (size_t)count*g.n_head,cudaMemcpyDeviceToDevice,(cudaStream_t)stream)!=cudaSuccess) {
-                err="qsa_layer_prefill: batched QSA query split failed"; return false;
+            stage_mark_begin(layer,35,stream);
+            static const bool fused_query=qwen4_env_enabled("STRATA_QWEN4_QUERY_FUSE");
+            if(fused_query && g.head_dim==256 && shapes.n_rot==64 && !native_rope_enabled() && !native_qsa_enabled()) {
+                qsa_prepare_query(qfull,scratch.q_batch,(const float*)w_qn->data,count*(int)g.n_head,
+                    st.cos_tab,st.sin_tab,scratch.positions+(size_t)first*g.n_head,stream);
+            } else {
+                if(cudaMemcpy2DAsync(scratch.q_batch,(size_t)g.head_dim*sizeof(float),qfull,
+                        (size_t)2*g.head_dim*sizeof(float),(size_t)g.head_dim*sizeof(float),
+                        (size_t)count*g.n_head,cudaMemcpyDeviceToDevice,(cudaStream_t)stream)!=cudaSuccess) {
+                    err="qsa_layer_prefill: batched QSA query split failed"; return false;
+                }
+                if(native_qsa_enabled()) native_qsa_rms_norm_weighted(scratch.q_batch,(const float*)w_qn->data,
+                    scratch.q_batch,(int)g.head_dim,count*(int)g.n_head,1e-6f,stream);
+                else rms_norm_weighted(scratch.q_batch,(const float*)w_qn->data,
+                    (int64_t)count*g.n_head,g.head_dim,1e-6f,stream);
+                if(native_rope_enabled()) native_rope_apply(scratch.q_batch,scratch.q_batch,count*(int)g.n_head,
+                    (int)g.head_dim,(int)shapes.n_rot,rope_scaling(),scratch.positions+(size_t)first*g.n_head,stream);
+                else rope_neox_apply(scratch.q_batch,scratch.q_batch,(int64_t)count*g.n_head,
+                    (int)g.head_dim,(int)shapes.n_rot,st.cos_tab,st.sin_tab,
+                    scratch.positions+(size_t)first*g.n_head,stream);
             }
-            if(native_qsa_enabled()) native_qsa_rms_norm_weighted(scratch.q_batch,(const float*)w_qn->data,
-                scratch.q_batch,(int)g.head_dim,count*(int)g.n_head,1e-6f,stream);
-            else rms_norm_weighted(scratch.q_batch,(const float*)w_qn->data,
-                (int64_t)count*g.n_head,g.head_dim,1e-6f,stream);
-            if(native_rope_enabled()) native_rope_apply(scratch.q_batch,scratch.q_batch,count*(int)g.n_head,
-                (int)g.head_dim,(int)shapes.n_rot,rope_scaling(),scratch.positions+(size_t)first*g.n_head,stream);
-            else rope_neox_apply(scratch.q_batch,scratch.q_batch,(int64_t)count*g.n_head,
-                (int)g.head_dim,(int)shapes.n_rot,st.cos_tab,st.sin_tab,
-                scratch.positions+(size_t)first*g.n_head,stream);
             const int64_t active_cap=qsa_selection_width(pos+first+count,shapes);
+            stage_mark_end(layer,35,stream);
             stage_mark_begin(layer,19,stream);
             if(shared_kv_aq2 && count>=2) {
                 static bool reported_shared=false;

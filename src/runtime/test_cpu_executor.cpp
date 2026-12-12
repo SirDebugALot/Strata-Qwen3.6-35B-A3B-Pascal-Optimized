@@ -217,6 +217,18 @@ int main() {
         stress(workers, caller, 0, budget, batches);
         stress(workers, caller, 20000, budget, batches);
     }
+    {
+        CpuExecutor pool(6,true,0);
+        std::atomic<int> done_count{0};
+        bool caught=false;
+        try {
+            pool.run_with_submission(1024,[&](int){++done_count;},
+                []{throw std::runtime_error("submit");});
+        } catch(const std::runtime_error&) { caught=true; }
+        check(caught && done_count==1024,"submission failure must drain workers");
+        pool.run_with_submission(12,[&](int){++done_count;},[&]{++done_count;});
+        check(done_count==1037,"recovery after failed submission");
+    }
     bool failed_init = false;
     try { CpuExecutor pool(6, false, 0, [](int i) { if (i == 3) throw std::runtime_error("init"); }); }
     catch (const std::runtime_error&) { failed_init = true; }

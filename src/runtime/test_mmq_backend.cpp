@@ -1,8 +1,10 @@
 #include "strata/runtime/cuda_resources.hpp"
 #include "strata/runtime/mmq_backend.hpp"
 #include "strata/kernels/gdn.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/rope.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -57,6 +59,74 @@ static void device_candidates(CudaResources& resources) {
     std::cout<<"PASS: device candidates, ties, tail, NaN, k=1/20/64\n";
 }
 
+static void query_qwen4(CudaResources& resources) {
+    using namespace strata::kernels;
+    constexpr int rows=131;
+    auto& mem=resources.workspace(CudaResources::Workspace::Prompt);
+    auto s=resources.compute();
+    auto data=[&](int n,float scale) {
+        std::vector<float> v(n);
+        for(int i=0;i<n;++i) v[i]=std::sin(scale*(i%971));
+        auto* d=static_cast<float*>(mem.allocate(n*4,"query test"));
+        cuda_ok(cudaMemcpyAsync(d,v.data(),n*4,cudaMemcpyHostToDevice,s));
+        resources.drain();
+        return d;
+    };
+    auto* x=data(rows*512,.31f);
+    auto* ref=data(rows*256,0.f);
+    auto* fused=data(rows*256,.11f);
+    auto* w=data(256,.47f);
+    auto* co=data(rows*32,.92f);
+    auto* si=data(rows*32,.85f);
+    std::vector<int> positions(rows);
+    for(int j=0;j<rows;++j) positions[j]=(rows-1-j)/16;
+    auto* ids=static_cast<int*>(mem.allocate(rows*4,"Q positions"));
+    cuda_ok(cudaMemcpyAsync(ids,positions.data(),rows*4,cudaMemcpyHostToDevice,s));
+    cuda_ok(cudaMemcpy2DAsync(ref,256*4,x,512*4,256*4,rows,cudaMemcpyDeviceToDevice,s));
+    rms_norm_weighted(ref,w,rows,256,1e-6f,s);
+    rope_neox_apply(ref,ref,rows,256,64,co,si,ids,s);
+    qsa_prepare_query(x,fused,w,rows,co,si,ids,s);
+    resources.drain();
+    std::vector<unsigned> a(rows*256),b(rows*256);
+    cuda_ok(cudaMemcpy(a.data(),ref,a.size()*4,cudaMemcpyDeviceToHost));
+    cuda_ok(cudaMemcpy(b.data(),fused,b.size()*4,cudaMemcpyDeviceToHost));
+    check(a==b,"packed query norm and rotation differ");
+    mem.clear();
+}
+static void head_qwen4(CudaResources& resources) {
+    using namespace strata::kernels;
+    constexpr int n=1028;
+    auto& mem=resources.workspace(CudaResources::Workspace::Prompt);
+    auto s=resources.compute();
+    std::vector<unsigned char> weights(n*8*176);
+    auto* w=mem.allocate(weights.size(),"head W");
+    auto* x=mem.allocate(native_q8_1_bytes(2048),"head X");
+    auto* y=static_cast<float*>(mem.allocate(n*4,"head logits"));
+    auto* result=static_cast<RankedToken*>(mem.allocate(2*sizeof(RankedToken),"head out"));
+    cuda_ok(cudaMemsetAsync(x,1,native_q8_1_bytes(2048),s));
+    for(int mode=0;mode<3;++mode) {
+        if(mode==1) {
+            std::fill(weights.end()-8*176,weights.end(),1);
+            for(int i=0;i<8;++i) weights[weights.size()-(i+1)*176+1]=0x3c;
+        }
+        if(mode==2) weights[1]=0x7e; // half NaN
+        cuda_ok(cudaMemcpyAsync(w,weights.data(),weights.size(),cudaMemcpyHostToDevice,s));
+        std::vector<float> ref(n);
+        native_q5_k_mmvq(w,x,y,2048,n,1,s);
+        cuda_ok(cudaMemcpyAsync(ref.data(),y,n*4,cudaMemcpyDeviceToHost,s));
+        native_q5_head_argmax(w,x,y,result,n,s);
+        RankedToken host[2];
+        cuda_ok(cudaMemcpyAsync(host,result,sizeof(host),cudaMemcpyDeviceToHost,s));
+        resources.drain();
+        check(host[1].id==(mode==2),"Q5 head NaN flag mismatch");
+        if(mode<2) {
+            auto it=std::max_element(ref.begin(),ref.end());
+            check(host[0].id==it-ref.begin() && host[0].logit==*it,"Q5 head argmax mismatch");
+            check(host[0].id==(mode?n-1:0),"Q5 head tie or last warp");
+        }
+    }
+    mem.clear();
+}
 static void conv_qwen4(CudaResources& resources,int rows) {
     using namespace strata::kernels;
     auto& arena=resources.workspace(CudaResources::Workspace::Prompt);
@@ -90,6 +160,20 @@ static void conv_qwen4(CudaResources& resources,int rows) {
     };
     equal(a,b,3*width,"conv history differs");
     equal(x,z,rows*width,"conv QKV differs");
+    if(rows>=32) {
+        auto* c=init(3*width,.37f);
+        auto* raw=init(rows*width,.017f);
+        auto* joined=init(rows*12288,.123f);
+        auto* gate=init(rows*4096,0.f);
+        auto* reference=init(rows*4096,.91f);
+        cuda_ok(cudaMemcpy2DAsync(joined,12288*4,raw,width*4,width*4,rows,cudaMemcpyDeviceToDevice,stream));
+        cuda_ok(cudaMemcpy2DAsync(joined+width,12288*4,reference,4096*4,4096*4,rows,cudaMemcpyDeviceToDevice,stream));
+        qwen4_conv_norm(c,joined,z,w,rows,scratch,1e-6f,scale,stream,gate);
+        resources.drain();
+        equal(a,c,3*width,"joined conv history differs");
+        equal(x,z,rows*width,"joined conv QKV differs");
+        equal(gate,reference,rows*4096,"joined gate differs");
+    }
     arena.clear();
     std::cout<<"PASS: conv QKV and history rows="<<rows<<'\n';
 }
@@ -300,8 +384,10 @@ int main() {
                 if(cycle==0) {
                     fused_quantization(resources);
                     device_candidates(resources);
+                    query_qwen4(resources);
+                    head_qwen4(resources);
                     for(int rows:{1,7,32,127,128,512}) fused_qwen4(resources,rows);
-                    for(int rows:{1,32,33,47,48,127,128,511,512}) conv_qwen4(resources,rows);
+                    for(int rows:{1,32,33,47,48,127,128,511,512,513}) conv_qwen4(resources,rows);
                 }
                 auto first = acquire_mmq_backend(&resources);
                 weak = first;

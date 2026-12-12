@@ -114,6 +114,32 @@ __global__ void rope_neox_kernel(const float* __restrict__ x, float* __restrict_
 
 }  // namespace
 
+// Qwen4 HC mixer produces [row, head, Q|gate]. The gate must remain
+// available for the final gated merge. Keep the RMS warp reduction order.
+static __global__ void qsa_prepare_query_kernel(const float* packed,float* out,const float* gamma,
+        int rows,const float* co,const float* si,const int* pos,const int32_t* table) {
+    const int r=(blockIdx.x*blockDim.x+threadIdx.x)/32, lane=threadIdx.x&31;
+    if(r>=rows) return;
+    float x[8],sum=0;
+#pragma unroll
+    for(int j=0;j<8;++j) {
+        x[j]=packed[r*512+lane+j*32];
+        sum+=x[j]*x[j];
+    }
+    for(int off=16;off;off>>=1) sum+=__shfl_down_sync(0xffffffffu,sum,off);
+    const float inv=__shfl_sync(0xffffffffu,rsqrtf(sum/256.f+1e-6f),0);
+#pragma unroll
+    for(int j=0;j<8;++j) x[j]=(x[j]*gamma[lane+j*32])*inv;
+    const size_t offset=size_t(mrope_pos(table,pos[r],lane))*32+lane;
+    rope_neox_pair(x[0],x[1],co[offset],si[offset],out[r*256+lane],out[r*256+lane+32]);
+#pragma unroll
+    for(int j=2;j<8;++j) out[r*256+lane+j*32]=x[j];
+}
+void qsa_prepare_query(const float* packed,float* out,const float* gamma,int rows,
+                       const float* co,const float* si,const int* pos,void* stream) {
+    if(rows>0) qsa_prepare_query_kernel<<<(rows+3)/4,128,0,(cudaStream_t)stream>>>(
+        packed,out,gamma,rows,co,si,pos,mrope_table());
+}
 void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int n_rot, const float* cos_tab,
                      const float* sin_tab, const int* pos, void* stream) {
     if (rows <= 0 || n_rot <= 0) return;

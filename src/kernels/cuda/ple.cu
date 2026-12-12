@@ -14,6 +14,7 @@
 // The opt-in native BF16 path replaces only ple_value with the pinned CUDA single-token BF16/F32 MMVF.
 // A separate opt-in native postops path follows the pinned CUDA arithmetic after both projections.
 #include "strata/kernels/ple.hpp"
+#include "strata/kernels/qwen4_ple_prefill.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/ngram.hpp"
@@ -211,6 +212,82 @@ __global__ void ple_value_batch_kernel(const uint16_t* __restrict__ input,
     }
 }
 
+// Pack contiguous K segments as [split, row, 2048/splits] so the same
+// Pascal SGEMM handle can compute either full dots or shorter partials.
+template<class Input>
+__global__ void pack_projection(const Input* src, float* dst, int rows, int span, bool round) {
+    const int row = blockIdx.x, split = blockIdx.y;
+    for (int j=threadIdx.x;j<span;j+=blockDim.x) {
+        const int i = row*2048 + split*span+j;
+        float v;
+        if constexpr (sizeof(Input)==2) v=bf16_float(src[i]);
+        else v=round ? bf16_float(bf16_bits(src[i])) : src[i];
+        dst[(split*rows+row)*span+j]=v;
+    }
+}
+
+__global__ void reduce_projection(const float* partial, float* dst, int width, int stripe, int splits) {
+    const int col=blockIdx.x*256+threadIdx.x, row=blockIdx.y;
+    if(col>=stripe) return;
+    double sum=0;
+    for(int s=0;s<splits;++s) sum+=(double)partial[(s*gridDim.y+row)*stripe+col];
+    dst[row*width+col]=(float)sum;
+}
+
+// Match gnorm_kernel and gate_kernel: one CTA per stream, float
+// products widened for the reduction. Recycle K for the convolution input.
+__global__ void ple_norm_gate(PleResidualRows rows, float* keys, const float* values,
+                              const float* nk, const float* nq, const float* nc, float inv) {
+    __shared__ double scratch[8];
+    const int t = blockIdx.x / 4, off = (blockIdx.x % 4) * 2048;
+    float* key = keys + t * 8192 + off;
+    float* hidden = rows.row[t] + off;
+    double kk = 0, qq = 0;
+    for (int d = threadIdx.x; d < 2048; d += 256) {
+        kk += (double)(key[d] * key[d]);
+        qq += (double)(hidden[d] * hidden[d]);
+    }
+    const float sk = 1.f / sqrtf(float(block_sum(kk, scratch) / 2048.) + NG_RMS_EPS);
+    const float sq = 1.f / sqrtf(float(block_sum(qq, scratch) / 2048.) + NG_RMS_EPS);
+    double dot = 0;
+    for (int d = threadIdx.x; d < 2048; d += 256) {
+        const float k = key[d] * sk * nk[off+d], q = hidden[d] * sq * nq[off+d];
+        dot += (double)(k*q);
+    }
+    const float s = float(block_sum(dot, scratch)) * inv;
+    const float sign = s > 0.f ? 1.f : (s < 0.f ? -1.f : 0.f);
+    const float gate = 1.f / (1.f + expf(-(sign * sqrtf(fmaxf(fabsf(s), 1e-6f)))));
+    double gg = 0;
+    for (int d = threadIdx.x; d < 2048; d += 256) {
+        const float g = __fmul_rn(values[t*2048+d], gate);
+        gg += (double)(g*g);
+        hidden[d] += g;
+        key[d] = g;
+    }
+    const float scale = 1.f / sqrtf(float(block_sum(gg, scratch) / 2048.) + NG_RMS_EPS);
+    for (int d = threadIdx.x; d < 2048; d += 256)
+        key[d] = key[d] * scale * nc[off+d];
+}
+
+__global__ void ple_causal_rows(PleResidualRows rows, const float* norm, const float* hist,
+                                const uint16_t* weights) {
+    const int c = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
+    float acc = 0.f;
+    for (int k = 0; k < 4; ++k) {
+        const int src = t - (3-k)*3;
+        const float v = src < 0 ? hist[c*9+9+src] : norm[src*8192+c];
+        acc += f32_from_f16(weights[4*c+k]) * v;
+    }
+    rows.row[t][c] += silu_f(acc);
+}
+
+// Publish history only after every row has finished reading the old one.
+__global__ void ple_commit_rows(const float* norm, float* hist, int n) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    for (int j = 0; j < 9; ++j)
+        hist[c*9+j] = n+j < 9 ? hist[c*9+n+j] : norm[(n+j-9)*8192+c];
+}
+
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         std::fprintf(stderr, "ple_block: %s: %s\n", what, cudaGetErrorString(e));
@@ -221,6 +298,24 @@ void ck(cudaError_t e, const char* what) {
 }  // namespace
 
 void ple_set_native_bf16(bool enabled) { native_bf16 = enabled; }
+bool ple_prefill_native_bf16() { return native_bf16; }
+void ple_expand_weights(const uint16_t* src, float* dst, int rows, int splits, void* stream) {
+    pack_projection<<<dim3(rows,splits),256,0,(cudaStream_t)stream>>>(src,dst,rows,2048/splits,false);
+}
+void ple_pack_input(const float* src, float* dst, int rows, int splits, bool round, void* stream) {
+    pack_projection<<<dim3(rows,splits),256,0,(cudaStream_t)stream>>>(src,dst,rows,2048/splits,round);
+}
+void ple_reduce_projection(const float* partial, float* dst, int rows, int width, int stripe, int splits, void* stream) {
+    reduce_projection<<<dim3((stripe+255)/256,rows),256,0,(cudaStream_t)stream>>>(partial,dst,width,stripe,splits);
+}
+void ple_prefill_post(const PleResidualRows& rows, int n, float* key, const float* value,
+                      float* hist, const PleWeights& w, void* stream) {
+    if (n < 1 || n > 128) throw std::invalid_argument("invalid PLE prefill batch");
+    auto st = (cudaStream_t)stream;
+    ple_norm_gate<<<4*n,256,0,st>>>(rows,key,value,w.norm_key,w.norm_query,w.norm_conv,1.f/sqrtf(2048.f));
+    ple_causal_rows<<<dim3(32,n),256,0,st>>>(rows,key,hist,w.conv1d_f16);
+    ple_commit_rows<<<32,256,0,st>>>(key,hist,n);
+}
 void ple_set_native_postops(bool enabled) { native_postops = enabled; }
 bool ple_native_postops_enabled() { return native_postops; }
 

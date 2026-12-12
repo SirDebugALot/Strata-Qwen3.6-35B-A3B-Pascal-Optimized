@@ -56,6 +56,8 @@ add_executable(test_model_metadata EXCLUDE_FROM_ALL "${STRATA_ROOT}/src/runtime/
 target_link_libraries(test_model_metadata PRIVATE strata_runtime CUDA::cudart_static)
 add_executable(test_qwen4_ple EXCLUDE_FROM_ALL "${STRATA_ROOT}/src/runtime/test_qwen4_ple.cpp")
 target_link_libraries(test_qwen4_ple PRIVATE strata_runtime CUDA::cudart_static)
+add_executable(test_qwen4_ple_prefill EXCLUDE_FROM_ALL "${STRATA_ROOT}/src/runtime/test_qwen4_ple_prefill.cpp")
+target_link_libraries(test_qwen4_ple_prefill PRIVATE strata_runtime CUDA::cudart_static)
 add_executable(test_qwen4_expert_transfer EXCLUDE_FROM_ALL "${STRATA_ROOT}/src/runtime/test_qwen4_expert_transfer.cu")
 target_link_libraries(test_qwen4_expert_transfer PRIVATE strata_runtime CUDA::cudart_static)
 add_executable(test_qwen4_decode_avx EXCLUDE_FROM_ALL "${STRATA_ROOT}/src/runtime/test_qwen4_decode_avx.cpp")

@@ -27,6 +27,9 @@ public:
     // -2: continuous pause, -1: legacy pause/yield, >=0: pause budget then atomic wait.
     void finish(int spins = -1);
     void run(int n, const Task& task);
+    // Publish small tasks to peers before the caller submits independent
+    // device work. The caller then participates in draining the same job.
+    void run_with_submission(int n,const Task& task,const std::function<void()>& submit);
     // Dedicated workers compute independent tasks while the host submits GPU
     // work. Both callbacks remain live until completion, including failure.
     void run_with_host(int n, const Task& task, const std::function<void()>& host_work);

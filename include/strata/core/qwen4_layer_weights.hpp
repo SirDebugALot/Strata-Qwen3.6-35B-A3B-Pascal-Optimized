@@ -23,6 +23,16 @@ public:
     size_t bytes() const { return bytes_; }
     static constexpr size_t kHcMatrixElements=8192u*256u;
     void materialize_hc(void* stream,bool skip_up=false,bool skip_down=false) const;
+    // Packed decode reads native_data. Unbind the prompt-only expansion
+    // while its storage is released and refresh both views on the next turn.
+    void bind_hc_up_scratch(uint16_t* base) {
+        for(size_t i=0;i<2;++i) {
+            auto& p=packed_hc_[i];
+            if(!p.weight) continue;
+            p.scratch=base?base+i*kHcMatrixElements:nullptr;
+            p.weight->data=p.scratch;
+        }
+    }
     /// Qwen4's in-file MTP tail (layer 40) also carries the `nextn.*` head tensors. Expose the
     /// final hyper-connection mixer and the target's `output.weight` under the canonical head names
     /// so `lm_head` can be reused unchanged for the drafter.
@@ -34,7 +44,7 @@ private:
     void* allocate(size_t bytes);
     WeightTable table_;
     struct PackedHc {
-        const WeightRef* weight=nullptr;
+        WeightRef* weight=nullptr;
         uint16_t* scratch=nullptr;
     };
     std::array<PackedHc,4> packed_hc_{};

@@ -1,5 +1,6 @@
 #include "strata/runtime/engine.hpp"
 #include "strata/runtime/qwen4_geometry.hpp"
+#include "strata/runtime/prompt_plan.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include <fstream>
 #include <iostream>
@@ -28,7 +29,8 @@ void write_fixture(const std::string& path, const std::string& arch) {
     str(out, "tokenizer.ggml.eos_token_id"); put<uint32_t>(out, 6); put<float>(out, 5.0f);
     str(out, "tokenizer.ggml.tokens"); put<uint32_t>(out, 9); put<uint32_t>(out, 8); put<uint64_t>(out, 256);
     for (int i = 0; i < 256; ++i)
-        str(out, i == 64 ? "<|im_start|>" : i == 65 ? "<|im_end|>" : i == 198 ? "\xC4\x8A" : "v" + std::to_string(i));
+        str(out, i == 64 ? "<|im_start|>" : i == 65 ? "<|im_end|>" : i == 198 ? "\xC4\x8A" :
+                 i == 70 ? "assistant" : i == 80 ? "<think>" : i == 81 ? "</think>" : "v" + std::to_string(i));
     if (arch == "qwen4exp") {
         key_u32(out, "qwen4exp.block_count", 41);
         key_u32(out, "qwen4exp.nextn_predict_layers", 1);
@@ -76,8 +78,30 @@ int main(int argc, char** argv) {
             throw std::runtime_error("fixture must exercise sampled array");
         if (file.token_ids({"missing", "v255"}) != std::vector<int32_t>({-1, 255}))
             throw std::runtime_error("full vocabulary scan");
-        if (strata::runtime::model_prompt_markers(q4_path) != std::array<int32_t, 3>({64, 65, 198}))
+        int32_t assistant = -1;
+        std::array<int32_t,2> think{};
+        const auto markers = strata::runtime::model_prompt_markers(q4_path, &assistant, &think);
+        if (markers != std::array<int32_t, 3>({64, 65, 198}) || assistant != 70 ||
+            think != std::array<int32_t,2>({80,81}))
             throw std::runtime_error("GGUF prompt markers past sample");
+        using strata::runtime::prompt_boundaries;
+        std::vector<int32_t> chat{64,12,65,198,64,70,198,80};
+        if (prompt_boundaries(chat, markers, assistant, think) != std::vector<int>{8} ||
+            prompt_boundaries(chat, markers, assistant) != std::vector<int>{4})
+            throw std::runtime_error("thinking header or legacy checkpoint");
+        chat.push_back(81);
+        if (prompt_boundaries(chat, markers, assistant, think) != std::vector<int>{9})
+            throw std::runtime_error("non-thinking header checkpoint");
+        chat.back() = 82;
+        if (prompt_boundaries(chat, markers, assistant, think) != std::vector<int>{4})
+            throw std::runtime_error("unexpected header suffix must preserve the rollback boundary");
+        chat.back() = 81;
+        chat.push_back(42);
+        if (prompt_boundaries(chat, markers, assistant, think) != std::vector<int>{4})
+            throw std::runtime_error("partial reply must retain the original boundary");
+        chat[5] = 12;
+        if (!prompt_boundaries(chat, markers, assistant, think).empty())
+            throw std::runtime_error("user turn must not create an assistant checkpoint");
         if (!strata::runtime::model_stop_tokens(q4_path).empty())
             throw std::runtime_error("float EOS metadata must be rejected");
 

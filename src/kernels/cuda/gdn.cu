@@ -152,17 +152,17 @@ __global__ void gdn_conv_kernel(float* __restrict__ cs, const float* __restrict_
 // After this launch, slices can advance independently even for in-place QKV.
 constexpr int kConvTile=16;
 constexpr int kConvWidth=8192;
-__global__ void qwen4_conv_history(const float* state,const float* input,float* history) {
+__global__ void qwen4_conv_history(const float* state,const float* input,float* history,int pitch) {
     const int c=blockIdx.x*256+threadIdx.x;
     const int t=blockIdx.y*kConvTile;
 #pragma unroll
     for(int j=0;j<3;++j)
-        history[(blockIdx.y*3+j)*kConvWidth+c]=t==0 ? state[3*c+j] : input[(t-3+j)*kConvWidth+c];
+        history[(blockIdx.y*3+j)*kConvWidth+c]=t==0 ? state[3*c+j] : input[(t-3+j)*pitch+c];
 }
 
-template<bool Single>
+template<bool Single,bool Joined=false,bool Fast=false>
 __global__ void qwen4_conv_norm_kernel(float* state,const float* input,float* output,
-        const float* weights,const float* history,int tokens,float epsilon,float q_scale) {
+        const float* weights,const float* history,int tokens,float epsilon,float q_scale,float* gate=nullptr) {
     // One warp per head. Lane i owns i, i+32, i+64, i+96, as in the
     // separate L2 kernel. Inputs are raw QKV, including history updates.
     const int head=blockIdx.x*4+threadIdx.x/32;
@@ -185,7 +185,11 @@ __global__ void qwen4_conv_norm_kernel(float* state,const float* input,float* ou
         double sq=0.;
 #pragma unroll
         for(int i=0;i<4;++i) {
-            const float raw=input[offset+i*32];
+            const float raw=input[offset+i*32+(Joined?t*4096:0)];
+            if constexpr(Joined) {
+                if(head>=32) gate[t*4096+(head-32)*128+lane+i*32]=
+                    input[t*12288+8192+(head-32)*128+lane+i*32];
+            }
             float x=0.f;
 #pragma unroll
             for(int j=0;j<3;++j) x+=hist[i][j]*taps[i][j];
@@ -194,7 +198,8 @@ __global__ void qwen4_conv_norm_kernel(float* state,const float* input,float* ou
             hist[i][1]=hist[i][2];
             hist[i][2]=raw;
             const double d=double(x);
-            v[i]=float(d/(1.+exp(-d)));
+            if constexpr(Fast) v[i]=x/(1.f+expf(-x));
+            else v[i]=float(d/(1.+exp(-d)));
             if(head<32) sq+=double(v[i])*double(v[i]);
         }
         if(head<32) {
@@ -781,18 +786,24 @@ void gdn_conv_step(float* conv_state, const float* x, const float* kW, float* ou
 }
 
 void qwen4_conv_norm(float* state,const float* input,float* output,const float* weights,
-                     int tokens,float* history,float epsilon,float q_scale,void* stream) {
+                     int tokens,float* history,float epsilon,float q_scale,void* stream,float* gate,bool fast) {
     const auto cs=static_cast<cudaStream_t>(stream);
     if(tokens==1) {
         qwen4_conv_norm_kernel<true><<<16,128,0,cs>>>(state,input,output,weights,nullptr,1,epsilon,q_scale);
     } else {
         if(tokens<32 || !history) throw std::invalid_argument("missing Qwen4 conv history scratch");
         const unsigned slices=(tokens+kConvTile-1)/kConvTile;
-        qwen4_conv_history<<<dim3(kConvWidth/256,slices),256,0,cs>>>(state,input,history);
+        qwen4_conv_history<<<dim3(kConvWidth/256,slices),256,0,cs>>>(state,input,history,gate?12288:8192);
         const auto e=cudaGetLastError();
         if(e!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
-        qwen4_conv_norm_kernel<false><<<dim3(16,slices),128,0,cs>>>(
-            state,input,output,weights,history,tokens,epsilon,q_scale);
+        auto run=[&]<bool Joined,bool Fast>() {
+            qwen4_conv_norm_kernel<false,Joined,Fast><<<dim3(16,slices),128,0,cs>>>(
+                state,input,output,weights,history,tokens,epsilon,q_scale,gate);
+        };
+        if(gate && fast) run.template operator()<true,true>();
+        else if(gate) run.template operator()<true,false>();
+        else if(fast) run.template operator()<false,true>();
+        else run.template operator()<false,false>();
     }
     const auto e=cudaGetLastError();
     if(e!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));

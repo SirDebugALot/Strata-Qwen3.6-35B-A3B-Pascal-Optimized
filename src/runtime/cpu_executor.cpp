@@ -104,6 +104,17 @@ void CpuExecutor::run(int n, const Task& task) {
         base += count;
     }
 }
+void CpuExecutor::run_with_submission(int n,const Task& task,const std::function<void()>& submit) {
+    if(!caller_ || inside_cpu_task || active_ || quit_.load() || n<1 || n>65535 || !task || !submit)
+        throw std::invalid_argument("invalid caller-participating submission");
+    if(workers_.empty()) { submit(); run(n,task); return; }
+    publish(Mode::Dynamic,{},n,&task,0);
+    std::exception_ptr failure;
+    try { submit(); } catch(...) { failure=std::current_exception(); }
+    drain(next_epoch_);
+    try { finish(-2); } catch(...) { if(!failure) throw; }
+    if(failure) std::rethrow_exception(failure);
+}
 void CpuExecutor::run_with_host(int n, const Task& task, const std::function<void()>& host_work) {
     if (caller_ || inside_cpu_task || active_ || quit_.load())
         throw std::logic_error("host overlap needs idle dedicated workers and a host scheduler");

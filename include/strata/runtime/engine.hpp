@@ -92,8 +92,12 @@ public:
     virtual int reuse_prefix(const std::vector<int32_t>&) = 0;
     virtual void begin_prompt(int unread) = 0;
     virtual void feed(const int32_t* tokens, int n, bool final) = 0;
-    // State immediately before the final chat turn marker, if present.
-    virtual void checkpoint_prompt() {}
+    // The scheduler will commit this checkpoint only if feed succeeds and
+    // the request is not cancelled. Models may stage immutable layers early.
+    virtual void feed_checkpoint(const int32_t* tokens, int n, bool final) { feed(tokens,n,final); }
+    // A checkpoint at the prompt end also needs logits for an exact retry.
+    virtual bool can_checkpoint_at_end() const { return false; }
+    virtual void checkpoint_prompt(bool /*at_end*/) {}
     virtual void begin_decode(const Sampling&) = 0;
     // Called after the prompt tail has been fed and before the first decode
     // token. Executors may release prompt-only workspaces at this boundary.
@@ -121,7 +125,8 @@ std::unique_ptr<ModelExecutor> make_qwen4_llama_cpp(const Options&);
 std::unique_ptr<ModelExecutor> make_gemma(const Options&, RuntimeContext&);
 std::string model_architecture(const std::string& path);
 std::vector<int32_t> model_stop_tokens(const std::string& path);
-std::array<int32_t, 3> model_prompt_markers(const std::string& path, int32_t* assistant_role = nullptr);
+std::array<int32_t, 3> model_prompt_markers(const std::string& path, int32_t* assistant_role = nullptr,
+                                           std::array<int32_t, 2>* think_markers = nullptr);
 
 struct Result {
     int prompt_tokens = 0, generated = 0, reused = 0;
@@ -151,6 +156,7 @@ private:
     std::string architecture_;
     std::array<int32_t, 3> prompt_markers_{{-1, -1, -1}};
     int32_t assistant_prompt_role_ = -1;
+    std::array<int32_t, 2> think_markers_{{-1,-1}};
     // Declared first: model graphs/CPU callbacks die before context-owned lanes,
     // event slots and device workspace groups are drained and released.
     std::unique_ptr<RuntimeContext> runtime_;

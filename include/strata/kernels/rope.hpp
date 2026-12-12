@@ -58,6 +58,8 @@ void build_rope_table(int n_rot, const RopeScaling& scaling, int max_pos, float*
 // **`pos` IS A DEVICE ARRAY, NOT A HOST SCALAR**, and that is a graph-capture requirement rather than a style
 // choice: a CUDA graph bakes kernel arguments in at capture time, so a host scalar position would replay the
 // first token's value forever.  See the same note on `indexer_key_append` in `qsa.hpp`.
+void qsa_prepare_query(const float* packed,float* out,const float* gamma,int rows,
+                       const float* cos_tab,const float* sin_tab,const int* pos,void* stream);
 void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int n_rot, const float* cos_tab,
                      const float* sin_tab, const int* pos, void* stream);
 

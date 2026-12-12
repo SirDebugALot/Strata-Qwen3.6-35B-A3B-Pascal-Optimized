@@ -31,9 +31,12 @@ Engine::Engine(const Options& options) : options_(options), architecture_(model_
     // would otherwise split that tile at special-token positions.
     const bool qwen4 = architecture_ == "qwen4exp";
     const char* assistant_only = std::getenv("STRATA_QWEN4_CHECKPOINT_ASSISTANT_ONLY");
-    if (!qwen4 || options_.qwen4_backend != "llama.cpp")
-        prompt_markers_ = model_prompt_markers(options.model,
-            qwen4 && assistant_only && std::string(assistant_only) == "1" ? &assistant_prompt_role_ : nullptr);
+    if (!qwen4 || options_.qwen4_backend != "llama.cpp") {
+        const bool assistant = qwen4 && assistant_only && std::string(assistant_only) == "1";
+        const char* merge = std::getenv("STRATA_QWEN4_CHECKPOINT_AFTER_HEADER");
+        prompt_markers_ = model_prompt_markers(options.model, assistant ? &assistant_prompt_role_ : nullptr,
+            assistant && (!merge || std::string(merge) != "0") ? &think_markers_ : nullptr);
+    }
     if (options.optimized) {
         // The Qwen3.6 prefill threshold is bounded by the configured context.
         // Preserve an explicit user value, while making the default valid for
@@ -89,16 +92,20 @@ Result Engine::generate(const std::vector<int32_t>& prompt, int max_new, const S
         throw std::logic_error("model prompt tail exceeds unread tokens");
     const int prefix_end = r.prompt_tokens - tail;
     model_->begin_prompt(prefix_end - r.reused);
-    const auto boundaries = prompt_boundaries(prompt, prompt_markers_, assistant_prompt_role_);
+    const auto boundaries = model_->can_checkpoint_at_end() && !tail
+        ? prompt_boundaries(prompt, prompt_markers_, assistant_prompt_role_, think_markers_)
+        : prompt_boundaries(prompt, prompt_markers_, assistant_prompt_role_);
     // The model adapter prepares its final-logit path only for the last tile.
     // All models share request validation, cancellation and progress accounting.
     for (int at = r.reused; at < prefix_end;) {
         int count = std::min(std::max(1, model_->prompt_tile()), prefix_end - at);
         for (int end : boundaries) if (end > at && end < at + count) { count = end - at; break; }
-        model_->feed(prompt.data() + at, count, at + count == r.prompt_tokens);
+        const bool checkpoint = !boundaries.empty() && at + count == boundaries.back();
+        if (checkpoint) model_->feed_checkpoint(prompt.data() + at, count, at + count == r.prompt_tokens);
+        else model_->feed(prompt.data() + at, count, at + count == r.prompt_tokens);
         at += count;
-        if (!cancel.load() && !boundaries.empty() && at == boundaries.back())
-            model_->checkpoint_prompt();
+        if (!cancel.load() && checkpoint)
+            model_->checkpoint_prompt(at == r.prompt_tokens);
         if (progress && (at != prefix_end || tail == 0))
             progress(at, r.prompt_tokens, millis(start, Clock::now()));
         if (cancel.load()) { r.finish = "cancel"; r.prompt_ms = millis(start, Clock::now()); return r; }

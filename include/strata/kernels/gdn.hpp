@@ -79,7 +79,7 @@ void gdn_conv_step(float* conv_state, const float* x, const float* kW, float* ou
 // For T>=32, history_scratch must contain ceil(T/16)*3*8192 floats
 // disjoint from input and output. T=1 needs no scratch. In-place is OK.
 void qwen4_conv_norm(float* state, const float* input, float* output, const float* weights,
-                     int tokens, float* history_scratch, float epsilon, float q_scale, void* stream);
+                     int tokens, float* history_scratch, float epsilon, float q_scale, void* stream, float* gate = nullptr, bool fast = false);
 void gdn_conv_silu_sequence(float* conv_state, float* qkv, const float* kW, int tokens,
                             int channels, int d_conv, void* stream);
 void gdn_qk_norm_sequence(float* qkv, int tokens, int channels, int h_k, int S,

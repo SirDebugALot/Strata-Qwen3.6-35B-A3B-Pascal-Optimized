@@ -38,9 +38,10 @@ static void key(Sampling& s, const std::string& name, const std::string& value) 
     else if (name == "top_k") s.top_k = std::stoi(value);
     else if (name == "min_p") s.min_p = std::stof(value);
     else if (name == "seed") s.seed = std::stoull(value);
-    else if (name == "repetition_penalty") s.repetition_penalty = std::stof(value);
-    else if (name == "presence_penalty") s.presence_penalty = std::stof(value);
-    else if (name == "frequency_penalty") s.frequency_penalty = std::stof(value);
+    // serve/server.py uses the penalty_* spellings on the line protocol.
+    else if (name == "repetition_penalty" || name == "penalty_repeat") s.repetition_penalty = std::stof(value);
+    else if (name == "presence_penalty" || name == "penalty_present") s.presence_penalty = std::stof(value);
+    else if (name == "frequency_penalty" || name == "penalty_freq") s.frequency_penalty = std::stof(value);
     else if (name == "penalty_last_n") s.penalty_last_n = std::stoi(value);
     else throw std::invalid_argument("unknown sampling key: " + name);
 }

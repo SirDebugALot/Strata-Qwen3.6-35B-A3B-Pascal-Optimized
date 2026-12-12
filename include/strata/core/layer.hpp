@@ -108,6 +108,8 @@ struct GdnPrefillBuffers {
     using DensePair = bool (*)(void*, const WeightRef&, const WeightRef&, const float*,
                               float*, float*, int, int, int, int, void*);
     DensePair dense_pair = nullptr;
+    float* joined_pair=nullptr; // optional raw [T,8192+4096] in idle expert arena
+    bool joined_ready=false;
     using DenseOut = bool (*)(void*, const WeightRef&, const float*, float*, int, int, int, void*);
     DenseOut dense_out = nullptr;
     // Optional normalized output directly packed into the MMQ input.
@@ -419,6 +421,10 @@ struct QsaBuffers {
 /// Tile scratch for batching Qwen4 QSA's large K/V/Q projections. The cache append, indexer, and attention
 /// steps remain ordered per token because they mutate causal state.
 struct QsaPrefillBuffers {
+    // Optional per-layer Qwen4 index query projection. The runtime owns
+    // the expanded weight arena and invalidates it at each layer boundary.
+    using IndexQuery=void (*)(void*,const uint16_t*,const float*,float*,int,void*);
+    IndexQuery index_query=nullptr;
     using DenseIn = bool (*)(void*, const WeightRef&, const float*, float*, int, int, int, void*, bool);
     DenseIn dense_in = nullptr;
     GdnPrefillBuffers::DenseOut dense_out = nullptr;
