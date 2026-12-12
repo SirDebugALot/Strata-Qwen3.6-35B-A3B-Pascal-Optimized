@@ -4,18 +4,24 @@ This Strata source fork runs Qwen4 and Qwen3.6 35B-A3B on the **NVIDIA GeForce G
 
 ## Qwen4 results on a 4 GB GTX 1050 Ti Mobile
 
-Both engines received identical input token IDs for a synthetic English news article and a Python coding task, using two shards of **Unsloth Qwen4-35B-A3B `UD-IQ2_XXS`** at revision `93903a4`. Results are in tokens per second.
+Strata reached **208.00–219.13 tok/s prefill** and **12.61–13.17 tok/s decode** with the [Pascal server preset](presets/qwen4-pascal-iq2-xxs.json) across six runs covering English news summaries and Python coding. The 16K news test processed **15,830 input tokens**. The model was **Unsloth Qwen4-35B-A3B UD-IQ2_XXS**, revision `93903a4`, using both GGUF shards.
 
-| Context | Task | Strata prefill | llama.cpp prefill | Strata decode | llama.cpp decode |
-| ---: | --- | ---: | ---: | ---: | ---: |
-| 4K | News summary | **157.61** | 76.09 | **11.39** | 9.62 |
-| 4K | Python coding | **167.14** | 77.01 | **12.51** | 9.75 |
-| 8K | News summary | **166.26** | 108.26 | **11.91** | 7.87 |
-| 8K | Python coding | **163.25** | 108.04 | **12.42** | 7.56 |
-| 16K | News summary | **162.81** | 77.49 | **11.76** | 6.19 |
-| 16K | Python coding | **164.48** | 77.02 | **12.55** | 6.19 |
+### 8-bit KV comparison with llama.cpp b13171
 
-The comparison used one first request per engine, task and context, with a 256-token output cap. Strata used its native Pascal preset and llama.cpp used the official b13171 Windows CUDA 12.4 build. See exact input sizes, first-token latency, settings and the follow-up coding checks in the [full Qwen4 benchmark](docs/qwen4-pascal-benchmark.md).
+For this comparison we set both engines to a **1,024 MiB expert-cache budget** and disabled speculative decoding. Strata used native INT8 KV and llama.cpp used Q8_0 for both keys and values. Both processed identical token IDs with 12 CPU threads and a warmed CUDA kernel cache. Each request started with an empty prompt cache and allowed up to 512 output tokens.
+
+| Context | Task | Input | Strata prefill | llama.cpp prefill | Strata decode | llama.cpp decode |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 4K | News summary | 3,517 | **218.54** | 174.81 | **12.97** | 11.44 |
+| 4K | Python coding | 3,565 | **214.44** | 172.39 | **12.88** | 11.20 |
+| 8K | News summary | 7,604 | **213.45** | 164.59 | **12.78** | 10.81 |
+| 8K | Python coding | 7,665 | **207.57** | 162.89 | **12.95** | 10.75 |
+| 16K | News summary | 15,830 | **209.29** | 148.46 | **12.54** | 10.06 |
+| 16K | Python coding | 15,834 | **209.14** | 147.23 | **13.14** | 10.06 |
+
+All rates are tokens per second. **Input** is the actual prompt length. Across these six pairs, Strata ran at **1.24–1.42×** the llama.cpp prefill rate and **1.13–1.31×** its decode rate. Each cell represents one run on this laptop.
+
+The normal server preset enables Prompt Lookup and requests up to 1,152 MiB for experts. Its results are [reported separately](docs/qwen4-pascal-benchmark.md#strata-server-preset). See the [benchmark report](docs/qwen4-pascal-benchmark.md) for first-token latency, output lengths, the Pascal attention fallback and reproduction instructions. [Download all 18 measurements](bench/results/qwen4-pascal-2026-12-13.csv).
 
 ## Build and run Qwen4 on Windows
 
@@ -226,7 +232,7 @@ The corresponding implementation is concentrated in [engine.cpp](engines/qwen35m
 - **Larger chunks alone eventually run out of memory.** Layer-major windows amortize preparation without retaining the entire prompt's intermediate state. Persistent KV memory still grows with context, so this does not make context unlimited.
 - **Asynchrony needs a measured serialization point.** The engine already uses a copy stream and a multi-slot staging ring. Extra double buffering is useful only if CUDA-event timing shows that compute is waiting for copies; otherwise it only removes cache capacity.
 - **Numerical order matters in MoE.** Early layer-major prototypes had large logit divergence even with one tile. Immutable routing bounds plus the original router-order combine restored parity. A fast path should be tested through continuation, MTP verification, rollback, and prefix reuse, not only one prompt forward pass.
-- **Quantized KV is a quality decision as well as a memory decision.** INT8 KV did not pass this build's full-model quality gate, so the published profile keeps FP16 KV. Other GPUs can trade the saved KV memory for a larger expert cache only after model-level validation.
+- **Quantized KV is a quality decision as well as a memory decision.** The Qwen3.6 profile keeps FP16 KV because INT8 KV did not pass that model's full-model quality gate. Other GPUs can trade the saved KV memory for a larger expert cache only after model-level validation.
 - **Optimize elapsed time, not one counter.** Expert hit rate, PCIe bytes, CPU utilization, MTP acceptance, and kernel time describe different costs. Final selection should use end-to-end prefill and decode throughput with the same generated workload.
 
 ## Source lineage
