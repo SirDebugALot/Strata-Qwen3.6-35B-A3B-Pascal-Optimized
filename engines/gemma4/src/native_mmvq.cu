@@ -740,6 +740,42 @@ __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
     }
 }
 
+// The Qwen4 2048/4096-wide projections are large enough for one warp
+// per output. Broadcast one Q8_1 input across the rows of this CTA and
+// keep the four original partial sums in registers instead of exchanging
+// them between warps. Preserve the reference order for both widths.
+template<int Rows, int Width>
+__launch_bounds__(Rows * WARP, 1)
+__global__ void qwen4_q5_rows(const Q5KBlock* __restrict__ weights,
+                              const Q81Block* __restrict__ input,
+                              float* __restrict__ out, int n_out) {
+    static_assert(Width == 2048 || Width == 4096);
+    constexpr int blocks = Width / QK;
+    constexpr int vectors = Width / Q8K * sizeof(Q81Block) / sizeof(uint4);
+    __shared__ uint4 tile[vectors];
+    const int lane = int(threadIdx.x);
+    const int warp = int(threadIdx.y);
+    const auto* src = reinterpret_cast<const uint4*>(input);
+    for (int i = warp * WARP + lane; i < vectors; i += Rows * WARP) tile[i] = src[i];
+    __syncthreads();
+    const int row = int(blockIdx.x) * Rows + warp;
+    if (row >= n_out) return;
+    const auto* x = reinterpret_cast<const Q81Block*>(tile);
+    const auto* w = weights + std::size_t(row) * blocks;
+    const int qs = VDR * (lane % (QI / VDR));
+    float sum = 0.0f;
+#pragma unroll
+    for (int group = 0; group < WARPS; ++group) {
+        const int k = group * 2 + lane / (QI / VDR);
+        float partial = q5_q8_dot(w + k, x + k * 8, qs);
+        if constexpr (Width == 4096)
+            partial += q5_q8_dot(w + k + 8, x + (k + 8) * 8, qs);
+        sum += partial;
+    }
+    sum = warp_sum(sum);
+    if (lane == 0) out[row] = sum;
+}
+
 // Pascal decode candidate used by the unified Strata Qwen4 runtime. One warp
 // owns each output row; the common 2048-element Q8_1 activation is staged once
 // per CTA and reused across 2, 4, or 8 rows (2304 bytes shared memory).
@@ -809,6 +845,39 @@ __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
         d8[i] = __low2float(x[bq8_offset + 2 * i].ds);
     }
     return q6_q8_dot_impl(vl, vh, u, w->scales + scale_offset, w->d, d8);
+}
+
+// One output per warp. Preserve the generic Q6_K kernel's four ordered
+// partial sums, including the k, k+4 pairs in the 2048-wide LM head.
+template<int Rows, int Width>
+__launch_bounds__(Rows * WARP, 1)
+__global__ void qwen4_q6_rows(const Q6KBlock* __restrict__ weights,
+                              const Q81Block* __restrict__ input,
+                              float* __restrict__ out, int n_out) {
+    static_assert(Width == 2048 || Width == 4096);
+    constexpr int blocks = Width / QK;
+    constexpr int vectors = Width / Q8K * sizeof(Q81Block) / sizeof(uint4);
+    __shared__ uint4 tile[vectors];
+    const int lane = int(threadIdx.x);
+    const int warp = int(threadIdx.y);
+    const auto* src = reinterpret_cast<const uint4*>(input);
+    for (int i = warp * WARP + lane; i < vectors; i += Rows * WARP) tile[i] = src[i];
+    __syncthreads();
+    const int row = int(blockIdx.x) * Rows + warp;
+    if (row >= n_out) return;
+    const auto* x = reinterpret_cast<const Q81Block*>(tile);
+    const auto* w = weights + std::size_t(row) * blocks;
+    float sum = 0.0f;
+#pragma unroll
+    for (int group = 0; group < WARPS; ++group) {
+        float partial = 0.0f;
+#pragma unroll
+        for (int k = group; k < blocks; k += WARPS)
+            partial += q6_q8_dot(w + k, x + k * 8, lane);
+        sum += partial;
+    }
+    sum = warp_sum(sum);
+    if (lane == 0) out[row] = sum;
 }
 
 // Q6_K generic MMVQ: QK=256, QI=32, VDR=1, four blocks per iteration.
@@ -2526,6 +2595,31 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
 
 #include "../../../src/kernels/cuda/qwen4_head.cuh"
 
+void native_q5_k_mmvq_rows(const void* weights, const void* x_q8_1, float* y,
+                           int n_in, int n_out, int rows_per_block, void* stream) {
+    if ((n_in != 2048 && n_in != 4096) || n_out <= 0 ||
+        (rows_per_block != 4 && rows_per_block != 8) ||
+        (reinterpret_cast<std::uintptr_t>(x_q8_1) & 15))
+        throw std::invalid_argument("invalid Q5_K decode dimensions or Q8_1 alignment");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    const auto* w = static_cast<const Q5KBlock*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    const dim3 threads(WARP, rows_per_block);
+    const unsigned blocks = (unsigned(n_out) + rows_per_block - 1) / rows_per_block;
+    if (n_in == 2048) {
+        if (rows_per_block == 8) qwen4_q5_rows<8,2048><<<blocks,threads,0,s>>>(w,x,y,n_out);
+        else qwen4_q5_rows<4,2048><<<blocks,threads,0,s>>>(w,x,y,n_out);
+    } else {
+        if (rows_per_block == 8) qwen4_q5_rows<8,4096><<<blocks,threads,0,s>>>(w,x,y,n_out);
+        else qwen4_q5_rows<4,4096><<<blocks,threads,0,s>>>(w,x,y,n_out);
+    }
+    launch_check();
+}
+
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, QK);
@@ -2540,6 +2634,17 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
         launch_check();
         return;
     }
+#ifdef STRATA_QWEN4_EXPERTS
+    static const int rows = [] {
+        const char* option = std::getenv("STRATA_QWEN4_Q5K_ROWS");
+        return option && !std::strcmp(option, "8") ? 8 : option && !std::strcmp(option, "4") ? 4 : 0;
+    }();
+    if (rows && ((n_in == 2048 && (n_out == 8192 || n_out == 4096)) ||
+                 (n_in == 4096 && n_out == 2048)) && !(reinterpret_cast<std::uintptr_t>(x_q8_1) & 15)) {
+        native_q5_k_mmvq_rows(weights, x_q8_1, y, n_in, n_out, rows, stream);
+        return;
+    }
+#endif
     const auto* w = static_cast<const Q5KBlock*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
@@ -2829,6 +2934,31 @@ void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
     native_q4_k_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+void native_q6_k_mmvq_rows(const void* weights, const void* x_q8_1, float* y,
+                           int n_in, int n_out, int rows_per_block, void* stream) {
+    if ((n_in != 2048 && n_in != 4096) || n_out <= 0 ||
+        (rows_per_block != 4 && rows_per_block != 8) ||
+        (reinterpret_cast<std::uintptr_t>(x_q8_1) & 15))
+        throw std::invalid_argument("invalid Q6_K decode dimensions or Q8_1 alignment");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    const auto* w = static_cast<const Q6KBlock*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    const dim3 threads(WARP, rows_per_block);
+    const unsigned blocks = (unsigned(n_out) + rows_per_block - 1) / rows_per_block;
+    if (n_in == 2048) {
+        if (rows_per_block == 8) qwen4_q6_rows<8,2048><<<blocks,threads,0,s>>>(w,x,y,n_out);
+        else qwen4_q6_rows<4,2048><<<blocks,threads,0,s>>>(w,x,y,n_out);
+    } else {
+        if (rows_per_block == 8) qwen4_q6_rows<8,4096><<<blocks,threads,0,s>>>(w,x,y,n_out);
+        else qwen4_q6_rows<4,4096><<<blocks,threads,0,s>>>(w,x,y,n_out);
+    }
+    launch_check();
+}
+
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     if (q6_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6_PACKED=1 heads
@@ -2844,6 +2974,17 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
         launch_check();
         return;
     }
+#ifdef STRATA_QWEN4_EXPERTS
+    static const int rows = [] {
+        const char* option = std::getenv("STRATA_QWEN4_Q6K_ROWS");
+        return option && !std::strcmp(option, "8") ? 8 : option && !std::strcmp(option, "4") ? 4 : 0;
+    }();
+    if (rows && ncols == 1 && ((n_in == 2048 && (n_out == 248320 || n_out == 8192 || n_out == 512)) ||
+                              (n_in == 4096 && n_out == 2048)) && !(reinterpret_cast<std::uintptr_t>(x_q8_1) & 15)) {
+        native_q6_k_mmvq_rows(weights, x_q8_1, y, n_in, n_out, rows, stream);
+        return;
+    }
+#endif
     const auto* w = static_cast<const Q6KBlock*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);

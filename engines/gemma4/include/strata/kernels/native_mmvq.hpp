@@ -87,6 +87,8 @@ struct NativeQ4KRowsInfo {
     int warps_per_block = 0;
     std::size_t static_shared_bytes = 0;
 };
+void native_q5_k_mmvq_rows(const void* weights, const void* x_q8_1, float* y,
+                           int n_in, int n_out, int rows_per_block, void* stream);
 void native_q4_k_mmvq_rows(const void* weights, const void* x_q8_1, float* y,
                            int n_in, int n_out, int rows_per_block, void* stream);
 NativeQ4KRowsInfo native_q4_k_mmvq_rows_info(int rows_per_block);
@@ -94,6 +96,8 @@ NativeQ4KRowsInfo native_q4_k_mmvq_rows_info(int rows_per_block);
 void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream);
 
+void native_q6_k_mmvq_rows(const void* weights, const void* x_q8_1, float* y,
+                           int n_in, int n_out, int rows_per_block, void* stream);
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream);
 

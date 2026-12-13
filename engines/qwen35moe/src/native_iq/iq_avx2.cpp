@@ -462,6 +462,62 @@ template <> struct Fmt32<221> : CompactFmt32<21> {};
 template <> struct Fmt32<222> : CompactFmt32<22> {};
 template <> struct Fmt32<321> : CompactFmt32<121> {};
 template <> struct Fmt32<322> : CompactFmt32<122> {};
+
+// Qwen4 NT=1 decode. Keep the eight sub-blocks independent until integer reduction.
+// All indices are compile-time offsets so MSVC can fold the shift counts and memory
+// operands without a temporary array or an inner loop. Float scaling is unchanged.
+template<int TY, int H>
+STRATA_COMPACT_INLINE __m256i qwen4_dot32(const uint8_t* b, const int8_t* y) {
+    __m256i g, sgn, sc;
+    if constexpr (TY == 23) {   // IQ4_XS
+        // Duplicate the packed 16 bytes, take low/high nibbles in opposite lanes and
+        // look up both with one shuffle. VPSIGNB consumes the signed codebook directly.
+        const auto values = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_iq4nl));
+        const auto bits = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) (b + 8 + 16 * H)));
+        const auto shifts = _mm256_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4);
+        const auto code = _mm256_and_si256(_mm256_srlv_epi32(bits, shifts), _mm256_set1_epi8(15));
+        sgn = _mm256_shuffle_epi8(values, code);
+        g = _mm256_abs_epi8(sgn);
+        const int ls = ((u32(b + 4) >> (4 * H)) & 15) | (((u16(b + 2) >> (2 * H)) & 3) << 4);
+        sc = _mm256_set1_epi16((short) (ls - 32));
+    } else if constexpr (TY == 21) {   // IQ3_S
+        // The ninth bit of each index comes from a single byte expansion shared by
+        // all eight entries. Widen to gather offsets without spilling to the stack.
+        const auto idx = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i*) (b + 2 + 8 * H)),
+                                           _mm_cvtsi64_si128((long long) hi_spread.iq3s[b[66 + H]]));
+        g = _mm256_i32gather_epi32((const int*) iq3s_grid, _mm256_cvtepu16_epi32(idx), 4);
+        sgn = sgn_vec_at(b + 74 + 4 * H);
+        sc = scale_vec(scale_vecs.s32[(b[106 + H / 2] >> (4 * (H & 1))) & 15]);
+    } else {
+        static_assert(TY == 18, "expected IQ3_XXS");
+        Fmt32<118>::decode(b, H / 2, H & 1, g, sgn, sc);
+    }
+    const auto sy = _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (y + 32 * H)), sgn);
+    return _mm256_madd_epi16(_mm256_maddubs_epi16(g, sy), sc);
+}
+
+template<int TY>
+static void qwen4_single_iq_rows(const uint8_t* w, size_t row_bytes, int blocks, const sq::Q8K* y,
+                                 float* out, int r0, int r1) {
+    const int pf = prefetch_distance();
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = w + size_t(r) * row_bytes;
+        __m256 sum = _mm256_setzero_ps();
+        for (int i = 0; i < blocks; ++i) {
+            const auto* b = row + size_t(i) * Fmt32<TY>::bytes;
+            rows_ahead(b, pf);
+            const auto* x = y[i].nat;
+            const auto s01 = _mm256_add_epi32(qwen4_dot32<TY, 0>(b, x), qwen4_dot32<TY, 1>(b, x));
+            const auto s23 = _mm256_add_epi32(qwen4_dot32<TY, 2>(b, x), qwen4_dot32<TY, 3>(b, x));
+            const auto s45 = _mm256_add_epi32(qwen4_dot32<TY, 4>(b, x), qwen4_dot32<TY, 5>(b, x));
+            const auto s67 = _mm256_add_epi32(qwen4_dot32<TY, 6>(b, x), qwen4_dot32<TY, 7>(b, x));
+            const auto total = _mm256_add_epi32(_mm256_add_epi32(s01, s23), _mm256_add_epi32(s45, s67));
+            const float scale = h2f(u16(b)) * Fmt32<TY>::K * y[i].d;
+            sum = _mm256_fmadd_ps(_mm256_set1_ps(scale), _mm256_cvtepi32_ps(total), sum);
+        }
+        out[r] = hsum8(sum);
+    }
+}
 #undef STRATA_COMPACT_INLINE
 
 // ---- the row kernels, twice: the AVX2 forms and the AVX-VNNI ones (iq_avx2_rows.inl)
@@ -708,6 +764,23 @@ void iq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 void iq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
     iq256_rows_v(iq256_variant(), type, w, row_bytes, n, act, nt, out, r0, r1);
+}
+
+void iq256_qwen4_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                      float* const* out, int r0, int r1) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_QWEN4_IQ3S_AVX");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (enabled && nt == 1) {
+        const auto* y = static_cast<const sq::Q8K*>(act[0]);
+        switch (type) {
+            case 18: return qwen4_single_iq_rows<18>(w, row_bytes, n / QK_K, y, out[0], r0, r1);
+            case 21: return qwen4_single_iq_rows<21>(w, row_bytes, n / QK_K, y, out[0], r0, r1);
+            case 23: return qwen4_single_iq_rows<23>(w, row_bytes, n / QK_K, y, out[0], r0, r1);
+        }
+    }
+    iq256_rows(type, w, row_bytes, n, act, nt, out, r0, r1);
 }
 
 void iq4nl256_down_rows_v(int variant, const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,

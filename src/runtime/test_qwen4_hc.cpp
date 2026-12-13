@@ -5,6 +5,8 @@
 #include <cuda_runtime.h>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -85,11 +87,14 @@ int test(const char* path) {
             throw std::runtime_error(prefix+"up did not retain its packed GGUF format");
         for (float& x:residual) x=sample(rng);
         check(cudaMemcpy(input.p,residual.data(),sizeof(residual),cudaMemcpyHostToDevice));
+        auto launch=[&](bool packed) {
+            gr_read(input.p,norm,down,static_cast<const uint16_t*>(up.data),inject,1e-6f,
+                    shape,ws,out.p,out.p+2048,nullptr,packed?up.native_data:nullptr,nullptr,up.native_type);
+        };
         auto run=[&](bool packed) {
             Result values;
             check(cudaMemset(out.p,0xff,sizeof(values)));
-            gr_read(input.p,norm,down,static_cast<const uint16_t*>(up.data),inject,1e-6f,
-                    shape,ws,out.p,out.p+2048,nullptr,packed?up.native_data:nullptr,nullptr,up.native_type);
+            launch(packed);
             check(cudaMemcpy(values.data(),out.p,sizeof(values),cudaMemcpyDeviceToHost));
             return values;
         };
@@ -101,8 +106,27 @@ int test(const char* path) {
             // During decode the cache can own the expansion buffer.
             layer->bind_hc_up_scratch(nullptr);
             const auto direct=run(true);
+            if(std::getenv("STRATA_QWEN4_HC_BENCH")) {
+                cudaEvent_t start,end;
+                check(cudaEventCreate(&start));
+                check(cudaEventCreate(&end));
+                for(int i=0;i<20;++i) launch(true);
+                check(cudaEventRecord(start));
+                for(int i=0;i<400;++i) launch(true);
+                check(cudaEventRecord(end));
+                check(cudaEventSynchronize(end));
+                float ms=0;
+                check(cudaEventElapsedTime(&ms,start,end));
+                check(cudaEventDestroy(end));
+                check(cudaEventDestroy(start));
+                std::cout<<" packed_us="<<ms*1000/400;
+            }
             layer->bind_hc_up_scratch(up_scratch.p);
             compare(ref,direct);
+            const char* q6_row=std::getenv("STRATA_QWEN4_HC_Q6_ROW");
+            if(up.native_type==14 && q6_row && std::strcmp(q6_row,"1")==0 &&
+               std::memcmp(ref.data(),direct.data(),ref.size()*sizeof(float))!=0)
+                throw std::runtime_error("Q6_K HC row failed bitwise parity against expanded BF16");
         }
         ++tested;
     }

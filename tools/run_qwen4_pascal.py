@@ -84,6 +84,16 @@ def main():
 
     cfg = json.loads(PRESET.read_text(encoding="utf-8"))
     cfg["model_name"] = model_name
+    if model_name.upper() == "QWEN4-35B-A3B-UD-IQ3_S":
+        # This quant uses Q5_K GDN, Q6_K QSA/head/HC, and mixed IQ experts.
+        # Leave the base preset and other quantizations unchanged.
+        cfg["env"].update({
+            "STRATA_QWEN4_IQ3S_AVX": "1",
+            "STRATA_QWEN4_Q5K_ROWS": "8",
+            "STRATA_QWEN4_Q6K_ROWS": "4",
+            "STRATA_QWEN4_HC_Q6_ROW": "1",
+            "STRATA_QWEN4_FUSED_HIT_META": "1",
+        })
     if opts.cache_mb is not None:
         cfg["args"][cfg["args"].index("--cache-mb") + 1] = str(opts.cache_mb)
     if opts.vram_reserve_mib is not None:

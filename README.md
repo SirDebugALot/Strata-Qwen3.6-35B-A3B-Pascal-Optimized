@@ -32,7 +32,7 @@ Download both Unsloth GGUF shards from the benchmark revision and keep them in t
 
 The [Qwen4 benchmark](docs/qwen4-pascal-benchmark.md) lists the verified SHA-256 for each shard. Use the revision links above to reproduce the test. Unsloth updated shard 1 on its main branch after the benchmark copy was downloaded.
 
-For **other Qwen4 quantizations**, see the [additional benchmarks and exact GGUF downloads](#additional-qwen4-benchmarks-by-quantization). Use the [v0.2.3 Windows package](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.3) or build from source. Pass the first shard or the single GGUF to the launcher. In a folder with several variants, the launcher prefers UD-IQ2_XXS. Specify a filename to select another quant.
+For **other Qwen4 quantizations**, see the [additional benchmarks and exact GGUF downloads](#additional-qwen4-benchmarks-by-quantization). The [v0.2.3 Windows package](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.3) supports these variants. **Build from source for the [UD-IQ3_S decode improvements](#faster-ud-iq3_s-decoding).** Pass the first shard or the single GGUF to the launcher. In a folder with several variants, the launcher prefers UD-IQ2_XXS. Specify a filename to select another quant.
 
 Use Windows 10 or 11, an AVX2-capable CPU and Python 3.10 or newer. Open the Visual Studio 2022 x64 Native Tools Command Prompt with CUDA Toolkit 12.9, Git, CMake and Ninja on `PATH` and run these commands from the repository root.
 
@@ -60,7 +60,7 @@ To share VRAM with another application, append a positive cap in MiB, such as `-
 
 ## Additional Qwen4 benchmarks by quantization
 
-On the same **GTX 1050 Ti Mobile 4 GB**, each run used the same **2,048-token English news prompt** and generated **200 tokens** in a **16K context**. The native engine used INT8 KV, 12 CPU threads, automatic expert caching and Prompt Lookup. MTP was off. Each row is one run. The fixed-budget llama.cpp comparison above used different prompt lengths and decoding settings.
+On the same **GTX 1050 Ti Mobile 4 GB**, each run used the same **2,048-token English news prompt** and generated **200 tokens** in a **16K context**. The native engine used INT8 KV, 12 CPU threads, automatic expert caching and Prompt Lookup. MTP was off. Each row is one run from the original quantization tests. See the [follow-up UD-IQ3_S comparison](#faster-ud-iq3_s-decoding) below for the new results. The fixed-budget llama.cpp comparison above used different prompt lengths and decoding settings.
 
 | Quant | Prefill (tok/s) | Decode (tok/s) | Cache budget | Hit rate | Exact GGUF files |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -78,6 +78,27 @@ On the same **GTX 1050 Ti Mobile 4 GB**, each run used the same **2,048-token En
 The cache budget is the GPU expert limit at the start of decode. Hit rate is the fraction of expert lookups served by the GPU cache during generation. **UD-IQ3_S** kept a 2,048-row prefill tile and a 1,073 MiB cache budget on this card. The available space depends on which weights stay on the GPU.
 
 For bartowski and ggml-org, we verified the full upstream SHA-256 hashes and tested the original tensor data in a temporary two-file layout. End-to-end inference with their original file layouts remains unverified. Some summaries contained numerical errors. See the [compatibility report and reproduction steps](docs/qwen4-quant-compatibility.md) for the quality checks, tile sizes and memory trade-offs.
+
+### Faster UD-IQ3_S decoding
+
+The current source build decoded **14.9% faster on news summaries** and **18.2% faster on Python coding** than v0.2.3 on the same GTX 1050 Ti Mobile 4 GB. Both builds used Unsloth **Qwen4-35B-A3B UD-IQ3_S**, automatic expert caching, 8-bit KV and a 16K context. Each run processed 2,048 input tokens and generated 200 tokens.
+
+| English task | Runs | v0.2.3 decode | Source build decode | Gain |
+|---|---:|---:|---:|---:|
+| News summary | 4 | 11.82 tok/s | **13.58 tok/s** | **+14.9%** |
+| Python interval merging | 8 | 11.73 tok/s | **13.87 tok/s** | **+18.2%** |
+
+We ran v0.2.3 (A) and the source build (B) in A-B-B-A order, twice for Python. The first Python run was unusually slow. The second block alone showed a **14.8%** decode gain (12.07 → 13.86 tok/s). Prefill stayed near 213 tok/s on news and 209 tok/s in the second Python block.
+
+The launcher enables specialized AVX2 expert kernels, Q5_K and Q6_K GPU projections, and a faster hyper-connection calculation for UD-IQ3_S. The GPU also prepares cache-hit metadata during activation quantization, saving five small transfers per layer with hits. The UD-IQ2_XXS defaults are unchanged.
+
+After [building from source](#build-and-run-qwen4-on-windows), put both UD-IQ3_S shards from the table above in one folder and pass the first file to the launcher.
+
+```bat
+RUN-QWEN4-PASCAL.bat "D:\models\Qwen4-35B-A3B\UD-IQ3_S\Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf"
+```
+
+[Benchmark methods and output checks](docs/qwen4-iq3s-decode.md) · [All 12 measurements (CSV)](bench/results/qwen4-ud-iq3-s-decode-2026-12-13.csv)
 
 ## Qwen3.6 benchmark and setup
 

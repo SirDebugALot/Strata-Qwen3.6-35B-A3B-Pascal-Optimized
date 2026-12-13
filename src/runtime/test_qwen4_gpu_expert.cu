@@ -3,6 +3,10 @@
 #include "strata/kernels/iq_kernels.hpp"
 #ifdef STRATA_QWEN4_TEST_GGML
 #include <ggml.h>
+namespace strata::kernels {
+void qwen4_quantize_hits(const float*, void*, int, const unsigned long long*, const int32_t*,
+                         unsigned long long*, int32_t*, int32_t*, int32_t*, int32_t*, void*);
+}
 #endif
 #include <cuda_runtime.h>
 #include <cmath>
@@ -18,6 +22,36 @@ template<class T> T* device(const std::vector<T>& data) {
     T* p = nullptr; check(cudaMalloc(&p, data.size() * sizeof(T)));
     check(cudaMemcpy(p, data.data(), data.size() * sizeof(T), cudaMemcpyHostToDevice)); return p;
 }
+#ifdef STRATA_QWEN4_TEST_GGML
+static void check_hit_packet(const float* x, const uint8_t* expected) {
+    constexpr int bytes = 2048 / 32 * 36;
+    std::vector<uint8_t> a(bytes), b(bytes);
+    auto q = device(a);
+    std::vector<unsigned long long> addresses(8), got(8);
+    std::vector<int32_t> destinations(8), indices(26);
+    auto ptr = device(got);
+    auto meta = device(indices);
+    for (int i = 0; i < 8; ++i) {
+        addresses[i] = 0x123456789000ULL + 256 * i;
+        destinations[i] = (5 * i + 7) % 8;
+    }
+    check(cudaMemcpy(a.data(), expected, bytes, cudaMemcpyDeviceToHost));
+    for (int n = 1; n <= 8; ++n) {
+        check(cudaMemset(meta, 0xff, indices.size() * sizeof(int32_t)));
+        strata::kernels::qwen4_quantize_hits(x, q, n, addresses.data(), destinations.data(),
+                                              ptr, meta, meta+9, meta+10, meta+18, nullptr);
+        check(cudaMemcpy(b.data(), q, bytes, cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(got.data(), ptr, got.size()*sizeof(got[0]), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(indices.data(), meta, indices.size()*sizeof(indices[0]), cudaMemcpyDeviceToHost));
+        if (a != b || indices[n] != n || indices[9] != n)
+            throw std::runtime_error("fused Q8_1 or hit count mismatch");
+        for (int i = 0; i < n; ++i)
+            if (got[i] != addresses[i] || indices[i] != i || indices[10+i] != destinations[i] || indices[18+i] != 0)
+                throw std::runtime_error("fused hit descriptor mismatch");
+    }
+    check(cudaFree(meta)); check(cudaFree(ptr)); check(cudaFree(q));
+}
+#endif
 // Read independent CPU weights from the GGUF, not from the packed GPU blob.
 // Keep the exact q8_1 activations so the test isolates each GPU dot product.
 static void check_projection(const strata::runtime::Qwen4ExpertRoleView& view, int expert,
@@ -97,6 +131,9 @@ int main(int argc, char** argv) {
             auto count = device(std::vector<int32_t>{1});
             auto idx = device(std::vector<int32_t>{0});
             strata::kernels::quantize_q8_1_rows(dx, 1, 2048, xq, nullptr);
+#ifdef STRATA_QWEN4_TEST_GGML
+            if (!layer) check_hit_packet(dx, xq);
+#endif
             strata::kernels::native_expert_grouped(L, ptr, start, count, idx, idx, 1, 1, xq, scratch, output, nullptr);
             constexpr size_t hq_offset = 3 * 512 * sizeof(float); // each float region is already 256-byte aligned
             strata::kernels::iq_mmvq(v.down.type, blob + L.down_off, scratch + hq_offset, reference, 512, 2048, 1, nullptr);

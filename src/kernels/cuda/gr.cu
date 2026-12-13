@@ -354,12 +354,50 @@ __global__ void gr_gate_kernel(const Activation* __restrict__ lq, const void* __
     if (lane == 0) gated[i] = xn[i] * sigmoid_f(acc);
 }
 
+// Qwen4 scalar HC up has one Q6_K block per row. Gather all 16 signed
+// scales in a single warp load and broadcast the scaled values in registers.
+// Keep the original BF16 weight rounding, group order and warp reduction.
+template <typename Activation>
+__global__ void gr_gate_q6_row(const Activation* __restrict__ lo,const void* __restrict__ up,
+                              const float* __restrict__ xn,int rows,float* __restrict__ gated) {
+    const int i=blockIdx.x*WARPS+(threadIdx.x>>5);
+    if(i>=rows) return;
+    const int lane=threadIdx.x&31;
+    const auto* row=static_cast<const uint8_t*>(up)+size_t(i)*210;
+    const float d=f32_from_f16(reinterpret_cast<const uint16_t*>(row)[104]);
+    const float scaled=d*reinterpret_cast<const int8_t*>(row+192)[lane&15];
+    float acc=0.0f;
+#pragma unroll
+    for(int half_block=0;half_block<2;++half_block) {
+        const int low=half_block*64+lane;
+        const uint8_t lo0=row[low],lo1=row[low+32],hi=row[128+half_block*32+lane];
+#pragma unroll
+        for(int quarter=0;quarter<4;++quarter) {
+            const int group=half_block*4+quarter;
+            const int packed=(quarter&1)?lo1:lo0;
+            const int code=((quarter<2?packed&15:packed>>4)|(((hi>>(2*quarter))&3)<<4))-32;
+            const float w=__shfl_sync(0xFFFFFFFFu,scaled,2*group+(lane>>4))*code;
+            acc+=activation_f32(lo[group*32+lane])*bf16_bits_to_f32(bf16_from_f32(w));
+        }
+    }
+    const float dot=warp_sumf(acc);
+    if(lane==0) gated[i]=xn[i]*sigmoid_f(dot);
+}
+
 template <typename Activation>
 static void launch_packed_gate(const Activation* lo,const void* up,int type,const float* xn,
                                int rows,int rank,float* gated,cudaStream_t stream) {
     const int blocks=(rows+WARPS-1)/WARPS;
     if(type==8) gr_gate_kernel<Activation,8><<<blocks,THREADS,0,stream>>>(lo,up,xn,rows,rank,gated);
-    else if(type==14) gr_gate_kernel<Activation,14><<<blocks,THREADS,0,stream>>>(lo,up,xn,rows,rank,gated);
+    else if(type==14) {
+        static const bool q6_row=[] {
+            const char* v=std::getenv("STRATA_QWEN4_HC_Q6_ROW");
+            return v && std::strcmp(v,"1")==0;
+        }();
+        if(q6_row && rank==256 && rows==8192)
+            gr_gate_q6_row<<<blocks,THREADS,0,stream>>>(lo,up,xn,rows,gated);
+        else gr_gate_kernel<Activation,14><<<blocks,THREADS,0,stream>>>(lo,up,xn,rows,rank,gated);
+    }
     else gr_gate_kernel<Activation,12><<<blocks,THREADS,0,stream>>>(lo,up,xn,rows,rank,gated);
 }
 

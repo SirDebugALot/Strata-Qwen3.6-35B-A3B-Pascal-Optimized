@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <map>
@@ -24,6 +25,14 @@ static_assert(sizeof(GgmlQ8KBlock)==292);
 int main(int argc,char** argv) {
     try {
         if(argc!=2) throw std::invalid_argument("expected a Qwen4 GGUF shard path");
+        // The flag is read once on first dispatch. Exercise the specialized kernel
+        // and compare it against the ordinary AVX path in this same process.
+#ifdef _WIN32
+        if(_putenv_s("STRATA_QWEN4_IQ3S_AVX","1")!=0)
+#else
+        if(setenv("STRATA_QWEN4_IQ3S_AVX","1",1)!=0)
+#endif
+            throw std::runtime_error("cannot enable Qwen4 single-token IQ kernel");
         const auto model=strata::GgufModel::open(argv[1]);
         std::map<int,float> max_error;
         for(int layer=0;layer<40;++layer) {
@@ -68,6 +77,15 @@ int main(int argc,char** argv) {
                 const void* input=avx.data();
                 float* output=actual.data();
                 cpu::iq256_rows(type,weights,row_bytes,static_cast<int>(width),&input,1,&output,0,64);
+                std::array<float,64> single{};
+                float* candidate=single.data();
+                // Exercise the nonzero starts used by parallel expert row chunks.
+                for(int r:{0,31})
+                    cpu::iq256_qwen4_rows(type,weights,row_bytes,static_cast<int>(width),&input,1,
+                                          &candidate,r,r==0?31:64);
+                if(std::memcmp(actual.data(),single.data(),sizeof(float)*single.size())!=0)
+                    throw std::runtime_error("single-token AVX2 output differs at layer "+
+                                             std::to_string(layer)+" type "+std::to_string(type));
                 for(size_t i=0;i<actual.size();++i) {
                     if(!std::isfinite(actual[i])) throw std::runtime_error("nonfinite expert projection");
                     max_error[type]=std::max(max_error[type],std::abs(actual[i]-expected[i]));

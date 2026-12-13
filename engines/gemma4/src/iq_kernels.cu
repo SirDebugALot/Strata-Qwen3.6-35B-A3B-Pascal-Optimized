@@ -1545,6 +1545,30 @@ __global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __
     q8_1_store(x[i], y, i);
 }
 
+#ifdef STRATA_QWEN4_EXPERTS
+// Every hit owns exactly one entry for the same token. CUDA snapshots this
+// packet at launch, so the caller can immediately reuse its host arrays.
+struct Qwen4HitMeta {
+    unsigned long long ptr[8];
+    int32_t dst[8];
+    int32_t count;
+};
+
+__global__ void qwen4_quantize_hits_kernel(const float* __restrict__ x, block_q8_1* __restrict__ y,
+                                          Qwen4HitMeta hits, unsigned long long* ptr,
+                                          int32_t* start, int32_t* count, int32_t* dst, int32_t* tok) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    q8_1_store(x[i], y, i);
+    if (i == 0) *count = hits.count;
+    if (i <= hits.count) start[i] = i;  // include the terminal offset, even for all eight hits
+    if (i < hits.count) {
+        ptr[i] = hits.ptr[i];
+        dst[i] = hits.dst[i];
+        tok[i] = 0;
+    }
+}
+#endif
+
 // swiglu_entries_kernel and quantize_q8_1_kernel in one pass, over the call's own entries only:
 // [grp_start[0], grp_start[*n_groups]) (a call's entries are contiguous; the verify window's PCIe call starts after
 // its VRAM call) instead of all cap_entries twice - nothing reads the others: the down kernel reads its groups'.
@@ -2740,6 +2764,23 @@ void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y,
     quantize_q8_1_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
     check("quantize_q8_1_rows");
 }
+
+#ifdef STRATA_QWEN4_EXPERTS
+void qwen4_quantize_hits(const float* x, void* y, int n, const unsigned long long* hit_ptr,
+                         const int32_t* hit_dst, unsigned long long* ptr, int32_t* start,
+                         int32_t* count, int32_t* dst, int32_t* tok, void* stream) {
+    Qwen4HitMeta hits{};
+    hits.count = n;
+    for (int i = 0; i < n; ++i) {
+        hits.ptr[i] = hit_ptr[i];
+        hits.dst[i] = hit_dst[i];
+    }
+    // The Qwen4 executor validates the fixed 2048-wide, top-8 geometry.
+    qwen4_quantize_hits_kernel<<<8, 256, 0, (cudaStream_t) stream>>>(
+        x, (block_q8_1*) y, hits, ptr, start, count, dst, tok);
+    check("qwen4_quantize_hits");
+}
+#endif
 
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     const size_t rb = iq_row_bytes(t, n_in);

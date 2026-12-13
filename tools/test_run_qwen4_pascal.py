@@ -55,10 +55,20 @@ class Qwen4PascalLauncher(unittest.TestCase):
                 cfg = self.export(self.root / f"{quant}.json", model=first)
                 self.assertEqual(cfg["model_name"], f"Qwen4-35B-A3B-{quant}")
                 self.assertEqual(cfg["args"], ["--model", str(first), *preset["args"]])
-                self.assertEqual(cfg["env"], preset["env"])
+                expected = preset["env"].copy()
+                if quant == "UD-IQ3_S":
+                    expected.update({
+                        "STRATA_QWEN4_IQ3S_AVX": "1",
+                        "STRATA_QWEN4_Q5K_ROWS": "8",
+                        "STRATA_QWEN4_Q6K_ROWS": "4",
+                        "STRATA_QWEN4_HC_Q6_ROW": "1",
+                        "STRATA_QWEN4_FUSED_HIT_META": "1",
+                    })
+                self.assertEqual(cfg["env"], expected)
         cfg = self.export(self.root / "default.json")
         self.assertEqual(cfg["args"][1], str(self.default))
         self.assertEqual(cfg["model_name"], preset["model_name"])
+        self.assertEqual(cfg["env"], preset["env"])
 
     def test_directory_single_model_and_ambiguity(self):
         folder = self.root / "other quants"
