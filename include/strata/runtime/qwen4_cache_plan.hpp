@@ -50,6 +50,24 @@ struct Qwen4CachePlan {
         if (mib < -1) throw std::invalid_argument("invalid Qwen4 expert cache limit");
         return mib == -1 ? bytes : std::min(bytes, memory_mib_bytes(mib));
     }
+    static size_t prompt_room(size_t available, size_t reserve, size_t reclaim=0) {
+        const size_t guard=std::max(reserve,size_t(96)*memory_mib);
+        const size_t room=available-std::min(available,guard);
+        return room-std::min(room,reclaim);
+    }
+    // A wider GGUF can fit with a smaller prompt workspace. Leave the
+    // configured maximum untouched for later turns. Prefer a full tile, then
+    // 128-row multiples, and finally smaller tiles for a tight device.
+    template<class Estimate>
+    static int fit_rows(int requested, int minimum, size_t available, Estimate bytes) {
+        if (requested<=minimum || bytes(requested)<=available) return requested;
+        int n=requested;
+        while (n>minimum) {
+            n=std::max(minimum,n>128 ? ((n-1)/128)*128 : n/2);
+            if (bytes(n)<=available) return n;
+        }
+        return minimum;
+    }
     // Free VRAM already excludes the resident pages. Reclaim a prospective
     // workspace's shortfall once, not again on every sample of WDDM free bytes.
     static size_t budget(size_t ceiling, size_t held, size_t free, size_t reserve,

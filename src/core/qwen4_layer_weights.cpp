@@ -18,6 +18,40 @@ namespace {
 void check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
+
+// One-time host conversion for projections whose CUDA contract is BF16.
+// Only one quantized block needs an intermediate FP32 representation.
+std::vector<uint16_t> bf16_matrix(const strata::runtime::Qwen4TensorView& view) {
+    const size_t elements = size_t(view.input_elements * view.output_rows);
+    std::vector<uint16_t> data(elements);
+    if (view.type == 30) {
+        std::memcpy(data.data(), view.data, elements * sizeof(uint16_t));
+    } else if (view.type == 0) {
+        // Some GGUFs retain the fused GDN beta/alpha matrix in F32.
+        const auto* src = reinterpret_cast<const float*>(view.data);
+        for (size_t i=0; i<elements; ++i) data[i]=strata::kernels::bf16_from_f32(src[i]);
+    } else {
+        void (*dequant)(const uint8_t*,float*) = nullptr;
+        switch (view.type) {
+            case 2:  dequant=strata::dequantize_q4_0; break;
+            case 8:  dequant=strata::dequantize_q8_0; break;
+            case 12: dequant=strata::dequantize_q4_K; break;
+            case 13: dequant=strata::dequantize_q5_K; break;
+            case 14: dequant=strata::dequantize_q6_K; break;
+            default: throw std::runtime_error(view.logical_name + ": unsupported BF16 conversion from " +
+                                              strata::ggml_type_name(view.type));
+        }
+        int n=0, bytes=0;
+        if (!strata::block_geometry(view.type,n,bytes) || n<=0 || n>256 || view.input_elements%n)
+            throw std::runtime_error(view.logical_name + ": incompatible block geometry");
+        float block[256];
+        for (size_t i=0; i<elements/size_t(n); ++i) {
+            dequant(view.data+i*bytes,block);
+            for (int j=0; j<n; ++j) data[i*n+j]=strata::kernels::bf16_from_f32(block[j]);
+        }
+    }
+    return data;
+}
 }
 void* Qwen4LayerWeights::allocate(size_t bytes) {
     void* p = nullptr; check(cudaMalloc(&p, bytes), "Qwen4 GDN allocation");
@@ -78,31 +112,8 @@ std::unique_ptr<Qwen4LayerWeights> Qwen4LayerWeights::load(const strata::GgufMod
         pending.push_back({&it->second, bytes, view.data, {}, true});
     };
     auto add_bf16 = [&](const strata::runtime::Qwen4TensorView& view) {
-        const uint64_t block_elems = (view.type == 12 || view.type == 13) ? 256 : 32;
-        if ((view.type != 8 && view.type != 12 && view.type != 13 && view.type != 30) ||
-            view.input_elements % block_elems)
-            throw std::runtime_error(view.logical_name + ": expected BF16, Q8_0, Q4_K or Q5_K rows");
-        const size_t elements = size_t(view.input_elements * view.output_rows);
-        std::vector<uint16_t> data(elements);
-        float block[256];
-        if (view.type == 30) {
-            std::memcpy(data.data(), view.data, elements * sizeof(uint16_t));
-        } else if (view.type == 8) {
-            for (size_t i = 0; i < elements / 32; ++i) {
-                strata::dequantize_q8_0(view.data + i * 34, block);
-                for (size_t j = 0; j < 32; ++j) data[i * 32 + j] = strata::kernels::bf16_from_f32(block[j]);
-            }
-        } else if (view.type == 12) {
-            for (size_t i = 0; i < elements / 256; ++i) {
-                strata::dequantize_q4_K(view.data + i * 144, block);
-                for (size_t j = 0; j < 256; ++j) data[i * 256 + j] = strata::kernels::bf16_from_f32(block[j]);
-            }
-        } else {
-            for (size_t i = 0; i < elements / 256; ++i) {
-                strata::dequantize_q5_K(view.data + i * 176, block);
-                for (size_t j = 0; j < 256; ++j) data[i * 256 + j] = strata::kernels::bf16_from_f32(block[j]);
-            }
-        }
+        auto data = bf16_matrix(view);
+        const size_t elements = data.size();
         WeightRef w{}; w.bytes = elements * 2; w.ne0 = view.input_elements;
         w.ne1 = view.output_rows; w.elements = elements; w.kind = WeightKind::Bf16InF32;
         auto it = result->table_.table_.emplace(view.logical_name, w).first;
@@ -160,8 +171,11 @@ std::unique_ptr<Qwen4LayerWeights> Qwen4LayerWeights::load(const strata::GgufMod
     // Complete the layer's two HC modules, router, and shared expert. The
     // F32->BF16 router conversion rounds; full-model logit validation is still
     // required before this loader can be considered numerically qualified.
-    const auto add_hc=[&](const strata::runtime::Qwen4TensorView& view,uint16_t* scratch,int type,int slot) {
-        if(scratch && view.type==type && !mtp_layer) {
+    const auto add_hc=[&](const strata::runtime::Qwen4TensorView& view,uint16_t* scratch,int slot) {
+        // The first two slots are HC up. Preserve the actual GGUF type and
+        // bytes for direct decode and share the two BF16 views during prefill.
+        const bool packable=view.type==8 || (slot<2 && (view.type==12 || view.type==14));
+        if(scratch && packable && !mtp_layer) {
             WeightRef w{};
             w.bytes=kHcMatrixElements*sizeof(uint16_t);
             w.ne0=view.input_elements; w.ne1=view.output_rows; w.elements=kHcMatrixElements;
@@ -174,13 +188,13 @@ std::unique_ptr<Qwen4LayerWeights> Qwen4LayerWeights::load(const strata::GgufMod
             add_bf16(view);
         }
     };
-    add_hc(views.attn_down,hc_down_scratch,8,2);
-    add_hc(views.ffn_down,hc_down_scratch,8,3);
+    add_hc(views.attn_down,hc_down_scratch,2);
+    add_hc(views.ffn_down,hc_down_scratch,3);
     add_bf16(views.attn_inject); add_bf16(views.ffn_inject);
     int hc_up_slot=0;
     for (const char* suffix : {"hc_attn_up.weight", "hc_ffn_up.weight"}) {
         const auto view=strata::runtime::qwen4_matrix_rows(model,pfx+suffix,pfx+suffix,0,8192,256);
-        add_hc(view,hc_up_scratch,12,hc_up_slot++);
+        add_hc(view,hc_up_scratch,hc_up_slot++);
     }
     add_f32("hc_attn_norm.weight", {8192}); add_f32("hc_ffn_norm.weight", {8192});
     if (mtp_layer) {
@@ -288,14 +302,8 @@ std::unique_ptr<Qwen4Globals> Qwen4Globals::load(const strata::GgufModel& model)
     for (const auto& item : {std::pair{"output_hc_down.weight", std::pair<uint64_t,uint64_t>{8192,256}},
                              {"output_hc_up.weight", {256,8192}}}) {
         const auto view = strata::runtime::qwen4_matrix_rows(model,item.first,item.first,0,item.second.second,item.second.first);
-        if (view.type != 8 && view.type != 30) throw std::runtime_error(std::string(item.first) + ": expected Q8_0 or BF16");
-        const size_t elements = size_t(view.input_elements * view.output_rows);
-        std::vector<uint16_t> data(elements); float block[32];
-        if(view.type==30) std::memcpy(data.data(),view.data,elements*2);
-        else for (size_t i=0;i<elements/32;++i) {
-            strata::dequantize_q8_0(view.data+i*34,block);
-            for (size_t j=0;j<32;++j) data[i*32+j]=strata::kernels::bf16_from_f32(block[j]);
-        }
+        const auto data=bf16_matrix(view);
+        const size_t elements=data.size();
         void* p=result->allocate(elements*2);
         check(cudaMemcpy(p,data.data(),elements*2,cudaMemcpyHostToDevice),item.first);
         WeightRef w{}; w.data=p; w.bytes=elements*2; w.ne0=view.input_elements; w.ne1=view.output_rows;
@@ -325,8 +333,23 @@ std::unique_ptr<Qwen4Globals> Qwen4Globals::load(const strata::GgufModel& model)
     WeightRef head{}; head.ne0=2048; head.ne1=248320; head.elements=head.ne0*head.ne1;
     head.code_bits=8; head.group_elems=32; head.native_data=output; head.native_type=output_type;
     head.native_q8_1=scratch; head.resident=false; result->table_.table_.emplace("output.weight",head);
-    result->ple_.key_bf16=static_cast<uint16_t*>(copy("blk.1.ple_key.weight",30,{2048,8192}));
-    result->ple_.value_bf16=static_cast<uint16_t*>(copy("blk.1.ple_value.weight",30,{2048,2048}));
+    // Keep native BF16 uploads direct. A quantized key/value projection is
+    // expanded once at load, without allocating a second copy on the GPU.
+    auto ple_projection = [&](const char* name, uint64_t rows) {
+        strata::runtime::qwen4_require_matrix(model,name,2048,rows);
+        const auto view=strata::runtime::qwen4_matrix_rows(model,name,name,0,rows,2048);
+        const auto bytes=size_t(2048*rows)*sizeof(uint16_t);
+        auto* dst=static_cast<uint16_t*>(result->allocate(bytes));
+        if (view.type==30) {
+            check(cudaMemcpy(dst,view.data,bytes,cudaMemcpyHostToDevice),name);
+        } else {
+            const auto data=bf16_matrix(view);
+            check(cudaMemcpy(dst,data.data(),bytes,cudaMemcpyHostToDevice),name);
+        }
+        return dst;
+    };
+    result->ple_.key_bf16=ple_projection("blk.1.ple_key.weight",8192);
+    result->ple_.value_bf16=ple_projection("blk.1.ple_value.weight",2048);
     result->ple_.norm_key=static_cast<float*>(copy("blk.1.ple_norm_key.weight",0,{8192}));
     result->ple_.norm_query=static_cast<float*>(copy("blk.1.ple_norm_query.weight",0,{8192}));
     result->ple_.norm_conv=static_cast<float*>(copy("blk.1.ple_norm_conv.weight",0,{8192}));
@@ -354,7 +377,16 @@ void Qwen4Globals::embedding(const strata::GgufModel& model, int32_t token, floa
         for(size_t i=0;i<2048;++i) out[i]=strata::kernels::f32_from_bf16(src[i]);
         return;
     }
-    if (view.type != 20) throw std::runtime_error("Qwen4 token embedding must be IQ4_NL or BF16");
+    if (view.type == 13) {
+        // UD-IQ3_S and UD-Q4_K_M use eight 256-value Q5_K blocks per token.
+        for (size_t i=0;i<8;++i) strata::dequantize_q5_K(view.data+i*176,out+i*256);
+        return;
+    }
+    if (view.type == 8) {
+        for (size_t i=0;i<64;++i) strata::dequantize_q8_0(view.data+i*34,out+i*32);
+        return;
+    }
+    if (view.type != 20) throw std::runtime_error("Qwen4 token embedding must be IQ4_NL, Q5_K, Q8_0 or BF16");
     for (size_t i=0;i<64;++i) strata::dequantize_iq4_nl(view.data+i*18,out+i*32);
 }
 } // namespace strata::core

@@ -1,4 +1,4 @@
-"""Check exported Pascal cache settings without running an engine or loading weights."""
+"""Check Qwen4 Pascal model selection and config export without an engine or weights."""
 import io
 import json
 from pathlib import Path
@@ -18,22 +18,93 @@ class Qwen4PascalLauncher(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix="strata qwen4 ")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
-        for shard in (launcher.SHARD_ONE, launcher.SHARD_TWO):
-            (self.root / shard).touch()
+        self.default = self.shards(self.root, "UD-IQ2_XXS")[0]
         self.exe = self.root / "build-sm61-unified" / "strata-engine.exe"
         self.exe.parent.mkdir()
         self.exe.touch()
 
-    def export(self, path, *args):
-        argv = ["launcher", str(self.root), "--write-config", str(path), *args]
+    @staticmethod
+    def shards(directory, quant, count=2):
+        parts = [directory / f"Qwen4-35B-A3B-{quant}-{i:05d}-of-{count:05d}.gguf"
+                 for i in range(1, count + 1)]
+        for part in parts:
+            part.touch()
+        return parts
+
+    def export(self, path, *args, model=None):
+        argv = ["launcher", str(model or self.root), "--write-config", str(path), *args]
         with patch.object(launcher, "ROOT", self.root), patch.object(sys, "argv", argv), \
                 patch.object(launcher.subprocess, "call", side_effect=AssertionError("unexpected server")):
             self.assertEqual(launcher.main(), 0)
         return json.loads(path.read_text(encoding="utf-8"))
 
+    def assert_rejected(self, model, message):
+        path = self.root / "invalid-model.json"
+        with patch.object(sys, "stderr", io.StringIO()) as err, self.assertRaises(SystemExit) as caught:
+            self.export(path, model=model)
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn(message, err.getvalue())
+        self.assertFalse(path.exists())
+
+    def test_explicit_quant_preserves_pascal_settings(self):
+        preset = json.loads(launcher.PRESET.read_text(encoding="utf-8"))
+        for quant in ("UD-IQ2_XS", "UD-IQ3_XXS", "UD-IQ3_XS", "UD-IQ3_S", "UD-Q4_K_S",
+                      "UD-Q4_K_M", "Q4_K_M"):
+            with self.subTest(quant=quant):
+                first = self.shards(self.root, quant)[0]
+                cfg = self.export(self.root / f"{quant}.json", model=first)
+                self.assertEqual(cfg["model_name"], f"Qwen4-35B-A3B-{quant}")
+                self.assertEqual(cfg["args"], ["--model", str(first), *preset["args"]])
+                self.assertEqual(cfg["env"], preset["env"])
+        cfg = self.export(self.root / "default.json")
+        self.assertEqual(cfg["args"][1], str(self.default))
+        self.assertEqual(cfg["model_name"], preset["model_name"])
+
+    def test_directory_single_model_and_ambiguity(self):
+        folder = self.root / "other quants"
+        folder.mkdir()
+        (folder / "mmproj-F32.gguf").touch()
+        self.assert_rejected(folder, "No Qwen4")
+        first = self.shards(folder, "UD-IQ3_S")[0]
+        cfg = self.export(self.root / "folder.json", model=folder)
+        self.assertEqual(cfg["args"][1], str(first))
+        single = folder / "Qwen4-35B-A3B-Q4_K_M.gguf"
+        single.touch()
+        self.assert_rejected(folder, "Multiple Qwen4")
+        cfg = self.export(self.root / "single.json", model=single)
+        self.assertEqual(cfg["args"][1], str(single))
+        self.assertEqual(cfg["model_name"], single.stem)
+
+    def test_single_and_metadata_first_distributions(self):
+        single = self.root / "Qwen4-35B-A3B-IQ3_XS.gguf"
+        single.touch()
+        first = self.shards(self.root, "Q4_K_M", 3)[0]
+        for model, quant in ((single, "IQ3_XS"), (first, "Q4_K_M")):
+            with self.subTest(quant=quant):
+                cfg = self.export(self.root / f"{quant}.json", model=model)
+                self.assertEqual(cfg["args"][1], str(model))
+                self.assertEqual(cfg["model_name"], f"Qwen4-35B-A3B-{quant}")
+
+    def test_requires_first_shard_and_complete_matching_set(self):
+        first, second, third = self.shards(self.root, "UD-IQ3_XXS", 3)
+        self.assert_rejected(second, "first GGUF shard")
+        second.unlink()
+        self.assert_rejected(first, second.name)
+        second.touch()
+        third.unlink()
+        self.assert_rejected(first, third.name)
+
+    def test_rejects_wrong_model_and_malformed_split(self):
+        for name in ("mmproj-F32.gguf", "Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf", "Qwen4-35B-A3B-Q4_K_M_MTP.gguf",
+                     "Qwen4-35B-A3B-MTP-UD-IQ3_XXS.gguf", "Qwen4-35B-A3B-UD-IQ3_S-01-of-02.gguf"):
+            with self.subTest(name=name):
+                file = self.root / name
+                file.touch()
+                self.assert_rejected(file, "Expected a Qwen4")
+
     def test_auto_and_explicit_budgets(self):
         preset = json.loads(launcher.PRESET.read_text(encoding="utf-8"))
-        expected = ["--model", str(self.root / launcher.SHARD_ONE), *preset["args"]]
+        expected = ["--model", str(self.default), *preset["args"]]
         self.assertEqual(expected.count("--cache-mb"), 1)
         index = expected.index("--cache-mb") + 1
         self.assertEqual(expected[index], "-1")

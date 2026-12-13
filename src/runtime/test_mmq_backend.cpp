@@ -310,17 +310,14 @@ static void product(CudaResources& resources, int type) {
     const size_t stride = row_bytes * outputs;
     std::vector<uint8_t> packed(stride * matrices + 65536, 0);
     std::vector<float> dequantized(cols * outputs * matrices), original(cols), x(rows * cols);
+    const auto* traits = ggml_get_type_traits(static_cast<ggml_type>(type));
+    check(traits && traits->from_float_ref && traits->to_float, "missing reference quantizer");
     for (int e = 0; e < matrices; ++e) for (int r = 0; r < outputs; ++r) {
         for (int k = 0; k < cols; ++k) original[k] = float((k + r * 3 + e * 7) % 19 - 9) * .125f;
         auto* block = packed.data() + e * stride + r * row_bytes;
         auto* decoded = dequantized.data() + (e * outputs + r) * cols;
-        if (type == GGML_TYPE_Q8_0) {
-            quantize_row_q8_0_ref(original.data(), reinterpret_cast<block_q8_0*>(block), cols);
-            dequantize_row_q8_0(reinterpret_cast<const block_q8_0*>(block), decoded, cols);
-        } else {
-            quantize_row_iq4_nl_ref(original.data(), reinterpret_cast<block_iq4_nl*>(block), cols);
-            dequantize_row_iq4_nl(reinterpret_cast<const block_iq4_nl*>(block), decoded, cols);
-        }
+        traits->from_float_ref(original.data(), block, cols);
+        traits->to_float(block, decoded, cols);
     }
     for (int r = 0; r < rows; ++r) for (int k = 0; k < cols; ++k) {
         const int code = (k * (2 * r + 1) + r) % 11;
@@ -392,7 +389,7 @@ int main() {
                 auto first = acquire_mmq_backend(&resources);
                 weak = first;
                 check(first == acquire_mmq_backend(&resources), "one common runtime must own exactly one matrix backend");
-                for (int type : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL}) {
+                for (int type : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
                     check(MmqBackend::fits_device(type, 128, resources.device()), "reference matrix must fit the device");
                     product(resources, type);
                     check(first == acquire_mmq_backend(&resources), "returning prompt scratch must preserve backend identity");
@@ -402,7 +399,7 @@ int main() {
             }
             check(weak.expired(), "runtime teardown must release the backend exactly once");
         }
-        std::cout << "PASS:32 MMQ ownership/phase lifecycles, Q8/IQ4 grouped scatter,40960 CPU-reference values and wrapper parity\n";
+        std::cout << "PASS:32 MMQ ownership/phase lifecycles, Q8/IQ4/Q4_K/Q5_K/Q6_K grouped scatter, 102400 CPU-reference values and wrapper parity\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

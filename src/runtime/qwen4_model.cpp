@@ -557,9 +557,9 @@ class Qwen4Model final : public ModelExecutor {
         self.gdn_mmq_->run({weights,type,rows,width,0,1,self.mmq_gu_q_,nullptr,nullptr,tokens,tokens,tokens,out,rows},stream);
         return true;
     }
-    static bool hc_mmq_up(void* context,const void* weights,const float* x,float* out,int tokens,void* stream) {
+    static bool hc_mmq_up(void* context,const void* weights,int type,const float* x,float* out,int tokens,void* stream) {
         auto& self=*static_cast<Qwen4Model*>(context);
-        constexpr int type=12, width=strata::kernels::kGrDenseRank, rows=strata::kernels::kGrDenseWidth;
+        constexpr int width=strata::kernels::kGrDenseRank, rows=strata::kernels::kGrDenseWidth;
         if(!self.gdn_mmq_ || !self.mmq_gu_q_) return false;
         int device=0;
         ck(cudaGetDevice(&device));
@@ -567,7 +567,7 @@ class Qwen4Model final : public ModelExecutor {
         strata::prefill::mmq::quantize(x,nullptr,self.mmq_gu_q_,type,width,width,tokens,stream);
         self.gdn_mmq_->run({weights,type,rows,width,0,1,self.mmq_gu_q_,nullptr,nullptr,tokens,tokens,tokens,out,rows},stream);
         if(!self.hc_up_mmq_logged_) {
-            std::fprintf(stderr,"Qwen4 HC prefill: packed Q4_K up MMQ, %d rows\n",tokens);
+            std::fprintf(stderr,"Qwen4 HC prefill: packed up MMQ, type=%d, %d rows\n",type,tokens);
             self.hc_up_mmq_logged_=true;
         }
         return true;
@@ -650,19 +650,19 @@ class Qwen4Model final : public ModelExecutor {
     static bool gdn_mmq_out(void* context,const strata::core::WeightRef& weight,
                             const float* input,float* output,int tokens,int width,int rows,void* stream) {
         namespace mmq=strata::prefill::mmq;
-        constexpr int q6_k=14;
-        if(tokens<32 || weight.native_type!=q6_k || width!=4096 || rows!=2048) return false;
+        const int type=weight.native_type;
+        if(tokens<32 || !weight.native_data || width!=4096 || rows!=2048) return false;
         int device=0;
         ck(cudaGetDevice(&device));
-        if(!MmqBackend::fits_device(q6_k,rows,device)) return false;
+        if(!MmqBackend::fits_device(type,rows,device)) return false;
         auto& self=*static_cast<Qwen4Model*>(context);
         if(!self.gdn_out_mmq_logged_) {
-            std::fprintf(stderr,"Qwen4 GDN prefill: Q6_K ssm_out dense MMQ (%d tokens)\n",tokens);
+            std::fprintf(stderr,"Qwen4 GDN prefill: ssm_out dense MMQ (type=%d, %d tokens)\n",type,tokens);
             self.gdn_out_mmq_logged_=true;
         }
-        mmq::quantize(input,nullptr,self.gdn_mmq_q8_,q6_k,width,width,tokens,stream);
+        mmq::quantize(input,nullptr,self.gdn_mmq_q8_,type,width,width,tokens,stream);
         if(self.prefill_profile_detail_) strata::core::stage_mark_begin(self.timing_layer_,38,stream);
-        self.gdn_mmq_->run({weight.native_data,q6_k,rows,width,0,1,self.gdn_mmq_q8_,
+        self.gdn_mmq_->run({weight.native_data,type,rows,width,0,1,self.gdn_mmq_q8_,
                             nullptr,nullptr,tokens,tokens,tokens,output,rows},stream);
         if(self.prefill_profile_detail_) strata::core::stage_mark_end(self.timing_layer_,38,stream);
         return true;
@@ -689,33 +689,33 @@ class Qwen4Model final : public ModelExecutor {
                              float* gate_out, int tokens, int width, int qkv_rows, int gate_rows, void* stream) {
         namespace mmq = strata::prefill::mmq;
         auto& self = *static_cast<Qwen4Model*>(context);
-        constexpr int q4_k = 12;
-        if (qkv.native_type != q4_k || gate.native_type != q4_k || width != 2048 ||
+        const int type = qkv.native_type;
+        if (!qkv.native_data || !gate.native_data || gate.native_type != type || width != 2048 ||
             qkv_rows != 8192 || gate_rows != 4096) return false;
         int device=0;
         ck(cudaGetDevice(&device));
-        if (!MmqBackend::fits_device(q4_k, qkv_rows, device) ||
-            !MmqBackend::fits_device(q4_k, gate_rows, device)) return false;
+        if (!MmqBackend::fits_device(type, qkv_rows, device) ||
+            !MmqBackend::fits_device(type, gate_rows, device)) return false;
         if (!self.gdn_mmq_logged_) {
-            std::fprintf(stderr, "Qwen4 GDN prefill: Q4_K QKV/gate dense MMQ (%d tokens)\n", tokens);
+            std::fprintf(stderr, "Qwen4 GDN prefill: QKV/gate dense MMQ (type=%d, %d tokens)\n", type,tokens);
             self.gdn_mmq_logged_=true;
         }
-        mmq::quantize(input, nullptr, self.gdn_mmq_q8_, q4_k, width, width, tokens, stream);
+        mmq::quantize(input, nullptr, self.gdn_mmq_q8_, type, width, width, tokens, stream);
         const auto submit = [&](const strata::core::WeightRef& weight, int rows, float* output) {
-            self.gdn_mmq_->run({weight.native_data, q4_k, rows, width, 0, 1, self.gdn_mmq_q8_,
+            self.gdn_mmq_->run({weight.native_data, type, rows, width, 0, 1, self.gdn_mmq_q8_,
                                    nullptr, nullptr, tokens, tokens, tokens, output, rows}, stream);
         };
-        // The layer loader packs consecutive Q4_K views. Prove adjacency
+        // The layer loader packs consecutive views of one format. Prove adjacency
         // before treating the gate as another 4096 output rows.
         auto& s=self.gdn_prefill_;
-        constexpr size_t qkv_bytes=size_t(8192)*2048/256*144;
+        const size_t qkv_bytes=mmq::matrix_bytes(type,qkv_rows,width);
         if(s.joined_pair && reinterpret_cast<uintptr_t>(gate.native_data)==
                 reinterpret_cast<uintptr_t>(qkv.native_data)+qkv_bytes &&
-           MmqBackend::fits_device(q4_k,qkv_rows+gate_rows,device)) {
+           MmqBackend::fits_device(type,qkv_rows+gate_rows,device)) {
             submit(qkv,qkv_rows+gate_rows,s.joined_pair);
             s.joined_ready=true;
             if(!self.join_logged_) {
-                std::fprintf(stderr,"Qwen4 GDN joined Q4_K MMQ active\n");
+                std::fprintf(stderr,"Qwen4 GDN joined MMQ active (type=%d)\n",type);
                 self.join_logged_=true;
             }
             return true;
@@ -2057,7 +2057,7 @@ class Qwen4Model final : public ModelExecutor {
                 static_cast<const uint16_t*>(down->data),static_cast<const uint16_t*>(up->data),
                 static_cast<const uint16_t*>(inject->data),gr_dense_,stream_,
                 dense_router?mmq_x_+static_cast<size_t>(chunk_first)*g_.n_embd:nullptr,
-                up->native_type==12?up->native_data:nullptr,down->native_type==8?down->native_data:nullptr);
+                up->native_data,down->native_type==8?down->native_data:nullptr,up->native_type);
             else strata::kernels::gr_read_multi(args.data(),count,static_cast<const float*>(norm->data),
                 static_cast<const uint16_t*>(down->data),static_cast<const uint16_t*>(up->data),
                 static_cast<const uint16_t*>(inject->data),1e-6f,shapes,stream_);
@@ -4720,7 +4720,7 @@ public:
             constexpr size_t hc_scratch_bytes=2*strata::core::Qwen4LayerWeights::kHcMatrixElements*sizeof(uint16_t);
             if(direct_hc_up_decode_ || flag("STRATA_QWEN4_PACKED_HC_UP")) {
                 hc_up_scratch_=static_cast<uint16_t*>(alloc(hc_scratch_bytes));
-                std::fprintf(stderr,"Qwen4 HC up: keeping Q4_K weights resident with a shared BF16 expansion buffer\n");
+                std::fprintf(stderr,"Qwen4 HC up: keeping supported weights packed with a shared BF16 expansion buffer\n");
             }
             if(direct_hc_down_decode_ || hc_down_mmq_) {
                 hc_down_scratch_=static_cast<uint16_t*>(alloc(hc_scratch_bytes));
@@ -4871,8 +4871,12 @@ public:
                              mmq_layers,40-mmq_layers);
             }
             batch_gpu_mmq_=mmq_layers>0;
-            if(const char* e=std::getenv("STRATA_QWEN4_MMQ_GROUP_EXPERTS")) {
-                const long v=std::strtol(e,nullptr,10);
+            const char* group_setting=std::getenv("STRATA_QWEN4_MMQ_GROUP_EXPERTS");
+            const bool auto_group=group_setting && std::strcmp(group_setting,"auto")==0;
+            if(auto_group) {
+                mmq_group_experts_=kPromptMmqMaxExperts;
+            } else if(group_setting) {
+                const long v=std::strtol(group_setting,nullptr,10);
                 if(v==8 || v==12 || v==16 || v==24 || v==kPromptMmqMaxExperts)
                     mmq_group_experts_=static_cast<int>(v);
             }
@@ -4993,6 +4997,17 @@ public:
             reset();
             // Measure after dense weights, KV, MTP, descriptors and scratch.
             size_t cache_free=0,cache_total=0; ck(cudaMemGetInfo(&cache_free,&cache_total));
+            // Wide K-quant experts make 32-slot staging banks expensive. If
+            // they crowd out a 512-token tile, halve the bank before the first
+            // allocation. The group count is fixed for the lifetime of the
+            // engine, including lookahead, pinned host banks and cache reuse.
+            if(auto_group && batch_gpu_mmq_ && prompt_tile_>=512) {
+                const size_t room=Qwen4CachePlan::prompt_room(cache_free,reserve_bytes_);
+                if(window_cuda_bytes(512)>room) {
+                    mmq_group_experts_=16;
+                    std::fprintf(stderr,"Qwen4 prefill: auto MMQ group 32 -> 16 to free prompt workspace\n");
+                }
+            }
             cache_limit_=cache_prefill_limit_=cache_overcommit_ ? cache_requested_ :
                 Qwen4CachePlan::budget(cache_requested_,0,cache_free,reserve_bytes_);
             // Do not fill memory that the first large prompt will immediately reclaim.
@@ -5018,7 +5033,9 @@ public:
     }
     ~Qwen4Model() override { strata::core::layer_set_q4k_decode_rows(0); cleanup(); }
     int vocabulary() const override { return 248320; }
-    int prompt_tile() const override { return prompt_tile_; }
+    int prompt_tile() const override {
+        return !in_decode_phase_ && window_capacity_>0 ? std::min(prompt_tile_,window_capacity_) : prompt_tile_;
+    }
     void freeze_residency() override { probe_mode_=true; ensure_window_buffers(); }
     // The logit probe's teacher-forced hook. `batched` asks for the verify window; `keep` is how
     // many of the returned rows must advance the sequence (rollback probes discard the rest).
@@ -5133,6 +5150,22 @@ public:
         verify_only_workspace_=false;
         window_capacity_=requested_capacity;
         if(!retry) {
+            if(window_allocations_.empty() && !probe_mode_ && prompt_capacity>std::max(1,win_)) {
+                size_t free=0,total=0;
+                ck(cudaMemGetInfo(&free,&total));
+                // Resident expert pages can be reclaimed. They must not force
+                // smaller and smaller tiles as a conversation gets longer.
+                const size_t available=checked_memory_sum(free,reserved_cache());
+                // MMQ arenas and the driver can allocate in larger increments
+                // than the tensor byte count. This margin only sizes the tile,
+                // and is available to the decode cache after prefill.
+                const size_t room=Qwen4CachePlan::prompt_room(available,reserve_bytes_,hc_loaned_?hc_up_bytes:0);
+                window_capacity_=Qwen4CachePlan::fit_rows(requested_capacity,std::max(2,win_),
+                    room,[&](int rows){return window_cuda_bytes(rows);});
+                if(window_capacity_<requested_capacity)
+                    std::fprintf(stderr,"Qwen4 prefill fit: %d -> %d rows, %zu MiB available including cache, %zu MiB workspace\n",
+                        requested_capacity,window_capacity_,available/memory_mib,window_cuda_bytes(window_capacity_)/memory_mib);
+            }
             update_prefill_cache_budget((window_allocations_.empty()?window_cuda_bytes(window_capacity_):0)+
                                         (hc_loaned_?hc_up_bytes:0),true);
             if(hc_loaned_) {
@@ -5187,7 +5220,7 @@ public:
         const auto prefill_start=std::chrono::steady_clock::now();
         const uint64_t syncs_before=prefill_router_syncs_;
         for(int at=0;at<n;) {
-            const int tile_limit=mtp_diag_?std::max(1,win_):prompt_tile_;
+            const int tile_limit=mtp_diag_?std::max(1,win_):prompt_tile();
             const int count=std::min(tile_limit,n-at);
             if(count>1 && count<=scalar_tail_ && !mtp_enabled_ && !probe_mode_ && !mtp_diag_) {
                 // The scheduler already bounded the tile at every checkpoint.

@@ -297,11 +297,11 @@ __global__ void gr_down_kernel(const Activation* __restrict__ xq, const void* __
 }
 
 /// `gated[i] = xn[i] * sigmoid(bf16(lo) @ w_up.T)`, one warp per output row, lanes striding hc_lr.
-template <typename Activation, bool PackedQ4>
+template <typename Activation, int UpType>
 __device__ __forceinline__ float gr_gate_dot(const Activation* lq,const void* w_up,int i,int hc_lr) {
     const int lane = threadIdx.x & 31;
     float acc = 0.0f;
-    if constexpr (PackedQ4) {
+    if constexpr (UpType==12) {
         // Qwen4 uses one Q4_K block per 256-wide up-projection row.
         const auto* row=static_cast<const uint8_t*>(w_up)+static_cast<size_t>(i)*144;
         const auto* scales=row+4;
@@ -316,6 +316,27 @@ __device__ __forceinline__ float gr_gate_dot(const Activation* lq,const void* w_
             const float w=__fsub_rn(__fmul_rn(d*sc,code),dmin*mn);
             acc+=activation_f32(lq[group*32+lane])*bf16_bits_to_f32(bf16_from_f32(w));
         }
+    } else if constexpr (UpType==14 || UpType==8) {
+        // Keep the BF16 reference rounding and reduction order without
+        // expanding each 256-wide HC row into a temporary device matrix.
+        const auto* row=static_cast<const uint8_t*>(w_up)+size_t(i)*(UpType==14?210:272);
+#pragma unroll
+        for(int group=0;group<8;++group) {
+            float w;
+            if constexpr (UpType==14) {
+                const int half_block=group/4, quarter=group%4;
+                const uint8_t lo=row[half_block*64+(quarter&1)*32+lane];
+                const uint8_t hi=row[128+half_block*32+lane];
+                const int code=((quarter<2 ? lo&15 : lo>>4) | (((hi>>(2*quarter))&3)<<4))-32;
+                const int scale=reinterpret_cast<const int8_t*>(row+192)[2*group+lane/16];
+                w=f32_from_f16(reinterpret_cast<const uint16_t*>(row)[104])*scale*code;
+            } else {
+                const auto* block=row+34*group;
+                w=f32_from_f16(*reinterpret_cast<const uint16_t*>(block)) *
+                    reinterpret_cast<const int8_t*>(block+2)[lane];
+            }
+            acc+=activation_f32(lq[group*32+lane])*bf16_bits_to_f32(bf16_from_f32(w));
+        }
     } else {
         const auto* row=static_cast<const uint16_t*>(w_up)+static_cast<size_t>(i)*hc_lr;
         for(int k=lane;k<hc_lr;k+=32) acc+=activation_f32(lq[k])*bf16_bits_to_f32(row[k]);
@@ -323,14 +344,23 @@ __device__ __forceinline__ float gr_gate_dot(const Activation* lq,const void* w_
     return warp_sumf(acc);
 }
 
-template <typename Activation, bool PackedQ4=false>
+template <typename Activation, int UpType=0>
 __global__ void gr_gate_kernel(const Activation* __restrict__ lq, const void* __restrict__ w_up,
                                const float* __restrict__ xn, int hc_dim, int hc_lr, float* __restrict__ gated) {
     const int i = blockIdx.x * WARPS + (threadIdx.x >> 5);
     if (i >= hc_dim) return;
     const int lane=threadIdx.x&31;
-    const float acc=gr_gate_dot<Activation,PackedQ4>(lq,w_up,i,hc_lr);
+    const float acc=gr_gate_dot<Activation,UpType>(lq,w_up,i,hc_lr);
     if (lane == 0) gated[i] = xn[i] * sigmoid_f(acc);
+}
+
+template <typename Activation>
+static void launch_packed_gate(const Activation* lo,const void* up,int type,const float* xn,
+                               int rows,int rank,float* gated,cudaStream_t stream) {
+    const int blocks=(rows+WARPS-1)/WARPS;
+    if(type==8) gr_gate_kernel<Activation,8><<<blocks,THREADS,0,stream>>>(lo,up,xn,rows,rank,gated);
+    else if(type==14) gr_gate_kernel<Activation,14><<<blocks,THREADS,0,stream>>>(lo,up,xn,rows,rank,gated);
+    else gr_gate_kernel<Activation,12><<<blocks,THREADS,0,stream>>>(lo,up,xn,rows,rank,gated);
 }
 
 // Two adjacent Q4_K rows per warp. Each lane reads its eight rank
@@ -369,7 +399,7 @@ __global__ void gr_gate_mean_qwen4(const uint16_t* lo,const void* up,const float
     // Match four original per-channel warp reductions and their ordered mean.
     const int d=blockIdx.x*(WARPS/streams)+warp/streams;
     const int row=(warp%streams)*width+d;
-    const float dot=gr_gate_dot<uint16_t,true>(lo,up,row,rank);
+    const float dot=gr_gate_dot<uint16_t,12>(lo,up,row,rank);
     __shared__ float gated[WARPS];
     if((threadIdx.x&31)==0) gated[warp]=xn[row]*sigmoid_f(dot);
     __syncthreads();
@@ -640,7 +670,7 @@ size_t gr_workspace_init(const GrShapes& s, void* base, GrWorkspace& out) {
 
 void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const uint16_t* w_up,
              const uint16_t* w_inject, float eps, const GrShapes& s, const GrWorkspace& ws, float* mixed,
-             float* inject, void* stream,const void* packed_q4_up,const void* packed_q8_down) {
+             float* inject, void* stream,const void* packed_up,const void* packed_q8_down,int up_type) {
     if (s.n_embd <= 0 || s.hc <= 0 || s.hc_lr <= 0) return;
     if (ws.xn == nullptr || ws.xq == nullptr || ws.lq == nullptr || ws.gated == nullptr || ws.lo == nullptr) {
         std::fprintf(stderr, "gr_read: GrWorkspace is not initialised (see gr_workspace_init)\n");
@@ -662,7 +692,7 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
         const char* flag=std::getenv("STRATA_QWEN4_FUSE_PACKED_HC_MEAN");
         return flag && std::strcmp(flag,"1")==0;
     }();
-    const bool gate_and_mean=fuse_packed_mean && packed_q4_up && !use_fp32 && hc==4 && n_embd==2048 && hc_lr==256;
+    const bool gate_and_mean=fuse_packed_mean && packed_up && up_type==12 && !use_fp32 && hc==4 && n_embd==2048 && hc_lr==256;
     static const bool fuse_inject=[] {
         const char* flag=std::getenv("STRATA_QWEN4_HC_JOIN_INJECT");
         return flag && std::strcmp(flag,"1")==0;
@@ -676,8 +706,8 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
         const char* v=std::getenv("STRATA_QWEN4_HC_PAIR_GATE");
         return v && std::strcmp(v,"1")==0;
     }();
-    if(packed_q4_up && (use_native || hc_lr!=256))
-        throw std::invalid_argument("packed Q4_K HC up requires scalar GR with rank 256");
+    if(packed_up && (use_native || hc_lr!=256 || (up_type!=12 && up_type!=14 && up_type!=8)))
+        throw std::invalid_argument("packed HC up requires Q4_K/Q6_K/Q8_0 scalar GR with rank 256");
     if(packed_q8_down && (use_native || hc_dim%32!=0))
         throw std::invalid_argument("packed Q8_0 HC down requires scalar GR and whole quantization blocks");
     if (use_native) {
@@ -695,9 +725,8 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
         if(packed_q8_down)
             gr_down_kernel<float,true><<<hc_lr,THREADS,0,st>>>(ws.xn,packed_q8_down,hc_dim,hc_lr,hc,ws.lo);
         else gr_down_kernel<float><<<hc_lr, THREADS, 0, st>>>(ws.xn, w_down, hc_dim, hc_lr, hc, ws.lo);
-        if(packed_q4_up)
-            gr_gate_kernel<float,true><<<(hc_dim + WARPS - 1) / WARPS,THREADS,0,st>>>(
-                ws.lo,packed_q4_up,ws.xn,hc_dim,hc_lr,ws.gated);
+        if(packed_up)
+            launch_packed_gate(ws.lo,packed_up,up_type,ws.xn,hc_dim,hc_lr,ws.gated,st);
         else gr_gate_kernel<float><<<(hc_dim + WARPS - 1) / WARPS, THREADS, 0, st>>>(
                 ws.lo, w_up, ws.xn, hc_dim, hc_lr, ws.gated);
     } else {
@@ -709,12 +738,11 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
         else gr_down_kernel<uint16_t><<<hc_lr+int(joined), THREADS, 0, st>>>(
             ws.xq,w_down,hc_dim,hc_lr,hc,ws.lq,joined?w_inject:nullptr,inject);
         if(gate_and_mean)
-            gr_gate_mean_qwen4<<<n_embd/(WARPS/4),THREADS,0,st>>>(ws.lq,packed_q4_up,ws.xn,mixed);
-        else if(pair_gate && packed_q4_up && hc_dim==8192 && hc_lr==256)
-            gr_gate_two_rows<<<8192/(WARPS*2),THREADS,0,st>>>(ws.lq,packed_q4_up,ws.xn,ws.gated);
-        else if(packed_q4_up)
-            gr_gate_kernel<uint16_t,true><<<(hc_dim + WARPS - 1) / WARPS,THREADS,0,st>>>(
-                ws.lq,packed_q4_up,ws.xn,hc_dim,hc_lr,ws.gated);
+            gr_gate_mean_qwen4<<<n_embd/(WARPS/4),THREADS,0,st>>>(ws.lq,packed_up,ws.xn,mixed);
+        else if(pair_gate && packed_up && up_type==12 && hc_dim==8192 && hc_lr==256)
+            gr_gate_two_rows<<<8192/(WARPS*2),THREADS,0,st>>>(ws.lq,packed_up,ws.xn,ws.gated);
+        else if(packed_up)
+            launch_packed_gate(ws.lq,packed_up,up_type,ws.xn,hc_dim,hc_lr,ws.gated,st);
         else gr_gate_kernel<uint16_t><<<(hc_dim + WARPS - 1) / WARPS, THREADS, 0, st>>>(
                 ws.lq, w_up, ws.xn, hc_dim, hc_lr, ws.gated);
     }
@@ -831,7 +859,7 @@ __global__ void gr_dense_scatter(Rows m, const float* xn, const float* gate, con
 
 void gr_read_dense_prefill(const GrReadMultiArgs* args, int tokens, const float* norm, const uint16_t* down,
                            const uint16_t* up, const uint16_t* inject, const GrDensePrefill& dense, void* stream,
-                           float* contiguous_mixed, const void* q4k_up, const void* q8_down) {
+                           float* contiguous_mixed, const void* packed_up, const void* q8_down, int up_type) {
     constexpr int width = kGrDenseWidth, rank = kGrDenseRank, streams = kGrDenseStreams;
     if (tokens < 1 || tokens > dense.rows || dense.rows > kGrDenseMaxRows)
         throw std::invalid_argument("invalid HC GEMM tile");
@@ -862,7 +890,7 @@ void gr_read_dense_prefill(const GrReadMultiArgs* args, int tokens, const float*
         gr_norm_multi_kernel<<<m.T * streams, THREADS, 0, st>>>(m, xn + first * width);
     }
     float* up_weight = dense.expanded_up ? dense.expanded_up : weight;
-    const bool try_packed = q4k_up && dense.packed_up;
+    const bool try_packed = packed_up && dense.packed_up;
     const bool prepare = !dense.expanded_up || dense.prepared_down != down ||
         dense.prepared_up != up || dense.prepared_inject != inject;
     const bool packed_down=q8_down && dense.packed_down &&
@@ -882,7 +910,7 @@ void gr_read_dense_prefill(const GrReadMultiArgs* args, int tokens, const float*
         dense.gemm(dense.context,xn,weight,lo_inject,tokens,rank+streams,width);
     }
     gr_dense_silu<<<tokens, rank, 0, st>>>(split?gate:lo_inject, lo, tokens * rank, split?0:streams);
-    if (!try_packed || !dense.packed_up(dense.packed_context,q4k_up,lo,gate,tokens,stream)) {
+    if (!try_packed || !dense.packed_up(dense.packed_context,packed_up,up_type,lo,gate,tokens,stream)) {
         if (!dense.expanded_up || try_packed)
             gr_dense_expand<<<width * rank / THREADS, THREADS, 0, st>>>(up, up_weight, width * rank);
         dense.gemm(dense.context, lo, up_weight, gate, tokens, width, rank);

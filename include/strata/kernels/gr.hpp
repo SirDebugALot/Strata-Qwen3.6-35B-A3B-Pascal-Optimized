@@ -104,7 +104,7 @@ struct GrDensePrefill {
     void* context = nullptr;
     void (*gemm)(void*, const float*, const float*, float*, int, int, int) = nullptr;
     void* packed_context = nullptr;
-    bool (*packed_up)(void*, const void*, const float*, float*, int, void*) = nullptr;
+    bool (*packed_up)(void*, const void*, int, const float*, float*, int, void*) = nullptr;
     bool (*packed_down)(void*, const void*, const float*, float*, int, void*) = nullptr;
     bool split_injection=false;
     int rows = kGrDenseRows;
@@ -116,8 +116,8 @@ struct GrDensePrefill {
 };
 void gr_read_dense_prefill(const GrReadMultiArgs*, int tokens, const float* norm, const uint16_t* down,
                            const uint16_t* up, const uint16_t* inject, const GrDensePrefill&, void* stream,
-                           float* contiguous_mixed = nullptr, const void* q4k_up = nullptr,
-                           const void* q8_down = nullptr);
+                           float* contiguous_mixed = nullptr, const void* packed_up = nullptr,
+                           const void* q8_down = nullptr, int up_type = 12);
 void gr_route_dense_prefill(const float* input, const uint16_t* weight, float* logits, int tokens,
                             int width, int experts, const GrDensePrefill&, void* stream);
 
@@ -159,7 +159,7 @@ inline size_t gr_workspace_bytes(const GrShapes& s) { GrWorkspace w; return gr_w
 /// warp-per-row mapping makes them unnecessary.
 void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const uint16_t* w_up,
              const uint16_t* w_inject, float eps, const GrShapes& s, const GrWorkspace& ws, float* mixed,
-             float* inject, void* stream, const void* packed_q4_up=nullptr,const void* packed_q8_down=nullptr);
+             float* inject, void* stream, const void* packed_up=nullptr,const void* packed_q8_down=nullptr,int up_type=12);
 
 /// Batched equivalent of gr_read for up to kGrReadMultiMaxTokens rows sharing the weights.
 /// Uses the selected scalar arithmetic contract. The native-MMVF variant groups BF16-weight projections across

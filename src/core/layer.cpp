@@ -2526,8 +2526,8 @@ st_begin(layer, 0, stream);
     } else {
     gr_read(R,(const float*)w_norm[0]->data,(const uint16_t*)w_down[0]->data,(const uint16_t*)w_up[0]->data,
         (const uint16_t*)w_inject[0]->data,RMS_EPS,gs,bb.gr,bb.mixed,bb.inject,stream,
-        bb.packed_hc_up && w_up[0]->native_type==12?w_up[0]->native_data:nullptr,
-        bb.packed_hc_down && w_down[0]->native_type==8?w_down[0]->native_data:nullptr);
+        bb.packed_hc_up?w_up[0]->native_data:nullptr,
+        bb.packed_hc_down && w_down[0]->native_type==8?w_down[0]->native_data:nullptr,w_up[0]->native_type);
     }
     st_end(layer, 0, stream);    dump_half(bb, g, layer, bb.inject, 2 * g.n_embd, g.hc, stream);        }
     if (run1) {
@@ -2552,8 +2552,8 @@ st_begin(layer, 3, stream);
     } else {
     gr_read(R,(const float*)w_norm[1]->data,(const uint16_t*)w_down[1]->data,(const uint16_t*)w_up[1]->data,
         (const uint16_t*)w_inject[1]->data,RMS_EPS,gs,bb.gr,bb.mixed,bb.inject,stream,
-        bb.packed_hc_up && w_up[1]->native_type==12?w_up[1]->native_data:nullptr,
-        bb.packed_hc_down && w_down[1]->native_type==8?w_down[1]->native_data:nullptr);
+        bb.packed_hc_up?w_up[1]->native_data:nullptr,
+        bb.packed_hc_down && w_down[1]->native_type==8?w_down[1]->native_data:nullptr,w_up[1]->native_type);
     }
     st_end(layer, 3, stream);        }
     if (run4) {
@@ -2633,8 +2633,8 @@ static bool mixer_prefill_inputs(const WeightTable& tables,const ModelGeometry& 
         stage_mark_begin(layer,33,stream);
         try {
             if (dense_active) gr_read_dense_prefill(args.data(),tokens,norm,down,up,inject,*dense,stream,
-                direct_input?mixed:nullptr,up_weight->native_type==12?up_weight->native_data:nullptr,
-                v.get("hc_attn_down.weight")->native_type==8?v.get("hc_attn_down.weight")->native_data:nullptr);
+                direct_input?mixed:nullptr,up_weight->native_data,
+                v.get("hc_attn_down.weight")->native_type==8?v.get("hc_attn_down.weight")->native_data:nullptr,up_weight->native_type);
             else gr_read_multi(args.data(),tokens,norm,down,up,inject,1e-6f,{g.n_embd,g.hc,g.hc_lr},stream);
         } catch(const std::exception& e) {
             err=std::string("mixer prefill batched GR read: ")+e.what(); return false;

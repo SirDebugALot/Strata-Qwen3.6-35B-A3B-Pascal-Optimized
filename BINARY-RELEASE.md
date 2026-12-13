@@ -13,7 +13,9 @@ Use Windows 10 or 11, an AVX2-capable CPU, a Pascal `sm_61` GPU such as the GTX 
 
 ## Qwen4 35B-A3B
 
-Download **both** GGUF shards from [Unsloth UD-IQ2_XXS, revision 93903a4](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/93903a4ac761af2b3f55e5f42e42a5264031f542/UD-IQ2_XXS) into the same folder. The two files total 23.40 GB. Pass the folder or the first shard to the launcher.
+For the benchmark model, download **both** GGUF shards from [Unsloth UD-IQ2_XXS, revision 93903a4](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/93903a4ac761af2b3f55e5f42e42a5264031f542/UD-IQ2_XXS) into the same folder. The two files total 23.40 GB. Pass the folder or the first shard to the launcher.
+
+For [other tested quantizations and exact GGUF downloads](docs/qwen4-quant-compatibility.md#original-gguf-downloads), pass the single GGUF or shard 00001 with all matching shards in the same folder. Specify the filename to select a different model when UD-IQ2_XXS is also present. The formats of the weights kept on the GPU affect how much VRAM remains for the expert cache and prefill workspace.
 
 ```bat
 RUN-QWEN4-PASCAL.bat "D:\models\UD-IQ2_XXS"
@@ -25,7 +27,7 @@ Open [local chat on port 8005](http://127.0.0.1:8005/) after the ready message. 
 
 At startup, Strata checks display activity through NVML using the CUDA device's PCI bus ID. It leaves **16 MiB** free for an inactive display and **96 MiB** for active or unknown status. Override the total headroom separately with `--vram-reserve-mib 16` or another nonnegative MiB value. Lowering it cannot fit more experts if all are already resident.
 
-Use the executable and launcher from the same ZIP. Earlier native Qwen4 builds treated `-1` as cache off. If you use a saved JSON config, update the executable before changing the old `"1152"` cap to `"-1"`.
+Use the executable and launcher from the same ZIP. Earlier native Qwen4 builds treated `-1` as cache off. Regenerate saved configurations after upgrading. To update a JSON config manually, use `"-1"` after `--cache-mb` and set `STRATA_QWEN4_MMQ_GROUP_EXPERTS` to `"auto"` in `env` for automatic prefill staging.
 
 To verify automatic sizing, find `Qwen4 expert cache: mode=auto` in `.local-data/qwen4-pascal-engine.log`. Look for the display status and headroom, for example `display=inactive` and `reserve=16 MiB`. A preload entry with `resident=10240/10240` means all routed experts are on the GPU for that phase.
 

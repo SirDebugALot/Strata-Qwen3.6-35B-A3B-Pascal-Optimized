@@ -110,6 +110,17 @@ static void test_qwen4_cache_plan() {
         check(rejected, "invalid cache size accepted");
     }
     Qwen4CachePlan plan;
+    const auto estimate=[](int rows){return size_t(100+rows);};
+    check(plan.prompt_room(64*memory_mib,16*memory_mib)==0 &&
+          plan.prompt_room(467*memory_mib,16*memory_mib)==371*memory_mib &&
+          plan.prompt_room(467*memory_mib,128*memory_mib,8*memory_mib)==331*memory_mib &&
+          plan.prompt_room(100*memory_mib,16*memory_mib,8*memory_mib)==0,
+          "Qwen4 prompt planning reserves CUDA headroom and outstanding HC scratch");
+    check(plan.fit_rows(2048,8,2148,estimate)==2048 &&
+          plan.fit_rows(2048,8,1320,estimate)==1152 &&
+          plan.fit_rows(2048,8,164,estimate)==64 &&
+          plan.fit_rows(2048,8,0,estimate)==8 &&
+          plan.fit_rows(39,8,150,estimate)==39,"Qwen4 prompt workspace fits available VRAM");
     constexpr size_t M=memory_mib;
     check(plan.ceiling(-1)==0, "no GPU-eligible layers");
     // Synthetic mixed strides with the same total as UD-IQ2_XXS. Simulate

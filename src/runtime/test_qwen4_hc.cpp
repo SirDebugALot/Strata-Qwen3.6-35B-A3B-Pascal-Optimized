@@ -1,0 +1,124 @@
+// Compare direct packed HC up against the shared BF16 expansion used for
+// prefill. Pass a Qwen4 GGUF for each desired format, together or separately.
+#include "strata/core/qwen4_layer_weights.hpp"
+#include "strata/kernels/gr.hpp"
+#include <cuda_runtime.h>
+#include <array>
+#include <cmath>
+#include <iostream>
+#include <random>
+#include <stdexcept>
+#include <string>
+
+namespace {
+using namespace strata::kernels;
+using strata::core::Qwen4LayerWeights;
+constexpr GrShapes shape{2048,4,256};
+using Result = std::array<float,2048+4>;
+
+void check(cudaError_t status) {
+    if (status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+template<class T> struct Buffer {
+    T* p=nullptr;
+    explicit Buffer(size_t n) { check(cudaMalloc(reinterpret_cast<void**>(&p),n*sizeof(T))); }
+    ~Buffer() { cudaFree(p); }
+    Buffer(const Buffer&)=delete;
+    Buffer& operator=(const Buffer&)=delete;
+};
+
+void compare(const Result& ref,const Result& actual) {
+    double diff2=0,ref2=0,max_error=0;
+    size_t worst=0;
+    for (size_t i=0;i<ref.size();++i) {
+        if (!std::isfinite(ref[i]) || !std::isfinite(actual[i]))
+            throw std::runtime_error("nonfinite output at index "+std::to_string(i));
+        if (i>=2048) {
+            if (actual[i]!=ref[i]) throw std::runtime_error("HC up changed the independent injection");
+            continue;
+        }
+        const double diff=double(actual[i])-ref[i];
+        diff2+=diff*diff;
+        ref2+=double(ref[i])*ref[i];
+        if (std::abs(diff)>max_error) { max_error=std::abs(diff); worst=i; }
+    }
+    if (ref2==0) throw std::runtime_error("empty HC reference signal");
+    const double relative=std::sqrt(diff2/ref2);
+    std::cout<<" max_abs="<<max_error<<" rel_l2="<<relative<<" index="<<worst
+             <<" reference="<<ref[worst]<<" packed="<<actual[worst]<<'\n';
+    if (max_error>1e-6 || relative>1e-6) throw std::runtime_error("packed HC up parity failed");
+}
+
+int test(const char* path) {
+    std::cout<<"GGUF "<<path<<'\n';
+    const auto model=strata::GgufModel::open(path);
+    Buffer<uint16_t> up_scratch(2*Qwen4LayerWeights::kHcMatrixElements);
+    auto layer=Qwen4LayerWeights::load_gdn(model,0,up_scratch.p);
+    Buffer<float> input(8192),out(Result{}.size());
+    Buffer<uint8_t> scratch(gr_workspace_bytes(shape));
+    GrWorkspace ws;
+    gr_workspace_init(shape,scratch.p,ws);
+    std::mt19937 rng(2579);
+    std::uniform_real_distribution<float> sample(-1.0f,1.0f);
+    std::array<float,8192> residual;
+    gr_set_native_mmvf(false);
+    int tested=0;
+    for (const std::string prefix : {"blk.0.hc_attn_","blk.0.hc_ffn_"}) {
+        auto get=[&](const char* name) -> const strata::core::WeightRef& {
+            const auto* w=layer->table().find(prefix+name+".weight");
+            if (!w || !w->data) throw std::runtime_error("missing weight "+prefix+name);
+            return *w;
+        };
+        const auto* norm=static_cast<const float*>(get("norm").data);
+        const auto* down=static_cast<const uint16_t*>(get("down").data);
+        const auto* inject=static_cast<const uint16_t*>(get("inject").data);
+        const auto& up=get("up");
+        const auto* source=model.find(prefix+"up.weight");
+        if (source && source->type==30) {
+            if (up.native_data) throw std::runtime_error(prefix+"up BF16 unexpectedly packed");
+            std::cout<<prefix<<"up BF16 (already uncompressed, skipped)\n";
+            continue;
+        }
+        if (!source || !up.native_data || up.native_type!=int(source->type) ||
+            (up.native_type!=12 && up.native_type!=14 && up.native_type!=8))
+            throw std::runtime_error(prefix+"up did not retain its packed GGUF format");
+        for (float& x:residual) x=sample(rng);
+        check(cudaMemcpy(input.p,residual.data(),sizeof(residual),cudaMemcpyHostToDevice));
+        auto run=[&](bool packed) {
+            Result values;
+            check(cudaMemset(out.p,0xff,sizeof(values)));
+            gr_read(input.p,norm,down,static_cast<const uint16_t*>(up.data),inject,1e-6f,
+                    shape,ws,out.p,out.p+2048,nullptr,packed?up.native_data:nullptr,nullptr,up.native_type);
+            check(cudaMemcpy(values.data(),out.p,sizeof(values),cudaMemcpyDeviceToHost));
+            return values;
+        };
+        for (bool fp32 : {false,true}) {
+            gr_set_fp32_activations(fp32);
+            std::cout<<prefix<<"up "<<strata::ggml_type_name(source->type)<<" act="<<(fp32?"FP32":"BF16");
+            layer->materialize_hc(nullptr);
+            const auto ref=run(false);
+            // During decode the cache can own the expansion buffer.
+            layer->bind_hc_up_scratch(nullptr);
+            const auto direct=run(true);
+            layer->bind_hc_up_scratch(up_scratch.p);
+            compare(ref,direct);
+        }
+        ++tested;
+    }
+    return tested;
+}
+} // namespace
+
+int main(int argc,char** argv) {
+    try {
+        if (argc<2) throw std::invalid_argument("usage: test_qwen4_hc <Qwen4.gguf> [<Qwen4.gguf> ...]");
+        int tested=0;
+        for (int i=1;i<argc;++i) tested+=test(argv[i]);
+        if (!tested) throw std::runtime_error("no packed Qwen4 HC up matrices tested");
+        std::cout<<"PASS: Qwen4 packed HC up ("<<tested<<" matrices)\n";
+    } catch (const std::exception& e) {
+        std::cerr<<"FAIL: "<<e.what()<<'\n';
+        return 1;
+    }
+}

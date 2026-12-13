@@ -32,6 +32,8 @@ Download both Unsloth GGUF shards from the benchmark revision and keep them in t
 
 The [Qwen4 benchmark](docs/qwen4-pascal-benchmark.md) lists the verified SHA-256 for each shard. Use the revision links above to reproduce the test. Unsloth updated shard 1 on its main branch after the benchmark copy was downloaded.
 
+For **other Qwen4 quantizations**, see the [additional benchmarks and exact GGUF downloads](#additional-qwen4-benchmarks-by-quantization). Use the [v0.2.3 Windows package](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.3) or build from source. Pass the first shard or the single GGUF to the launcher. In a folder with several variants, the launcher prefers UD-IQ2_XXS. Specify a filename to select another quant.
+
 Use Windows 10 or 11, an AVX2-capable CPU and Python 3.10 or newer. Open the Visual Studio 2022 x64 Native Tools Command Prompt with CUDA Toolkit 12.9, Git, CMake and Ninja on `PATH` and run these commands from the repository root.
 
 ```bat
@@ -54,7 +56,28 @@ Check `.local-data/qwen4-pascal-engine.log` for `Qwen4 expert cache: mode=auto`.
 
 To share VRAM with another application, append a positive cap in MiB, such as `--cache-mb 2048`. The engine may allocate less if space is tight. Use `--cache-mb 0` to disable the GPU expert cache.
 
-**Upgrading from an older Qwen4 build?** Update the executable first. Earlier native Qwen4 builds treated `-1` as cache off. Then regenerate your saved config or change the value after `--cache-mb` from `"1152"` to `"-1"`.
+**Upgrading from an older Qwen4 build?** Update the executable and launcher together, then regenerate your saved config. Earlier native Qwen4 builds treated `-1` as cache off. To update a JSON config manually, use `"-1"` after `--cache-mb` and set `STRATA_QWEN4_MMQ_GROUP_EXPERTS` to `"auto"` in `env` for automatic prefill staging.
+
+## Additional Qwen4 benchmarks by quantization
+
+On the same **GTX 1050 Ti Mobile 4 GB**, each run used the same **2,048-token English news prompt** and generated **200 tokens** in a **16K context**. The native engine used INT8 KV, 12 CPU threads, automatic expert caching and Prompt Lookup. MTP was off. Each row is one run. The fixed-budget llama.cpp comparison above used different prompt lengths and decoding settings.
+
+| Quant | Prefill (tok/s) | Decode (tok/s) | Cache budget | Hit rate | Exact GGUF files |
+| --- | ---: | ---: | ---: | ---: | --- |
+| UD-IQ2_XXS (baseline) | 216.30 | 11.20 | 1,197 MiB | 51.69% | Unsloth [1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/93903a4ac761af2b3f55e5f42e42a5264031f542/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf) · [2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/93903a4ac761af2b3f55e5f42e42a5264031f542/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf) |
+| UD-IQ2_XS | 183.58 | 11.50 | 1,013 MiB | 44.11% | Unsloth [1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf) · [2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf) |
+| UD-IQ3_XXS | 177.59 | 10.32 | 753 MiB | 33.26% | Unsloth [1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf) · [2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf) |
+| **UD-IQ3_S** | **213.20** | **11.56** | **1,073 MiB** | **37.15%** | Unsloth [1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf) · [2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf) |
+| IQ3_XS | 186.50 | 10.89 | 755 MiB | 34.53% | bartowski [GGUF](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/resolve/beca70cfdea28322e3ed11e224848936fb0ccfc6/Qwen4-35B-A3B-IQ3_XS.gguf) |
+| UD-Q4_K_S | 148.41 | 11.55 | 573 MiB | 23.79% | Unsloth [1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf) · [2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf) |
+| UD-Q4_K_M | 114.10 | 11.02 | 455 MiB | 19.78% | Unsloth [1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf) · [2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf) |
+| Q4_K_M | 111.30 | **12.82** | 375 MiB | 18.74% | ggml-org [1](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf) · [2](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf) · [3](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf) |
+
+**Download every numbered file in one row** and keep the original filenames together. For a single-file model, use the GGUF link. All links point to the tested revisions. Unsloth's tested revision has UD-IQ3_S and UD-IQ3_XXS. The plain IQ3_XS row uses bartowski's weights. The two Q4_K_M rows also come from different publishers.
+
+The cache budget is the GPU expert limit at the start of decode. Hit rate is the fraction of expert lookups served by the GPU cache during generation. **UD-IQ3_S** kept a 2,048-row prefill tile and a 1,073 MiB cache budget on this card. The available space depends on which weights stay on the GPU.
+
+For bartowski and ggml-org, we verified the full upstream SHA-256 hashes and tested the original tensor data in a temporary two-file layout. End-to-end inference with their original file layouts remains unverified. Some summaries contained numerical errors. See the [compatibility report and reproduction steps](docs/qwen4-quant-compatibility.md) for the quality checks, tile sizes and memory trade-offs.
 
 ## Qwen3.6 benchmark and setup
 

@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -10,13 +11,53 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PRESET = ROOT / "presets/qwen4-pascal-iq2-xxs.json"
-SHARD_ONE = "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf"
-SHARD_TWO = "Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf"
+DEFAULT_MODEL = "Qwen4-35B-A3B-UD-IQ2_XXS"
+MODEL_FILE = re.compile(
+    r"(?P<name>Qwen4-35B-A3B-(?:UD-)?I?Q[1-8]_(?:[01]|K(?:_[SML]|_XL)?|XXS|XS|S|M|NL))"
+    r"(?:-(?P<part>\d{5})-of-(?P<count>\d{5}))?\.gguf", re.ASCII | re.IGNORECASE
+)
+
+
+def select_model(path: Path) -> tuple[Path, str]:
+    # A Hugging Face snapshot may link to opaque blob names. The engine needs
+    # the original filenames to discover siblings and validate split metadata.
+    path = path.absolute()
+    if path.is_dir():
+        candidates = []
+        for item in path.iterdir():
+            match = MODEL_FILE.fullmatch(item.name)
+            if match and match["part"] in (None, "00001") and item.is_file():
+                candidates.append((item, match))
+        if not candidates:
+            raise ValueError(f"No Qwen4-35B-A3B GGUF or first shard found in {path}.")
+        defaults = [entry for entry in candidates if entry[1]["name"].lower() == DEFAULT_MODEL.lower()]
+        choices = defaults or candidates
+        if len(choices) != 1:
+            raise ValueError("Multiple Qwen4 models found. Specify a GGUF or its first shard explicitly.")
+        path, match = choices[0]
+    else:
+        match = MODEL_FILE.fullmatch(path.name)
+        if not match or not path.is_file():
+            raise ValueError(f"Expected a Qwen4-35B-A3B quantized GGUF or its first shard at {path}.")
+
+    name = match["name"]
+    if match["part"] is not None:
+        count = int(match["count"])
+        if match["part"] != "00001" or count < 1:
+            raise ValueError("Pass the first GGUF shard (00001) with a valid shard count.")
+        # gguf_split_paths expects the literal lowercase '-of-' and '.gguf'.
+        path = path.with_name(f"{name}-00001-of-{count:05d}.gguf")
+        for part in range(1, count + 1):
+            shard = path.with_name(f"{name}-{part:05d}-of-{count:05d}.gguf")
+            if not shard.is_file():
+                raise ValueError(f"Missing model shard {shard}.")
+    return path, name
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("model", type=Path, help="first Unsloth UD-IQ2_XXS shard or its directory")
+    parser.add_argument("model", type=Path, help="Qwen4-35B-A3B GGUF, first shard or directory "
+                        "(prefers UD-IQ2_XXS when multiple quants are present)")
     parser.add_argument("--engine-exe", "--engine", type=Path, default=ROOT / "build-sm61-unified/strata-engine.exe")
     parser.add_argument("--cuda-bin", type=Path, help="CUDA 12.x bin directory (defaults to CUDA_PATH/bin)")
     parser.add_argument("--cache-mb", type=int, metavar="MIB",
@@ -33,18 +74,16 @@ def main():
         parser.error("--cache-mb must be -1, 0 or a positive MiB limit up to 2147483647.")
     if opts.vram_reserve_mib is not None and not 0 <= opts.vram_reserve_mib <= 2**31 - 1:
         parser.error("--vram-reserve-mib must be between 0 and 2147483647.")
-    model = opts.model.resolve()
-    if model.is_dir():
-        model = model / SHARD_ONE
-    if model.name.lower() != SHARD_ONE.lower() or not model.is_file():
-        parser.error(f"Point to {SHARD_ONE} or its directory.")
-    if not model.with_name(SHARD_TWO).is_file():
-        parser.error(f"Place {SHARD_TWO} next to {model.name}.")
+    try:
+        model, model_name = select_model(opts.model)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     exe = opts.engine_exe.resolve()
     if not exe.is_file():
         parser.error(f"Strata engine missing at {exe}. Run BUILD-PASCAL-SM61.bat first.")
 
     cfg = json.loads(PRESET.read_text(encoding="utf-8"))
+    cfg["model_name"] = model_name
     if opts.cache_mb is not None:
         cfg["args"][cfg["args"].index("--cache-mb") + 1] = str(opts.cache_mb)
     if opts.vram_reserve_mib is not None:
