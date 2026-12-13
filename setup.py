@@ -551,7 +551,7 @@ def gpu_info(pick=None):
     return {**g, "count": len(found)}
 
 
-def find_nvcc():
+def find_nvcc(major=None):
     cands = [shutil.which("nvcc")]
     if os.environ.get("CUDA_PATH"):
         cands.append(str(Path(os.environ["CUDA_PATH"]) / "bin" / ("nvcc.exe" if WIN else "nvcc")))
@@ -566,7 +566,8 @@ def find_nvcc():
     for c in dict.fromkeys(cands):                     # every toolkit found; the newest wins
         if c and Path(c).exists():
             v = re.search(r"release (\d+)\.(\d+)", out([c, "--version"]))
-            if v and (best[1] is None or (int(v.group(1)), int(v.group(2))) > best[1]):
+            if v and (major is None or int(v.group(1)) == major) and (
+                    best[1] is None or (int(v.group(1)), int(v.group(2))) > best[1]):
                 best = (c, (int(v.group(1)), int(v.group(2))))
     return best
 
@@ -1243,6 +1244,15 @@ def install_build_tools(gpu, yes):
     return nvcc, find_vcvars() if WIN else None
 
 
+def _write_windows_script(path, body):
+    """Interactive by default. Nested setup calls set STRATA_NO_PAUSE=1 and pause in START-HERE."""
+    path.write_text(
+        '@echo off\nsetlocal EnableExtensions DisableDelayedExpansion\n' + body +
+        '\n:finish\nset "STRATA_EXIT=%errorlevel%"\necho [Strata] Exit code: %STRATA_EXIT%\n'
+        'if not "%STRATA_NO_PAUSE%"=="1" pause\nexit /b %STRATA_EXIT%\n',
+        encoding="utf-8", newline="\r\n")
+
+
 def cmake_build(src, bdir, target, defs, vcvars, bat_name):
     cmake, ninja = find_tool("cmake"), find_tool("ninja")
     if cmake is None or ninja is None:
@@ -1254,11 +1264,13 @@ def cmake_build(src, bdir, target, defs, vcvars, bat_name):
     # the same command then gets past it (issue #45); a second attempt only compiles what is still missing.
     if WIN:
         bat = ROOT / bat_name
-        q = lambda c: " ".join(f'"{x}"' if " " in str(x) else str(x) for x in c)  # noqa: E731
-        bat.write_text(f'@echo off\r\ncall "{vcvars}" >nul\r\n{q(conf)} || exit /b 1\r\n{q(build)} && exit /b 0\r\n'
-                       f'echo   (the build stopped - trying it once more)\r\n{q(build)} || exit /b 1\r\n',
-                       encoding="utf-8")
-        run(["cmd", "/c", str(bat)])
+        def q(command):
+            return " ".join(f'"{x}"' for x in command).replace("%", "%%")
+        _write_windows_script(bat, f'call "{vcvars}"\nif errorlevel 1 goto :finish\n'
+                              f'{q(conf)}\nif errorlevel 1 goto :finish\n'
+                              f'{q(build)}\nif not errorlevel 1 goto :finish\n'
+                              f'echo   (the build stopped - trying it once more)\n{q(build)}')
+        run(["cmd", "/d", "/c", str(bat)], env={**os.environ, "STRATA_NO_PAUSE": "1"})
     else:
         run(conf)
         if run(build, check=False).returncode != 0:
@@ -1864,8 +1876,8 @@ def write_run_script(model, cfg_path, port):
              "--port", str(port), "--open"]
     if WIN:
         script = ROOT / f"run-{model.lower()}.bat"
-        script.write_text("@echo off\r\ntitle Strata " + model + "\r\ncd /d \"" + str(ROOT) + "\"\r\n" +
-                          " ".join(f'"{x}"' for x in serve) + "\r\nif errorlevel 1 pause\r\n", encoding="utf-8")
+        command = " ".join(f'"{x}"' for x in serve).replace("%", "%%")
+        _write_windows_script(script, 'title Strata\ncd /d "%~dp0"\nif errorlevel 1 goto :finish\n' + command)
     else:
         script = ROOT / f"run-{model.lower()}.sh"
         script.write_text("#!/bin/sh\ncd \"" + str(ROOT) + "\"\nexec " + " ".join(f'"{x}"' for x in serve) + "\n",

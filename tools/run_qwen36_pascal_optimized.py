@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create a local optimized GTX 1050 Ti config and run the Strata web/API server."""
+"""Run the Qwen3.6 Pascal web/API preset with the unified Strata engine."""
 from __future__ import annotations
 
 import argparse
@@ -18,7 +18,8 @@ OPTIMIZED_ENV = {
     "STRATA_CPU_ISA": "avx2",
     "STRATA_EXPERT_CACHE_FILE": "",
     "STRATA_EXPERT_CONVERSION_FAST": "1",
-    "CUDA_MODULE_LOADING": "EAGER",
+    # Keep unused model kernels out of the 4 GiB GPU's expert cache budget.
+    "CUDA_MODULE_LOADING": "LAZY",
     "STRATA_SYNC_MOE": "0",
     "STRATA_CACHE_INIT_RESERVE_MIB": "0",
     "STRATA_CACHE_BUDGET_EXTRA_MIB": "256",
@@ -107,9 +108,10 @@ def prepare_tokenizer(model: Path, requested: str | None, runtime: Path) -> Path
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", help="Qwen3.6-35B-A3B MTP GGUF")
-    parser.add_argument("--engine", default=str(ROOT / "build-sm61" / "strata-qwen35moe.exe"))
+    parser.add_argument("--engine", "--engine-exe", default=ROOT / "build-sm61-unified" / "strata-engine.exe",
+                        help="path to the unified strata-engine.exe")
     parser.add_argument("--tokenizer", help="existing tokenizer directory; extracted from the GGUF when omitted")
-    parser.add_argument("--cuda-bin", help="CUDA runtime bin directory to prepend for the child engine")
+    parser.add_argument("--cuda-bin", type=Path, help="CUDA runtime bin directory (defaults to CUDA_PATH/bin)")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--context", type=int, default=25000)
     parser.add_argument("--threads", type=int, default=6)
@@ -127,27 +129,34 @@ def main() -> int:
 
     model = checked_file(args.model, "model")
     engine = checked_file(args.engine, "engine")
+    cuda_bin = args.cuda_bin
+    if cuda_bin is None and os.environ.get("CUDA_PATH"):
+        cuda_bin = Path(os.environ["CUDA_PATH"]) / "bin"
+    if cuda_bin is not None:
+        cuda_bin = cuda_bin.expanduser().resolve()
+        if not cuda_bin.is_dir():
+            if args.cuda_bin is not None:
+                parser.error(f"CUDA bin directory not found: {cuda_bin}")
+            cuda_bin = None
     local = ROOT / ".local-data"
     runtime = ROOT / "runtime"
     local.mkdir(parents=True, exist_ok=True)
     tokenizer = prepare_tokenizer(model, args.tokenizer, runtime)
 
     profile = ROOT / "data" / "expert-profile-qwen36.bin"
+    # The Pascal preset supplies the checkpoint, cache adaptation and draft
+    # confidence settings. The unified window includes the main token + 3 drafts.
     engine_args = [
-        "-m", str(model),
+        "--model", str(model),
+        "--qwen36-pascal",
         "--max-context", str(args.context),
-        "--prefill-chunk", "4096",
-        "--ckpt-slots", "0",
-        "--no-graph",
+        "--prompt-batch", "4096",
+        "--window", "4",
+        "--no-graphs",
         "--vram-reserve-mib", "32",
-        "--adapt-decay", "0.85",
-        "--mtp-draft", "3",
-        "--draft-p", "0.9",
         "--threads", str(args.threads),
         "--cache-mb", "-1",
-        "--adapt-every", "4",
-        "--adapt-swaps", "16",
-        "--profile-weight", "0.25",
+        "--eos-ids", "248044,248046",
     ]
     if profile.is_file():
         engine_args += ["--expert-profile", str(profile)]
@@ -160,7 +169,7 @@ def main() -> int:
         "tokenizer": str(tokenizer),
         "model_name": "qwen3.6-35b-a3b-strata-pascal-optimized",
         "log": str(local / "strata-qwen36-pascal-optimized.log"),
-        "lib_dirs": [str(Path(args.cuda_bin).expanduser().resolve())] if args.cuda_bin else [],
+        "lib_dirs": [str(cuda_bin)] if cuda_bin is not None else [],
         "host": args.host,
         "port": args.port,
         "fit_max_tokens": True,
@@ -180,10 +189,8 @@ def main() -> int:
     ]
     if not args.no_open:
         command.append("--open")
-    env = os.environ.copy()
-    if args.cuda_bin:
-        env["PATH"] = str(Path(args.cuda_bin).expanduser().resolve()) + os.pathsep + env.get("PATH", "")
-    return subprocess.call(command, cwd=ROOT, env=env)
+    # serve.server.child_env prepends lib_dirs for the native child process.
+    return subprocess.call(command, cwd=ROOT)
 
 
 if __name__ == "__main__":

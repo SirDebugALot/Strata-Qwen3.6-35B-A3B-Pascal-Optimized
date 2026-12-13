@@ -1,6 +1,5 @@
-# engines/qwen35moe - the Qwen3.5/3.6 MoE (qwen35moe) engine: its own CMake project, so the upstream engine's build
-# (the repository root's CMakeLists.txt) stays as it is.  setup_qwen36.py builds it with Ninja:
-#   cmake -G Ninja -S engines/qwen35moe -B build-qwen35moe -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
+# The public engine links sq_core via engines/strata. Configure this directory
+# directly only for the historical standalone CLI and its research probes.
 cmake_minimum_required(VERSION 3.24)
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES native)   # the GPUs in this PC; setup passes the exact list
@@ -106,19 +105,21 @@ if(SQ_ENABLE_PREFILL_MMQ)
   target_compile_definitions(sq_core PUBLIC SQ_PREFILL_MMQ=1)
 endif()
 
-add_executable(strata-qwen35moe src/main.cpp)
-target_link_libraries(strata-qwen35moe PRIVATE sq_core)
+if(PROJECT_IS_TOP_LEVEL)
+  add_executable(strata-qwen35moe src/main.cpp)
+  target_link_libraries(strata-qwen35moe PRIVATE sq_core)
 
-# Explicit experimental target; building it does not relink the normal executable.
-add_executable(strata-qwen35moe-aggressive EXCLUDE_FROM_ALL src/main.cpp)
-target_link_libraries(strata-qwen35moe-aggressive PRIVATE sq_core)
+  # Explicit experimental target; building it does not relink the normal executable.
+  add_executable(strata-qwen35moe-aggressive EXCLUDE_FROM_ALL src/main.cpp)
+  target_link_libraries(strata-qwen35moe-aggressive PRIVATE sq_core)
 
-add_executable(strata-qwen35moe-cachelab EXCLUDE_FROM_ALL src/main.cpp)
-target_link_libraries(strata-qwen35moe-cachelab PRIVATE sq_core)
+  add_executable(strata-qwen35moe-cachelab EXCLUDE_FROM_ALL src/main.cpp)
+  target_link_libraries(strata-qwen35moe-cachelab PRIVATE sq_core)
 
-add_executable(strata-qwen35moe-optimized EXCLUDE_FROM_ALL src/main.cpp)
-target_link_libraries(strata-qwen35moe-optimized PRIVATE sq_core)
-target_compile_definitions(strata-qwen35moe-optimized PRIVATE SQ_ENGINE_TAG="qwen35moe-native-pascal-20261008")
+  add_executable(strata-qwen35moe-optimized EXCLUDE_FROM_ALL src/main.cpp)
+  target_link_libraries(strata-qwen35moe-optimized PRIVATE sq_core)
+  target_compile_definitions(strata-qwen35moe-optimized PRIVATE SQ_ENGINE_TAG="qwen35moe-native-pascal-20261008")
+endif()
 
 add_executable(test_iq_native EXCLUDE_FROM_ALL src/iq_native.cu)
 target_link_libraries(test_iq_native PRIVATE sq_cpu CUDA::cudart_static)

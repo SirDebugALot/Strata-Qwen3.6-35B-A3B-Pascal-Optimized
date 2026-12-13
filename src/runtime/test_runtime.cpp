@@ -5,6 +5,7 @@
 #include "strata/runtime/speculative_window.hpp"
 #include "strata/runtime/speculative_round.hpp"
 #include "strata/runtime/memory_budget.hpp"
+#include "strata/runtime/qwen4_cache_plan.hpp"
 #include "strata/runtime/draft_chain.hpp"
 #include <iostream>
 #include <stdexcept>
@@ -14,6 +15,7 @@ using namespace strata::runtime;
 static void check(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
 static int loaded = 0, fed = 0;
 static int feed_limit = 4;
+static bool use_chat_markers = false;
 static std::vector<int> feed_counts;
 static bool frozen = false, bad_probe_rows = false;
 static std::vector<std::pair<int,int>> probe_windows;
@@ -68,7 +70,10 @@ public:
     }
 };
 std::string model_architecture(const std::string& path) { return path; }
-std::array<int32_t, 3> model_prompt_markers(const std::string&, int32_t*, std::array<int32_t,2>*) { return {{-1, -1, -1}}; }
+std::array<int32_t, 3> model_prompt_markers(const std::string&, int32_t*, std::array<int32_t,2>*) {
+    if (use_chat_markers) return {{50, 51, 52}};
+    return {{-1, -1, -1}};
+}
 // Keep this host-only scheduler test independent of GGUF and CUDA. The
 // dedicated test_model_metadata target exercises the real Qwen4 vocabulary.
 ModelMetadata inspect_model_metadata(const std::string&, bool) {
@@ -85,8 +90,69 @@ std::unique_ptr<ModelExecutor> make_gemma(const Options&, RuntimeContext& runtim
     loaded = 2; return std::make_unique<Fake>(true, runtime);
 }
 }
+static void test_qwen4_cache_plan() {
+    check(qwen4_reserve_mib(Qwen4Display::Active,false,64)==96 &&
+          qwen4_reserve_mib(Qwen4Display::Unknown,false,64)==96 &&
+          qwen4_reserve_mib(Qwen4Display::Inactive,false,64)==16, "display-aware VRAM reserve");
+    check(qwen4_reserve_mib(Qwen4Display::Active,true,parse_reserve_mib("16"))==16 &&
+          qwen4_reserve_mib(Qwen4Display::Inactive,true,64)==64 &&
+          qwen4_reserve_mib(Qwen4Display::Unknown,true,0)==0, "manual reserve must be exact");
+    for(auto bad : {"-1","16mb","","2147483648"}) {
+        bool rejected=false;
+        try { (void)parse_reserve_mib(bad); } catch(const std::invalid_argument&) { rejected=true; }
+        check(rejected, "invalid VRAM reserve accepted");
+    }
+    check(parse_cache_mib("-1")==-1 && parse_cache_mib("0")==0 &&
+          parse_cache_mib("1152")==1152, "cache size flags");
+    for (auto bad : {"-2","1x","","4294967296"}) {
+        bool rejected=false;
+        try { (void)parse_cache_mib(bad); } catch(const std::invalid_argument&) { rejected=true; }
+        check(rejected, "invalid cache size accepted");
+    }
+    Qwen4CachePlan plan;
+    constexpr size_t M=memory_mib;
+    check(plan.ceiling(-1)==0, "no GPU-eligible layers");
+    // Synthetic mixed strides with the same total as UD-IQ2_XXS. Simulate
+    // 2880 MiB already allocated for the model, KV and other consumers.
+    for (int l=0;l<40;++l) plan.add_layer(l,(l%2 ? 896 : 880)*1024);
+    check(plan.count==10240 && plan.bytes==8880*M, "packed expert ceiling");
+    check(plan.ceiling(0)==0 && plan.ceiling(1152)==1152*M &&
+          plan.ceiling(24576)==plan.bytes, "manual cache limits");
+    auto budget=[&](size_t gib, size_t workspace=0) {
+        return plan.budget(plan.ceiling(-1),0,(gib*1024-2880)*M,96*M,workspace,true);
+    };
+    check(budget(3)==96*M && budget(4)==1120*M && budget(6)==3168*M &&
+          budget(8)==5216*M && budget(12)==plan.bytes && budget(24,1024*M)==plan.bytes,
+          "cache sizing across simulated VRAM capacities");
+    const size_t prompt=budget(12,1024*M);
+    check(prompt==8288*M && plan.budget(plan.bytes,plan.bytes,528*M,96*M,1024*M,true)==prompt,
+          "prefill reclaims only the shortfall");
+    check(plan.budget(plan.bytes,prompt,1024*M,96*M)==plan.bytes &&
+          plan.budget(plan.bytes,0,8*M,96*M)==0 &&
+          plan.budget(plan.bytes,M,0,96*M,0,true)==0, "regrowth and reserve underflow");
+    std::array<size_t,40> used{};
+    for (int l=0;l<40;++l) used[l]=plan.stride[l]*256;
+    used[0]-=plan.stride[0]*3;
+    check(plan.missing_slots(plan.stride[0],used)==3 &&
+          plan.missing_slots(plan.stride[1],used)==0, "mixed-quant tail page");
+    std::array<bool,10240> seen{};
+    size_t n=0;
+    check(plan.preload([&](int l,int e){
+        auto& v=seen.at(l*256+e);
+        check(!v, "duplicate preload entry");
+        v=true; ++n;
+        return true;
+    }) && n==plan.count, "incomplete full preload");
+    n=0;
+    check(!plan.preload([&](int,int){return ++n<123;}) && n==123, "stop preload on allocation failure");
+    Qwen4CachePlan mixed;
+    mixed.add_layer(15,1024);
+    check(mixed.preload([](int l,int){return l==15;}), "skip CPU-only layers");
+}
+
 int main() {
     try {
+        test_qwen4_cache_plan();
         check(draft_window_limit(4, 9, 2) == 2 && draft_window_limit(4, 1, 9) == 1,
               "draft window must obey both output and context limits");
         bool no_room = false;
@@ -316,7 +382,31 @@ int main() {
                   "a logical full-turn feed must not be capped by an unrelated physical workspace tile");
             feed_limit = 4;
         }
+        {
+            use_chat_markers = true;
+            feed_limit = 8192;
+            Options o; o.model = "qwen35moe";
+            const std::atomic<bool> cancel{false};
+            std::vector<int32_t> chat_turn(8192, 11);
+            chat_turn[0] = chat_turn[8187] = 50;
+            chat_turn[100] = 51; chat_turn[101] = 52;
+            Engine standard(o);
+            standard.generate(chat_turn, 1, {}, {}, cancel, [](int32_t){});
+            check(feed_counts == std::vector<int>({102,8085,5}), "default checkpoint boundaries changed");
+            o.qwen36_pascal = true;
+            Engine optimized(o);
+            optimized.generate(chat_turn, 1, {}, {}, cancel, [](int32_t){});
+            check(feed_counts == std::vector<int>({8192}), "zero-slot Qwen3.6 must keep the whole turn together");
+            use_chat_markers = false;
+            feed_limit = 4;
+        }
         const int prior_contexts = contexts_created;
+        for (const auto* arch : {"qwen4exp", "gemma4"}) {
+            Options wrong; wrong.model = arch; wrong.qwen36_pascal = true;
+            bool rejected = false;
+            try { Engine invalid(wrong); } catch (const std::invalid_argument&) { rejected = true; }
+            check(rejected && contexts_created == prior_contexts, "Qwen3.6 flags must fail before GPU allocation");
+        }
         bool rejected_load = false;
         Options bad; bad.model = "unsupported";
         try { Engine invalid(bad); } catch (const std::invalid_argument&) { rejected_load = true; }

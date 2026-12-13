@@ -5,7 +5,9 @@ This fork of [Strata](https://github.com/Niko1221/Strata) runs **Qwen3.6-35B-A3B
 The first size is **UD-Q4_K_M** (22.7 GB). The model's own MTP layer (in the GGUF) drafts tokens for speculative
 decoding.
 
-## How fast (measured)
+For the GTX 1050 Ti Mobile and the UD-IQ3_XXS preset, follow the [Pascal guide](../README.md#run-the-optimized-qwen36-profile). The setup below uses the same executable with the general Qwen3.6 setup defaults.
+
+## Earlier standalone measurements
 
 RTX 5080 (16 GB), Ryzen 7 9800X3D (8 cores, AVX-512), 64 GB DDR5, Windows 11, UD-Q4_K_M, 64K context, 2026-10-01.
 
@@ -42,9 +44,8 @@ Linux.
 
 1. Clone or unzip this repository.
 2. Run **`START-HERE.bat`** (Linux: `./setup.sh`). It asks for the size and the context, then:
-   - compiles the engine for your GPU (`engines/qwen35moe`; a few minutes). This needs Visual Studio 2022 Build Tools
-     and the CUDA Toolkit 13; setup offers to install them (it is upstream's build-tools step). There is no
-     ready-made engine yet.
+   - builds `strata-engine` from `engines/strata` for your GPU. On Windows, use Visual Studio 2022 Build Tools.
+     For `sm_61`, install CUDA Toolkit 12.9 and put its bin directory on `PATH` before starting setup.
    - downloads `Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` from a pinned revision and checks its SHA-256,
    - exports the tokenizer and chat template from the GGUF,
    - writes `strata-qwen36-q4_k_m.json` and `run-qwen36-q4_k_m.bat` / `.sh`, and starts the server.
@@ -63,7 +64,7 @@ Both can be installed and run at the same time; nothing is shared:
 | Settings | `%APPDATA%\Strata` (`~/.config/strata`) | `%APPDATA%\Strata-Qwen36` (`~/.config/strata-qwen36`) |
 | Model files | `Strata-data` next to the folder | `Strata-Qwen36-data` next to the folder |
 | Server port | 8080 | 8081 (`chat.py` defaults to it) |
-| Engine | `engine/strata(.exe)` | `engine-qwen35moe/strata-qwen35moe(.exe)` |
+| Engine | `engine/strata(.exe)` | `build-sm61-unified/strata-engine(.exe)` |
 
 Upstream's setup moves model files out of other Strata folders it finds next to it; this fork's setup only looks at
 other copies of this fork (a folder with `setup_qwen36.py`), so it never takes an upstream install's files. The fork's
@@ -123,7 +124,7 @@ Details, the command line and tests: [engines/qwen35moe/README.md](../engines/qw
   conversion), shows the same level of difference against its own llama.cpp reference.
 - CPU kernels: `test_cpu_kernels` checks both instruction sets against scalar dequantization (relative error < 1e-7
   per row) and a whole expert layer against float (< 2%).
-- `strata-qwen35moe --selfcheck N` compares batched prefill with token-by-token decode, the MTP verification step and
+- In the standalone research build only, `strata-qwen35moe --selfcheck N` compares batched prefill with token-by-token decode, the MTP verification step and
   its rollback; `--spec-check` checks that greedy decoding with drafts equals decoding without.
 
 ## Not yet

@@ -14,10 +14,18 @@ jobs:
     name: Build Windows x64 CUDA 12.9 sm61
     runs-on: windows-2022
     timeout-minutes: 120
+    env:
+      # Build and launcher batch files pause for interactive users.
+      STRATA_NO_PAUSE: "1"
 
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+
+      - name: Set up Python for launcher tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Install CUDA Toolkit 12.9
         shell: pwsh
@@ -34,7 +42,7 @@ jobs:
             "cublas_dev_12.9",
             "visual_studio_integration_12.9"
           )
-          $process = Start-Process -FilePath $installer -ArgumentList $packages -Wait -PassThru
+          $process = Start-Process -FilePath $installer -ArgumentList $packages -WindowStyle Hidden -Wait -PassThru
           if ($process.ExitCode -notin @(0, 3010)) {
             throw "CUDA installer failed with exit code $($process.ExitCode)"
           }
@@ -58,31 +66,71 @@ jobs:
           cmake --version
           ninja --version
           git --version
-          cl 2>&1 | Select-Object -First 3
+          Get-Command cl.exe
 
-      - name: Build optimized Pascal engine
+      - name: Build the unified Pascal engine
         shell: cmd
-        env:
-          STRATA_NO_PAUSE: "1"
         run: BUILD-PASCAL-SM61.bat
 
-      - name: Validate executable and Python launchers
+      - name: Check both model families with synthetic GGUF metadata
         shell: pwsh
         run: |
-          $env:PATH = "$env:CUDA_PATH\bin;$env:PATH"
-          & .\build-sm61\strata-qwen35moe.exe --help
-          python -m py_compile tools\run_qwen36_pascal_optimized.py tools\strata_tokenizer.py serve\server.py
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake --build build-sm61-unified --target test_model_metadata test_unified_runtime
+          ctest --test-dir build-sm61-unified -R '^test_(model_metadata|unified_runtime)$' --no-tests=error --output-on-failure
+          python -m pip install -r requirements-runtime.txt
+          python -m unittest discover -s tools -p "test_run*pascal*.py"
+          python -m unittest discover -s tools -p "test_setup_qwen36*.py"
 
       - name: Package portable Windows release
         shell: pwsh
         run: |
           $version = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "snapshot-$($env:GITHUB_SHA.Substring(0, 8))" }
-          .\scripts\package-windows-release.ps1 -Version $version -BuildDir build-sm61 -OutputDir dist
+          .\scripts\package-windows-release.ps1 -Version $version -OutputDir dist
+
+      - name: Smoke test the extracted ZIP without a GPU or model weights
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $zip = Get-Item dist\*.zip
+          $unpack = Join-Path $env:RUNNER_TEMP "package test"
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $unpack
+          Set-Location -LiteralPath (Join-Path $unpack $zip.BaseName)
+          $engine = (Get-Item .\build-sm61-unified\strata-engine.exe).FullName
+          if (@(Get-ChildItem -Recurse -File -Filter *.exe).Count -ne 1) { throw "Expected one engine" }
+          if ((Get-FileHash -LiteralPath $engine).Hash -ne (Get-Content BUILD-INFO.json -Raw | ConvertFrom-Json).engine_sha256) {
+            throw "Engine hash mismatch"
+          }
+          # Run without a toolkit on PATH to catch missing runtime DLLs.
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notlike "$env:CUDA_PATH*" }) -join ';'
+          Remove-Item Env:CUDA_PATH
+          & $engine --help
+          python -m venv .venv
+          & .\.venv\Scripts\python.exe -m pip install -r requirements-runtime.txt
+          & .\.venv\Scripts\python.exe serve\server.py --help
+          # Config-only launcher tests require file names but read no weights.
+          foreach ($part in '00001','00002') {
+            New-Item -ItemType File "Qwen4-35B-A3B-UD-IQ2_XXS-$part-of-00002.gguf" | Out-Null
+          }
+          & .\RUN-QWEN4-PASCAL.bat . --write-config qwen4.json
+          New-Item -ItemType Directory tokenizer | Out-Null
+          foreach ($file in 'vocab.json','merges.txt','token_type.json','chat_template.jinja') {
+            New-Item -ItemType File "tokenizer\$file" | Out-Null
+          }
+          Copy-Item -LiteralPath "$env:GITHUB_WORKSPACE\build-sm61-unified\model_metadata_fixture.qwen36.gguf" -Destination qwen36.gguf
+          & .\START-OPTIMIZED-PASCAL.bat qwen36.gguf --tokenizer tokenizer --config-only
+          $config36 = Get-Content .local-data\strata-qwen36-pascal-optimized.json -Raw | ConvertFrom-Json
+          $args36 = @($config36.args)
+          $description = & $engine @args36 --inspect-model
+          if ($description -notcontains 'family=qwen36') { throw "Qwen3.6 launcher arguments failed" }
+          foreach ($config in 'qwen4.json','.local-data\strata-qwen36-pascal-optimized.json') {
+            if ((Get-Content $config -Raw | ConvertFrom-Json).exe -ne $engine) { throw "Wrong engine in $config" }
+          }
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: strata-qwen36-pascal-windows-sm61
+          name: strata-qwen-pascal-windows-sm61
           path: |
             dist/*.zip
             dist/*.sha256
@@ -98,5 +146,5 @@ jobs:
           $zip = Get-ChildItem dist\*.zip -ErrorAction Stop | Select-Object -First 1
           $hash = Get-ChildItem dist\*.sha256 -ErrorAction Stop | Select-Object -First 1
           gh release create $env:GITHUB_REF_NAME $zip.FullName $hash.FullName `
-            --title "Strata Qwen3.6 Pascal Optimized $env:GITHUB_REF_NAME" `
+            --title "Strata Qwen4 and Qwen3.6 Pascal Optimized $env:GITHUB_REF_NAME" `
             --generate-notes

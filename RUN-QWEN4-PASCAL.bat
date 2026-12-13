@@ -1,10 +1,10 @@
 @echo off
-setlocal
+setlocal EnableExtensions
 set "STRATA_EXIT=0"
 set "PYTHONUTF8=1"
 
 if not exist "%~dp0.venv\Scripts\python.exe" (
-  echo ERROR: Create .venv and install requirements.txt first. See README.md.
+  echo ERROR: .venv is missing. Run SETUP-RUNTIME.bat first.
   set "STRATA_EXIT=2"
   goto :finish
 )

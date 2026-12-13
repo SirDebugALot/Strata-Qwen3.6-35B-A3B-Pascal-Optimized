@@ -9,7 +9,7 @@
     "--window",
     "8",
     "--cache-mb",
-    "1152",
+    "-1",
     "--qwen4-backend",
     "native",
     "--global-kv-q8"

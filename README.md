@@ -1,10 +1,10 @@
 # Strata Pascal Optimized — Qwen4 and Qwen3.6 35B-A3B
 
-This Strata source fork runs Qwen4 and Qwen3.6 35B-A3B on the **NVIDIA GeForce GTX 1050 Ti Mobile (4 GB, `sm61`)**. The native Qwen4 engine batches prefill and uses an adaptive GPU expert cache alongside AVX2 CPU expert execution. Qwen3.6 retains its own optimized profile and benchmark below.
+This Strata source fork runs Qwen4 and Qwen3.6 35B-A3B on the **NVIDIA GeForce GTX 1050 Ti Mobile (4 GB, `sm61`)**. The native Qwen4 engine batches prefill and uses an adaptive GPU expert cache alongside AVX2 CPU expert execution. Both Pascal launchers use **one native executable**, `build-sm61-unified\strata-engine.exe`. It selects the implementation from the GGUF architecture. Each launcher supplies its own prefill, KV cache and decoding settings.
 
 ## Qwen4 results on a 4 GB GTX 1050 Ti Mobile
 
-Strata reached **208.00–219.13 tok/s prefill** and **12.61–13.17 tok/s decode** with the [Pascal server preset](presets/qwen4-pascal-iq2-xxs.json) across six runs covering English news summaries and Python coding. The 16K news test processed **15,830 input tokens**. The model was **Unsloth Qwen4-35B-A3B UD-IQ2_XXS**, revision `93903a4`, using both GGUF shards.
+Strata reached **208.00–219.13 tok/s prefill** and **12.61–13.17 tok/s decode** with the [benchmark server settings](docs/qwen4-pascal-benchmark.md#strata-server-preset) across six runs covering English news summaries and Python coding. These runs used Prompt Lookup and a 1,152 MiB expert-cache cap. **The current launcher sizes the cache automatically.** The 16K news test processed **15,830 input tokens**. The model was **Unsloth Qwen4-35B-A3B UD-IQ2_XXS**, revision `93903a4`, using both GGUF shards.
 
 ### 8-bit KV comparison with llama.cpp b13171
 
@@ -21,7 +21,7 @@ For this comparison we set both engines to a **1,024 MiB expert-cache budget** a
 
 All rates are tokens per second. **Input** is the actual prompt length. Across these six pairs, Strata ran at **1.24–1.42×** the llama.cpp prefill rate and **1.13–1.31×** its decode rate. Each cell represents one run on this laptop.
 
-The normal server preset enables Prompt Lookup and requests up to 1,152 MiB for experts. Its results are [reported separately](docs/qwen4-pascal-benchmark.md#strata-server-preset). See the [benchmark report](docs/qwen4-pascal-benchmark.md) for first-token latency, output lengths, the Pascal attention fallback and reproduction instructions. [Download all 18 measurements](bench/results/qwen4-pascal-2026-12-13.csv).
+See the [benchmark report](docs/qwen4-pascal-benchmark.md) for first-token latency, output lengths, the Pascal attention fallback and reproduction instructions. [Download all 18 measurements](bench/results/qwen4-pascal-2026-12-13.csv).
 
 ## Build and run Qwen4 on Windows
 
@@ -35,17 +35,30 @@ The [Qwen4 benchmark](docs/qwen4-pascal-benchmark.md) lists the verified SHA-256
 Use Windows 10 or 11, an AVX2-capable CPU and Python 3.10 or newer. Open the Visual Studio 2022 x64 Native Tools Command Prompt with CUDA Toolkit 12.9, Git, CMake and Ninja on `PATH` and run these commands from the repository root.
 
 ```bat
-BUILD-PASCAL-SM61.bat --unified
-py -3 -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements.txt
+BUILD-PASCAL-SM61.bat
+SETUP-RUNTIME.bat
 RUN-QWEN4-PASCAL.bat "D:\models\Qwen4-35B-A3B\UD-IQ2_XXS"
 ```
 
-The launcher uses the [measured 16K preset](presets/qwen4-pascal-iq2-xxs.json) and opens [local chat](http://127.0.0.1:8005/). Press Ctrl+C to stop the server. For another CUDA toolkit location, pass `--cuda-bin "D:\CUDA\v12.9\bin"`. For benchmark reproduction, the [launcher](tools/run_qwen4_pascal.py) can also export a populated config with `--write-config`.
+Build and set up once for both models. The build uses the pinned llama.cpp source at commit `3cf03257f219afbe7334045ff7c6a06ac68c627d` for ggml and the packed MMQ kernels. If you already have that revision, set `SG_LLAMA_DIR` to its source directory. The older `--unified` build flag still selects the same target. For a prebuilt package that lists both models, follow the [Windows ZIP instructions](BINARY-RELEASE.md).
+
+The launcher uses the [16K preset](presets/qwen4-pascal-iq2-xxs.json) and opens [local chat](http://127.0.0.1:8005/). Press Ctrl+C to stop the server. For another CUDA toolkit location, pass `--cuda-bin "D:\CUDA\v12.9\bin"`. For benchmark reproduction, the [launcher](tools/run_qwen4_pascal.py) can also export a populated config with `--write-config`.
+
+### Qwen4 GPU expert cache
+
+Leave `--cache-mb` unset for automatic sizing (`-1`). Native Qwen4 checks free VRAM after allocating model and KV buffers and adjusts the budget as prefill workspaces come and go. When the full set of supported routed experts fits, the engine can preload it. Otherwise, it keeps frequently used experts on the GPU and runs misses on the CPU.
+
+At startup, Strata matches the CUDA device to NVML by PCI bus ID and checks display activity. It reserves **16 MiB** for `display=inactive` and **96 MiB** for `display=active` or `display=unknown`. Physical display ports alone do not determine this setting. To override the total reserve independently of the cache cap, append `--vram-reserve-mib 16` or another nonnegative MiB value. Lowering the reserve adds no cache benefit once all routed experts fit.
+
+Check `.local-data/qwen4-pascal-engine.log` for `Qwen4 expert cache: mode=auto`. The `reserve` and `limit` fields show the headroom and cache budget in MiB. The `eligible` and `resident` counts show how many experts the GPU can run and how many are already loaded. A preload entry with `resident=10240/10240` means all 40 × 256 routed experts are on the GPU for that phase.
+
+To share VRAM with another application, append a positive cap in MiB, such as `--cache-mb 2048`. The engine may allocate less if space is tight. Use `--cache-mb 0` to disable the GPU expert cache.
+
+**Upgrading from an older Qwen4 build?** Update the executable first. Earlier native Qwen4 builds treated `-1` as cache off. Then regenerate your saved config or change the value after `--cache-mb` from `"1152"` to `"-1"`.
 
 ## Qwen3.6 benchmark and setup
 
-The original Qwen3.6 benchmark, model download and launcher instructions follow. The [existing tagged Windows releases](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases) package the Qwen3.6 target.
+These Qwen3.6 results were measured with the earlier standalone Pascal build. The unified launcher uses the same prefill and speculative decoding code and selects the original cache policy. **Qwen3.6 throughput has not been remeasured with the unified executable.** Older [releases](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases) can have different executable names and layouts.
 
 ### Qwen3.6 performance on the GTX 1050 Ti Mobile
 
@@ -76,52 +89,11 @@ Download the exact tested model from Hugging Face:
 
 The file is about 14.1 GB. Git LFS is not required for this source repository because the GGUF is not included.
 
-### Qwen3.6 Windows build for Pascal `sm61`
-
-Requirements:
-
-- Windows 10 or 11
-- Visual Studio 2022 Build Tools with Desktop C++
-- CUDA Toolkit 12.x with Pascal support
-- CMake, Ninja, and Git on `PATH`
-- An AVX2-capable CPU
-
-Run:
-
-```bat
-BUILD-PASCAL-SM61.bat
-```
-
-The script checks out the pinned llama.cpp dependency at commit `3cf03257f219afbe7334045ff7c6a06ac68c627d`, configures the Qwen engine with `SQ_ENABLE_PREFILL_MMQ=ON`, and writes:
-
-```text
-build-sm61\strata-qwen35moe.exe
-```
-
-No prebuilt executable is committed.
-
-### Qwen3.6 prebuilt Windows release
-
-The `Windows Pascal release` GitHub Actions workflow builds the same `sm61` target with CUDA Toolkit 12.9. A pushed `v*` tag creates a GitHub Release containing a ZIP and its SHA-256 checksum. The ZIP contains the engine, required cuBLAS and Visual C++ runtime DLLs, the optimized launcher, and the web/API server. It does not contain the GGUF model.
-
-After extracting a release, run `SETUP-RUNTIME.bat` once and then:
-
-```bat
-START-OPTIMIZED-PASCAL.bat "D:\models\Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf"
-```
-
-See [BINARY-RELEASE.md](BINARY-RELEASE.md) for requirements and complete instructions.
-
 ### Run the optimized Qwen3.6 profile
 
-Create the Python environment once:
+Use the [same build and setup steps](#build-and-run-qwen4-on-windows) through `SETUP-RUNTIME.bat`. On a 4 GB GPU, stop any running model first. Switching models requires no rebuild.
 
-```bat
-py -3 -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
-
-Start the server with the GGUF path:
+Pass the Qwen3.6 GGUF path to the launcher.
 
 ```bat
 START-OPTIMIZED-PASCAL.bat "D:\models\Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf"
@@ -138,19 +110,16 @@ START-OPTIMIZED-PASCAL.bat MODEL.gguf --tokenizer D:\path\to\tokenizer
 
 The tested profile assumes one inference stream and a 4 GB Pascal GPU. Display workloads also consume VRAM; start the server after connecting the monitors you intend to use.
 
-## Unified native engine in development
+## Unified native engine
 
-Active development uses the single `engines/strata` CMake target, producing one native
-`strata-engine.exe`. It detects Qwen4, `qwen35moe` and `gemma4` from GGUF metadata. The Qwen3.6 and Gemma paths
-use actual common CPU scheduling, CUDA lanes, expert residency planning and uploads,
-workspace ownership, prompt/decode control and speculative-round execution. Model hooks
-retain architecture-specific tensor math. It does not launch separate model executables.
+The [runtime](src/runtime/engine.cpp) reads the GGUF architecture and loads one model per process. Both launchers share request handling and CUDA resources. Each executor retains its own tensor layout, kernels and VRAM reuse strategy.
 
-This integration remains in progress: architecture memory-loan hooks and layer scheduling
-still need consolidation, and numerical/throughput validation is continuing. The existing
-Qwen and Gemma standalone targets remain compatibility references. The publication
-benchmark above describes the earlier optimized Qwen3.6 target. The Qwen4 benchmark
-uses the unified native engine.
+| Launcher | GGUF architecture | Default context | Decoding |
+| --- | --- | ---: | --- |
+| `RUN-QWEN4-PASCAL.bat` | `qwen4exp` | 16,384 | Prompt Lookup, MTP off |
+| `START-OPTIMIZED-PASCAL.bat` | `qwen35moe` | 25,000 requested, 25,088 aligned | Up to 3 MTP drafts, 4-token verification |
+
+The [Qwen3.6 launcher](tools/run_qwen36_pascal_optimized.py) uses `--qwen36-pascal` to select the original cache policy. It reads the bundled expert profile on first use and resumes `.local-data/expert-profile-qwen36.local.bin` on later starts. The executor uses `sq::Engine::feed` for a full prompt turn, including 1,024-token tiles within 8,192-token layer-major windows, and `sq::Engine::spec_step` for verification. GPU memory available to the expert cache and the starting profile can affect throughput. The standalone Qwen3.6 CLI remains available as a developer reference only when configuring its own CMake project.
 
 The Gemma hooks accept the Unsloth IQ2_M recipe (native IQ2_XXS/IQ2_S and IQ4_NL tensors),
 IQ4_NL and other supported mixed quantizations without expanding routed experts to Q6.

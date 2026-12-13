@@ -50,6 +50,10 @@ struct Options {
     bool adaptive_draft = true;
     bool decode_profile = false;
     bool cuda_stage_profile = false;
+    bool qwen36_pascal = false;
+    bool no_adapt = false;
+    std::string profile_save, dump_logits;
+    bool reserve_explicit = false; // native Qwen4 otherwise chooses by display state
 };
 struct Sampling {
     float temperature = 0, top_p = 1, min_p = 0;
@@ -80,6 +84,8 @@ class ModelExecutor {
 public:
     virtual ~ModelExecutor() = default;
     virtual int vocabulary() const = 0;
+    // Some executors clamp to the training limit and align their KV capacity.
+    virtual int effective_context(int requested) const { return requested; }
     // Maximum logical feed, not the size of a physical activation workspace.
     // An executor that internally tiles a full turn can accept the context;
     // the request scheduler still preserves GGUF-derived turn boundaries.

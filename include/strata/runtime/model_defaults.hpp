@@ -19,7 +19,6 @@ inline void model_defaults(const std::string& architecture, int window) {
         default_environment("STRATA_CPU_ISA", "avx2");
         default_environment("STRATA_EXPERT_CACHE_FILE", "");
         default_environment("STRATA_EXPERT_CONVERSION_FAST", "1");
-        default_environment("CUDA_MODULE_LOADING", "EAGER");
         default_environment("STRATA_SYNC_MOE", "0");
         default_environment("STRATA_CACHE_INIT_RESERVE_MIB", "0");
         default_environment("STRATA_CACHE_BUDGET_EXTRA_MIB", "256");

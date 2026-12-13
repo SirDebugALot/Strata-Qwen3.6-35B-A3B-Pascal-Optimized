@@ -14,6 +14,11 @@ static double millis(Clock::time_point a, Clock::time_point b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
 }
 Engine::Engine(const Options& options) : options_(options), architecture_(model_architecture(options.model)) {
+    if ((options_.qwen36_pascal || options_.no_adapt || !options_.profile_save.empty() ||
+         !options_.dump_logits.empty()) && architecture_ != "qwen35moe")
+        throw std::invalid_argument("--qwen36-pascal, --profile-save, --no-adapt and --dump-logits require a qwen35moe GGUF");
+    if (options_.qwen36_pascal && !options_.optimized)
+        throw std::invalid_argument("--qwen36-pascal conflicts with --no-model-presets");
     if (options_.cuda_stage_profile) {
         if (architecture_ != "gemma4")
             throw std::invalid_argument("CUDA stage annotations are currently implemented for gemma4 only");
@@ -31,7 +36,9 @@ Engine::Engine(const Options& options) : options_(options), architecture_(model_
     // would otherwise split that tile at special-token positions.
     const bool qwen4 = architecture_ == "qwen4exp";
     const char* assistant_only = std::getenv("STRATA_QWEN4_CHECKPOINT_ASSISTANT_ONLY");
-    if (!qwen4 || options_.qwen4_backend != "llama.cpp") {
+    // Qwen3.6 Pascal has no checkpoint slots. Let sq::Engine::feed tile the
+    // full turn internally so the assistant header doesn't restart prefill.
+    if (!options_.qwen36_pascal && (!qwen4 || options_.qwen4_backend != "llama.cpp")) {
         const bool assistant = qwen4 && assistant_only && std::string(assistant_only) == "1";
         const char* merge = std::getenv("STRATA_QWEN4_CHECKPOINT_AFTER_HEADER");
         prompt_markers_ = model_prompt_markers(options.model, assistant ? &assistant_prompt_role_ : nullptr,
@@ -74,6 +81,7 @@ Engine::Engine(const Options& options) : options_(options), architecture_(model_
         else if (architecture_ == "qwen4exp") model_ = make_qwen4(options_, *runtime_);
         else model_ = make_gemma(options_, *runtime_);
     }
+    options_.context = model_->effective_context(options_.context);
 }
 Result Engine::generate(const std::vector<int32_t>& prompt, int max_new, const Sampling& sampling,
                         const std::vector<int32_t>& stops, const std::atomic<bool>& cancel,

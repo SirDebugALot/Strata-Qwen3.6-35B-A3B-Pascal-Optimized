@@ -1,5 +1,6 @@
 #include "strata/runtime/cuda_resources.hpp"
 #include "strata/runtime/engine.hpp"
+#include "qwen36_options.hpp"
 #include "../../engines/qwen35moe/src/engine.hpp"
 #include <stdexcept>
 
@@ -13,27 +14,20 @@ static sq::SamplingParams parameters(const Sampling& s) {
 }
 class QwenModel final : public ModelExecutor {
     sq::Engine model_;
-    std::string profile_;
+    std::string profile_, dump_logits_;
 public:
-    explicit QwenModel(const Options& o, RuntimeContext& runtime) : profile_(o.profile) {
+    explicit QwenModel(const Options& o, RuntimeContext& runtime)
+        : profile_(qwen36_profile_output(o)), dump_logits_(o.dump_logits) {
         if (o.kv_grow || o.kv_q8 || o.swa_loan || o.probabilistic)
             throw std::invalid_argument("these Gemma memory/draft options are not yet implemented by the Qwen model adapter");
-        sq::EngineOptions p;
+        auto p = qwen36_options(o);
         p.resources = dynamic_cast<CudaResources*>(&runtime);
         if (!p.resources) throw std::invalid_argument("Qwen tensor execution needs the common CUDA context");
-        p.model_path = o.model; p.ctx = o.context; p.cpu_threads = o.threads;
-        p.prefill_chunk = o.prompt_batch; p.vram_reserve_mb = o.reserve_mib; p.cache_mb = o.cache_mib;
-        p.profile_path = o.profile; p.use_graph = o.graphs; p.mtp_draft = std::max(0, o.window - 1);
-        if (o.optimized) {
-            p.ckpt_slots = 0; p.adapt_every = 4; p.adapt_swaps = 16; p.profile_weight = 0.25;
-            p.adapt_decay = 0.7; p.adapt_half_life = 128;
-            p.adapt_min_gain = p.adapt_min_score = p.adapt_score_ratio = 2;
-            p.adapt_inclusive = true; p.prefill_cache_observe = false; p.draft_p = 0.9f;
-        }
         std::string error;
         if (!model_.init(p, error)) throw std::runtime_error(error);
     }
     int vocabulary() const override { return model_.cfg().n_vocab; }
+    int effective_context(int) const override { return model_.ctx(); }
     // feed() already tiles physical activations and layer-major windows. Passing
     // a whole logical turn keeps cache/head/rollback loans active throughout it.
     int prompt_tile() const override { return model_.ctx(); }
@@ -41,7 +35,16 @@ public:
     int reuse_prefix(const std::vector<int32_t>& prompt) override { return model_.reuse_prefix(prompt); }
     void begin_prompt(int) override {}
     void feed(const int32_t* t, int n, bool) override { model_.feed(t, n); }
-    void begin_decode(const Sampling& s) override { model_.begin_request(parameters(s)); }
+    void begin_decode(const Sampling& s) override {
+        if (!dump_logits_.empty()) {
+            const auto logits = model_.logits_host();
+            std::ofstream file(dump_logits_, std::ios::binary);
+            file.write(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float));
+            file.close();
+            if (!file) throw std::runtime_error("cannot write Qwen3.6 logits to " + dump_logits_);
+        }
+        model_.begin_request(parameters(s));
+    }
     int32_t sample(const Sampling& s, std::mt19937_64& r) override { return model_.sample(parameters(s), r); }
     std::vector<int32_t> step(int32_t t, const Sampling& s, std::mt19937_64& r,
                             const std::vector<int32_t>& stops, int remaining) override {

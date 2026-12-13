@@ -28,17 +28,12 @@ add_library(strata_runtime STATIC
 target_include_directories(strata_runtime PUBLIC "${STRATA_ROOT}/include")
 target_include_directories(strata_runtime PRIVATE "${STRATA_ROOT}/engines/qwen35moe/src")
 
+# Only enable this diagnostic adapter when explicitly configured. Never
+# inject headers discovered in a neighboring benchmark directory.
 # The Qwen4 llama.cpp executor calls the same C API used by llama-server, so
 # its Qwen4 graph, CUDA MMQ kernels and MoE cache stay upstream-owned. This is
 # a runtime-loaded backend to avoid compiling a second ggml copy into Strata.
 set(STRATA_LLAMA_CPP_SOURCE_DIR "" CACHE PATH "llama.cpp b13045 source tree (headers for the Qwen4 C API adapter)")
-if(NOT STRATA_LLAMA_CPP_SOURCE_DIR)
-  get_filename_component(_strata_workspace_root "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
-  set(_strata_llama_candidate "${_strata_workspace_root}/release-check/llama.cpp-b13045/source")
-  if(EXISTS "${_strata_llama_candidate}/include/llama.h")
-    set(STRATA_LLAMA_CPP_SOURCE_DIR "${_strata_llama_candidate}" CACHE PATH "llama.cpp b13045 source tree" FORCE)
-  endif()
-endif()
 if(STRATA_LLAMA_CPP_SOURCE_DIR AND EXISTS "${STRATA_LLAMA_CPP_SOURCE_DIR}/include/llama.h" AND EXISTS "${STRATA_LLAMA_CPP_SOURCE_DIR}/ggml/include/ggml-backend.h")
   target_sources(strata_runtime PRIVATE "${STRATA_ROOT}/src/runtime/qwen4_llama_model.cpp")
   target_include_directories(strata_runtime BEFORE PRIVATE
@@ -49,9 +44,16 @@ if(STRATA_LLAMA_CPP_SOURCE_DIR AND EXISTS "${STRATA_LLAMA_CPP_SOURCE_DIR}/includ
 else()
   message(STATUS "Strata Qwen4: llama.cpp C API executor unavailable; set STRATA_LLAMA_CPP_SOURCE_DIR to b13045 source")
 endif()
-target_link_libraries(strata_runtime PRIVATE sq_core sq_cpu sg_core strata_engine strata_prefill CUDA::cublas)
+target_link_libraries(strata_runtime PRIVATE sq_core sq_cpu sg_core strata_engine strata_prefill CUDA::cublas ${CMAKE_DL_LIBS})
 add_executable(strata-engine "${STRATA_ROOT}/src/runtime/main.cpp")
 target_link_libraries(strata-engine PRIVATE strata_runtime CUDA::cudart_static)
+# The build root contains only the inference executable. All diagnostics are opt-in.
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests")
+add_executable(test_unified_runtime EXCLUDE_FROM_ALL
+  "${STRATA_ROOT}/src/runtime/test_runtime.cpp"
+  "${STRATA_ROOT}/src/runtime/engine.cpp"
+  "${STRATA_ROOT}/src/runtime/draft_policy.cpp")
+target_include_directories(test_unified_runtime PRIVATE "${STRATA_ROOT}/include")
 add_executable(test_model_metadata EXCLUDE_FROM_ALL "${STRATA_ROOT}/src/runtime/test_model_metadata.cpp")
 target_link_libraries(test_model_metadata PRIVATE strata_runtime CUDA::cudart_static)
 add_executable(test_qwen4_ple EXCLUDE_FROM_ALL "${STRATA_ROOT}/src/runtime/test_qwen4_ple.cpp")
@@ -66,6 +68,7 @@ add_executable(test_qwen4_unified_gpu_expert EXCLUDE_FROM_ALL "${STRATA_ROOT}/sr
 target_include_directories(test_qwen4_unified_gpu_expert BEFORE PRIVATE "${STRATA_ROOT}/engines/gemma4/include" "${STRATA_ROOT}/include")
 target_link_libraries(test_qwen4_unified_gpu_expert PRIVATE sg_native CUDA::cudart_static)
 enable_testing()
+add_test(NAME test_unified_runtime COMMAND test_unified_runtime)
 add_test(NAME test_model_metadata COMMAND test_model_metadata "${CMAKE_CURRENT_BINARY_DIR}/model_metadata_fixture")
 add_executable(test_cuda_resources EXCLUDE_FROM_ALL "${STRATA_ROOT}/src/runtime/test_cuda_resources.cpp")
 target_link_libraries(test_cuda_resources PRIVATE strata_cuda_resources)

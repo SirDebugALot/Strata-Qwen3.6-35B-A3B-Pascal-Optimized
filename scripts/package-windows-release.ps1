@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$Version,
-    [string]$BuildDir = "build-sm61",
+    [string]$BuildDir = "build-sm61-unified",
     [string]$OutputDir = "dist",
     [string]$CudaBin = "",
     [string]$VcRedistDir = ""
@@ -12,9 +12,8 @@ $root = Split-Path -Parent $PSScriptRoot
 $build = if ([IO.Path]::IsPathRooted($BuildDir)) { $BuildDir } else { Join-Path $root $BuildDir }
 $output = if ([IO.Path]::IsPathRooted($OutputDir)) { $OutputDir } else { Join-Path $root $OutputDir }
 $safeVersion = $Version -replace '[^A-Za-z0-9._-]', '-'
-$packageName = "Strata-Qwen3.6-35B-A3B-Pascal-Optimized-$safeVersion-windows-sm61"
-$stage = Join-Path $output $packageName
-$engine = Join-Path $build "strata-qwen35moe.exe"
+$packageName = "Strata-Qwen-Pascal-$safeVersion-windows-x64-sm61"
+$engine = Join-Path $build "strata-engine.exe"
 
 if (-not (Test-Path -LiteralPath $engine -PathType Leaf)) {
     throw "Engine not found: $engine"
@@ -26,94 +25,99 @@ if (-not $CudaBin) {
     $CudaBin = Join-Path $env:CUDA_PATH "bin"
 }
 
-New-Item -ItemType Directory -Force -Path $output | Out-Null
-if (Test-Path -LiteralPath $stage) {
-    Remove-Item -LiteralPath $stage -Recurse -Force
-}
-$releaseBin = Join-Path $stage "build-sm61"
-New-Item -ItemType Directory -Force -Path $releaseBin | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $stage "tools") | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $stage "data") | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $stage "licenses") | Out-Null
-
-Copy-Item -LiteralPath $engine -Destination $releaseBin
+# The launchers always resolve the same path, even for a custom input build.
+$bin = "build-sm61-unified"
+$files = [ordered]@{ "$bin/strata-engine.exe" = $engine }
 foreach ($dll in @("cublas64_12.dll", "cublasLt64_12.dll")) {
-    $source = Join-Path $CudaBin $dll
-    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-        throw "Required CUDA runtime DLL not found: $source"
-    }
-    Copy-Item -LiteralPath $source -Destination $releaseBin
+    $files["$bin/$dll"] = Join-Path $CudaBin $dll
 }
 
-$vcDlls = @("msvcp140.dll", "msvcp140_atomic_wait.dll", "vcruntime140.dll", "vcruntime140_1.dll")
-$vsRoots = @(
-    (Join-Path $env:ProgramFiles "Microsoft Visual Studio"),
-    (Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio")
-) | Where-Object { Test-Path -LiteralPath $_ }
-foreach ($dll in $vcDlls) {
-    $candidate = $null
-    if ($VcRedistDir) {
-        $explicit = Join-Path $VcRedistDir $dll
-        if (Test-Path -LiteralPath $explicit -PathType Leaf) {
-            $candidate = Get-Item -LiteralPath $explicit
-        }
-    } else {
-        foreach ($vsRoot in $vsRoots) {
-            $candidate = Get-ChildItem -LiteralPath $vsRoot -Filter $dll -File -Recurse -ErrorAction SilentlyContinue |
-                Where-Object { $_.FullName -match 'VC\\Redist\\MSVC.*\\x64\\Microsoft\.VC14.*\.CRT' } |
-                Sort-Object FullName -Descending |
-                Select-Object -First 1
-            if ($candidate) { break }
-        }
+# The standard unified binary uses the static MSVC runtime (/MT).
+if ($VcRedistDir) {
+    foreach ($dll in @("msvcp140.dll", "msvcp140_atomic_wait.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
+        $files["$bin/$dll"] = Join-Path $VcRedistDir $dll
     }
-    if (-not $candidate) {
-        throw "Required Visual C++ runtime DLL not found: $dll"
-    }
-    Copy-Item -LiteralPath $candidate.FullName -Destination $releaseBin
 }
 
+# Allowlist runtime files. Never copy an entire checkout, build tree or user profile.
+$commit = git -C $root rev-parse HEAD
+if ($LASTEXITCODE -ne 0) { throw "Cannot identify the source commit" }
+$changes = git -C $root status --porcelain --untracked-files=normal
+if ($LASTEXITCODE -ne 0) { throw "Cannot check the source working tree" }
+$web = git -C $root ls-files -- serve/web
+if ($LASTEXITCODE -ne 0 -or $web -notcontains "serve/web/index.html") { throw "Missing web UI" }
 foreach ($file in @(
     "START-OPTIMIZED-PASCAL.bat",
+    "RUN-QWEN4-PASCAL.bat",
     "SETUP-RUNTIME.bat",
     "requirements-runtime.txt",
-    "README.md",
     "BINARY-RELEASE.md",
     "SOURCE-PROVENANCE.md",
-    "LICENSE"
-)) {
-    Copy-Item -LiteralPath (Join-Path $root $file) -Destination $stage
+    "LICENSE",
+    "data/expert-profile-qwen36.bin",
+    "presets/qwen4-pascal-iq2-xxs.json",
+    "bench/results/qwen4-pascal-2026-12-13.csv",
+    "tools/bench_qwen4_pascal.py",
+    "tools/bench_qwen4_kv.py",
+    "tools/run_qwen36_pascal_optimized.py",
+    "tools/run_qwen4_pascal.py",
+    "tools/gguf_reader.py",
+    "tools/strata_tokenizer.py",
+    "serve/__init__.py",
+    "serve/chat_template.jinja",
+    "serve/frontend.py",
+    "serve/mcp.py",
+    "serve/server.py",
+    "serve/telemetry.py",
+    "serve/winjob.py",
+    "licenses/NVIDIA-CUDA-LICENSE.txt",
+    "licenses/PolyStrata-LICENSE.txt",
+    "licenses/THIRD-PARTY-NOTICES.md"
+) + $web) {
+    $files[$file] = Join-Path $root $file
 }
-Copy-Item -LiteralPath (Join-Path $root "tools\run_qwen36_pascal_optimized.py") -Destination (Join-Path $stage "tools")
-Copy-Item -LiteralPath (Join-Path $root "tools\strata_tokenizer.py") -Destination (Join-Path $stage "tools")
-$releaseServe = Join-Path $stage "serve"
-New-Item -ItemType Directory -Force -Path $releaseServe | Out-Null
-foreach ($file in @("__init__.py", "frontend.py", "mcp.py", "server.py", "telemetry.py", "winjob.py")) {
-    Copy-Item -LiteralPath (Join-Path $root "serve\$file") -Destination $releaseServe
-}
-Copy-Item -LiteralPath (Join-Path $root "serve\web") -Destination $releaseServe -Recurse
-Copy-Item -LiteralPath (Join-Path $root "licenses\NVIDIA-CUDA-LICENSE.txt") -Destination (Join-Path $stage "licenses")
-Copy-Item -LiteralPath (Join-Path $root "licenses\THIRD-PARTY-NOTICES.md") -Destination (Join-Path $stage "licenses")
-
-$profile = Join-Path $root "data\expert-profile-qwen36.bin"
-if (Test-Path -LiteralPath $profile -PathType Leaf) {
-    Copy-Item -LiteralPath $profile -Destination (Join-Path $stage "data")
+$files["README.md"] = $files["BINARY-RELEASE.md"]
+$files["licenses/ggml-LICENSE.txt"] = Join-Path $root "third_party/ggml/LICENSE"
+foreach ($source in $files.Values) {
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing release file: $source" }
 }
 
 $buildInfo = [ordered]@{
     version = $Version
-    git_commit = (git -C $root rev-parse HEAD).Trim()
+    git_commit = $commit
+    working_tree_modified = [bool]$changes
     target = "windows-x64-cuda12.9-sm61"
     cuda_toolkit = "12.9"
+    engine_sha256 = (Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash.ToLowerInvariant()
     model_included = $false
-    tested_model = "Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf"
+    presets = @("unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_XXS", "unsloth/Qwen3.6-35B-A3B-MTP-GGUF:UD-IQ3_XXS")
 }
-$buildInfo | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $stage "BUILD-INFO.json") -Encoding utf8
+$report = "docs/qwen4-pascal-benchmark.md"
+$sourceURL = "https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/blob/$commit"
+$text = [IO.File]::ReadAllText((Join-Path $root $report))
+$text = $text -replace '\]\(\.\./(src/|include/|README\.md)', ("]($sourceURL/" + '$1')
 
+# Stream straight into a single top-level ZIP folder. No stale staging files
+# or deeply nested temporary paths, even with Windows PowerShell 5.1.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+New-Item -ItemType Directory -Force -Path $output | Out-Null
 $zip = Join-Path $output "$packageName.zip"
-if (Test-Path -LiteralPath $zip) {
-    Remove-Item -LiteralPath $zip -Force
+$temp = Join-Path $output ([IO.Path]::GetRandomFileName())
+$archive = [IO.Compression.ZipFile]::Open($temp, 'Create')
+try {
+    foreach ($file in $files.Keys) {
+        $source = (Get-Item -LiteralPath $files[$file]).FullName
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $source, "$packageName/$file") | Out-Null
+    }
+    $generated = @{ "BUILD-INFO.json" = ($buildInfo | ConvertTo-Json); $report = $text }
+    foreach ($file in $generated.Keys) {
+        $writer = [IO.StreamWriter]::new($archive.CreateEntry("$packageName/$file").Open())
+        try { $writer.WriteLine($generated[$file]) } finally { $writer.Dispose() }
+    }
+} finally {
+    $archive.Dispose()
 }
-Compress-Archive -LiteralPath $stage -DestinationPath $zip -CompressionLevel Optimal
+Move-Item -LiteralPath $temp -Destination $zip -Force
 $digest = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 $hashFile = "$zip.sha256"
 "$digest  $([IO.Path]::GetFileName($zip))" | Set-Content -LiteralPath $hashFile -Encoding ascii

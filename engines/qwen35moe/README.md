@@ -1,12 +1,15 @@
 # engines/qwen35moe
 
-The engine for Qwen3.5/3.6 MoE GGUFs (`general.architecture = qwen35moe`), built for Qwen3.6-35B-A3B. Users get it
-through `setup_qwen36.py` (see [docs/QWEN36.md](../../docs/QWEN36.md)); this page is for working on it.
+This directory provides `sq_core` and `sq_cpu` for the shared `strata-engine` executable. The [Pascal build](../../README.md#build-and-run-qwen4-on-windows) and [general Qwen3.6 setup](../../docs/QWEN36.md) both build `engines/strata`. The unified engine dispatches `qwen35moe` GGUFs to [QwenModel](../../src/runtime/qwen_model.cpp).
 
-It is a CMake project of its own, so upstream's engine (`src/`, `include/`, the root `CMakeLists.txt`) is untouched
-and merges from upstream do not meet it.
+```sh
+strata-engine --model model.gguf --qwen36-pascal --serve --expert-profile seed.bin --profile-save local.bin
+strata-engine --model model.gguf --qwen36-pascal --tokens 1,2,3 --max-new 64
+```
 
-## Build
+Use the [Python launcher](../../tools/run_qwen36_pascal_optimized.py) for the complete Pascal preset. The standalone target below exists for development and historical tests. The `parity.py` and `make_profile.py` tools use the unified build.
+
+## Standalone research build
 
 ```sh
 cmake -G Ninja -S engines/qwen35moe -B build-qwen35moe -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
@@ -30,7 +33,7 @@ it (`STRATA_CPU_ISA=avx2` forces AVX2).
 | `src/main.cpp` | the command line and `--serve` (upstream's engine protocol) |
 | `tools/` | `llama_ref.py` + `parity.py` (greedy parity with llama.cpp), `ref_forward.py` (numpy float reference), `make_profile.py` (the routing profile) |
 
-## The command line
+## Standalone command line
 
 ```sh
 strata-qwen35moe -m model.gguf --serve [--max-context N] [--threads N] [--expert-profile F] [--profile-save F]

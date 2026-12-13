@@ -2,7 +2,7 @@
 
 December 13, 2026 · GTX 1050 Ti Mobile · Unsloth UD-IQ2_XXS · [18 measurements (CSV)](../bench/results/qwen4-pascal-2026-12-13.csv)
 
-We compared [native Strata ac7bedf](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/commit/ac7bedf57cd9e42e57971958768efe05a9b88783) and [llama.cpp b13171](https://github.com/ggml-org/llama.cpp/releases/tag/b13171) with 8-bit KV storage, identical input IDs and matching expert-cache budgets. We also measured the Strata server defaults separately. Each row is one fresh process per configuration, with the CUDA disk cache primed and no prompt reuse. Small differences can reflect run-to-run variation.
+We compared [native Strata ac7bedf](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/commit/ac7bedf57cd9e42e57971958768efe05a9b88783) and [llama.cpp b13171](https://github.com/ggml-org/llama.cpp/releases/tag/b13171) with 8-bit KV storage, identical input IDs and matching expert-cache budgets. We also measured the Strata server settings in use at the time. Each row is one fresh process per configuration, with the CUDA disk cache primed and no prompt reuse. Small differences can reflect run-to-run variation.
 
 ## Matched runs
 
@@ -29,7 +29,7 @@ The news summaries ended naturally. Every Python answer reached the 512-token li
 
 ## Strata server preset
 
-The [server preset](../presets/qwen4-pascal-iq2-xxs.json) uses INT8 KV, requests up to 1,152 MiB of GPU expert storage and enables cost-aware Prompt Lookup. MTP is off. Only the context capacity changed for the 4K and 8K tests. The resident column is the expert payload reported at shutdown. The engine can shrink the cache when other buffers need VRAM.
+These runs used INT8 KV, a 1,152 MiB GPU expert-cache cap (`--cache-mb 1152`), cost-aware Prompt Lookup and MTP off. Only the context capacity changed for the 4K and 8K tests. The resident column is the expert payload reported at shutdown. The engine can shrink the cache when other buffers need VRAM. The [current server preset](../presets/qwen4-pascal-iq2-xxs.json) defaults to automatic sizing (`--cache-mb -1`), which was introduced after these measurements.
 
 | Context | Task | Input | Output | Prefill (tok/s) | Decode (tok/s) | First token (s) | Resident experts (MiB) |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -79,8 +79,8 @@ The [fixtures](../tools/bench_qwen4_pascal.py) use a fictional English news arti
 
 ## Reproduce on Windows
 
-1. Build with `BUILD-PASCAL-SM61.bat --unified` and install the Python dependencies using the [README](../README.md#build-and-run-qwen4-on-windows).
-2. Export a local config with `RUN-QWEN4-PASCAL.bat "path/to/UD-IQ2_XXS" --write-config benchmark-local.json`.
+1. Build with `BUILD-PASCAL-SM61.bat` and install the Python dependencies using the [README](../README.md#build-and-run-qwen4-on-windows).
+2. Reproduce the original server cap with `RUN-QWEN4-PASCAL.bat "path/to/UD-IQ2_XXS" --cache-mb 1152 --write-config benchmark-local.json`. The matrix script sets the matched runs to 1,024 MiB and disables speculative decoding.
 3. Extract the b13171 Windows CUDA 12.4 binary and runtime archives into one directory. Use a writable CUDA disk cache on a drive with free space. The measurements reused the cache from the earlier b13171 diagnostics.
 4. Run the [matrix script](../tools/bench_qwen4_kv.py) from the repository root. Use a new output directory when changing executable, model or settings. Completed rows in an existing directory are reused to resume interrupted runs.
 

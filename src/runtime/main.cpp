@@ -1,4 +1,5 @@
 #include "strata/runtime/engine.hpp"
+#include "strata/runtime/qwen4_cache_plan.hpp"
 #include "strata/runtime/model_defaults.hpp"
 #include <cuda_runtime_api.h>
 #include <condition_variable>
@@ -145,11 +146,16 @@ int main(int argc, char** argv) {
                 return argv[i];
             };
             if (flag == "--help") {
-                std::puts("Strata unified native engine (integration build)\n"
+                std::puts("Strata unified native engine\n"
                           "Detects qwen35moe, qwen4exp or gemma4 from GGUF metadata; no subprocess model engines.\n"
                           "--model FILE --max-context N --threads N --prompt-batch N --window N\n"
-                          "--qwen4-backend native|llama.cpp: choose the Qwen4 executor (llama.cpp uses the upstream graph)\n"
+                          "--qwen4-backend native (default) or llama.cpp (requires an explicitly built diagnostic adapter)\n"
                           "--draft-model FILE --expert-profile FILE --vram-reserve-mib N --cache-mb N\n"
+                          "Native Qwen --cache-mb: -1 auto (default), 0 off, positive MiB cap\n"
+                          "Qwen4 --vram-reserve-mib: total headroom (default 16 MiB if display inactive, 96 otherwise)\n"
+                          "--qwen36-pascal: use the published Qwen3.6 Pascal cache policy\n"
+                          "--profile-save FILE: resume and save Qwen3.6 routing counts separately from the seed\n"
+                          "--no-adapt --dump-logits FILE: Qwen3.6 cache training and first-token diagnostics\n"
                           "--stage-mib N --stage-ahead N --kv-grow --global-kv-q8 (Qwen4 QSA KV: INT8, opt-in) --swa-phase-loan\n"
                           "--mtp-probabilistic --no-graphs --tokens IDS --tokens-file FILE --max-new N --serve --eos-ids IDS\n"
                           "--temperature F --top-p F --top-k N --min-p F --seed N\n"
@@ -171,8 +177,15 @@ int main(int argc, char** argv) {
             else if (flag == "--window") options.window = std::stoi(value());
             else if (flag == "--draft-model") options.draft_model = value();
             else if (flag == "--expert-profile") options.profile = value();
-            else if (flag == "--vram-reserve-mib" || flag == "--vram-reserve") options.reserve_mib = std::stoi(value());
-            else if (flag == "--cache-mb") options.cache_mib = std::stoi(value());
+            else if (flag == "--profile-save") options.profile_save = value();
+            else if (flag == "--qwen36-pascal") options.qwen36_pascal = true;
+            else if (flag == "--no-adapt") options.no_adapt = true;
+            else if (flag == "--dump-logits") options.dump_logits = value();
+            else if (flag == "--vram-reserve-mib" || flag == "--vram-reserve") {
+                options.reserve_mib = parse_reserve_mib(value());
+                options.reserve_explicit = true;
+            }
+            else if (flag == "--cache-mb") options.cache_mib = parse_cache_mib(value());
             else if (flag == "--stage-mib") options.stage_mib = std::stoi(value());
             else if (flag == "--stage-ahead") options.stage_ahead = std::stoi(value());
             else if (flag == "--kv-grow") options.kv_grow = true;
@@ -202,6 +215,8 @@ int main(int argc, char** argv) {
             else throw std::invalid_argument("unknown option: " + flag);
         }
         if (options.model.empty()) throw std::invalid_argument("--model is required");
+        if (!options.dump_logits.empty() && (resident || lifecycle || inspect || !probe_mode.empty() || prompt.empty()))
+            throw std::invalid_argument("--dump-logits needs a single prompt and no other diagnostic mode");
         if (!probe_mode.empty() || !probe_tokens.empty() || !probe_output.empty()) {
             if ((probe_mode != "scalar" && probe_mode != "window" && probe_mode != "rollback") || probe_tokens.empty() || probe_output.empty() ||
                 prompt.empty() || resident || lifecycle || inspect || options.cache_mib < 0)

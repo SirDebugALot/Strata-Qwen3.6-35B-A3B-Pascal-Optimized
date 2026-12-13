@@ -1,6 +1,7 @@
 #include "strata/runtime/engine.hpp"
 #include "strata/runtime/qwen4_geometry.hpp"
 #include "strata/runtime/prompt_plan.hpp"
+#include "qwen36_options.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include <fstream>
 #include <iostream>
@@ -139,6 +140,31 @@ int main(int argc, char** argv) {
         const auto q36 = strata::runtime::inspect_model_metadata(q36_path);
         if (q36.architecture != "qwen35moe" || strata::runtime::model_family(q36.architecture) != "qwen36")
             throw std::runtime_error("Qwen3.6 architecture dispatch changed");
-        std::cout << "PASS: Qwen4 trunk/MTP geometry, Qwen3.6 family detection, exact token IDs and prompt markers\n";
+        // Check the real launcher's adapter without instantiating a GPU or an
+        // sq::Engine. Existing fixture paths stand in for readable profiles.
+        using namespace strata::runtime;
+        Options o;
+        o.model = q36_path; o.qwen36_pascal = true; o.profile = q36_path;
+        o.prompt_batch = 4096; o.threads = 6; o.reserve_mib = 32; o.graphs = false;
+        const auto p = qwen36_options(o);
+        if (p.model_path != q36_path || p.ctx != 25000 || p.prefill_chunk != 4096 || p.cpu_threads != 6 ||
+            p.vram_reserve_mb != 32 || p.cache_mb != -1 || p.use_graph || p.ckpt_slots || p.mtp_draft != 3 ||
+            p.draft_p != 0.9f || p.adapt_every != 4 || p.adapt_swaps != 16 || p.profile_weight != 0.25 ||
+            p.adapt_decay != 0.85 || p.adapt_half_life || p.adapt_min_gain != 1 || p.adapt_min_score != 0 ||
+            p.adapt_score_ratio != 1 || p.adapt_inclusive || !p.prefill_cache_observe ||
+            p.profile_path != q36_path || !qwen36_profile_output(o).empty())
+            throw std::runtime_error("Qwen3.6 Pascal preset or seed protection changed");
+        o.profile_save = base + ".missing";
+        if (qwen36_options(o).profile_path != q36_path || qwen36_profile_output(o) != o.profile_save)
+            throw std::runtime_error("Qwen3.6 must read the seed and save locally on first launch");
+        o.profile_save = q4_path;
+        if (qwen36_options(o).profile_path != o.profile_save || qwen36_profile_output(o) != o.profile_save)
+            throw std::runtime_error("Qwen3.6 must resume the saved profile");
+        o.no_adapt = true;
+        if (qwen36_options(o).adapt_every != 0) throw std::runtime_error("profile training must disable adaptation");
+        o = Options{};
+        if (qwen36_options(o).adapt_half_life != 128)
+            throw std::runtime_error("existing unified cache policy changed");
+        std::cout << "PASS: Qwen4 trunk/MTP geometry, Qwen3.6 dispatch and Pascal policy, profile precedence, token IDs and prompt markers\n";
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }
