@@ -39,7 +39,11 @@ The source launcher favors decode speed through **32K** on UD-IQ3_S. Above 32K i
 
 ### 8-bit KV comparison with llama.cpp b13171
 
-At 16K, the MTP preset ran at **1.84–1.85×** the llama.cpp prefill rate and **2.11–2.61×** its decode rate. The Strata columns below use the MTP-on runs above. We matched them to the [archived llama.cpp runs](bench/results/qwen4-pascal-v0.2.5.csv) by SHA-256 of input token IDs. We did not rerun llama.cpp.
+At 16K, the MTP preset ran at **1.84–1.85×** the llama.cpp prefill rate and **2.11–2.61×** its decode rate. At **32K**, those ratios rose to **2.14–2.16× for prefill** and **2.56–2.80× for decode**.
+
+Both engines generated 512 tokens for the 32K Python task. Strata finished in **154 seconds** and llama.cpp in **343 seconds**. See the [32K timings and output checks](docs/qwen4-mtp-benchmark.md#32k-comparison-with-llamacpp-b13171).
+
+The Strata columns use the MTP-on runs above. For llama.cpp we reused the [4K–16K measurements](bench/results/qwen4-pascal-v0.2.5.csv) and ran each [32K task](bench/results/qwen4-llama-b13171-32k-20261214.csv) once. We verified each pair by matching the SHA-256 hashes of the input token IDs. Gains use unrounded rates.
 
 | Context | Task | Strata prefill | llama.cpp | Prefill gain | Strata decode | llama.cpp | Decode gain |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -49,6 +53,8 @@ At 16K, the MTP preset ran at **1.84–1.85×** the llama.cpp prefill rate and *
 | 8K | Python | 245.89 | 146.83 | +67.5% | 23.44 | 9.90 | +136.8% |
 | 16K | News | 249.92 | 134.96 | +85.2% | 19.48 | 9.22 | +111.4% |
 | 16K | Python | 246.49 | 134.09 | +83.8% | 24.08 | 9.22 | +161.2% |
+| 32K | News | 243.38 | 112.62 | +116.1% | 20.93 | 8.16 | +156.5% |
+| 32K | Python | 243.71 | 114.08 | +113.6% | 23.55 | 8.41 | +179.9% |
 
 Both engines used the same model, inputs, CPU thread count, greedy decoding and output cap. llama.cpp used Q8_0 keys and values, a 1,024 MiB expert-cache request and no speculation. Strata used its automatic cache and two drafts. These differences are part of the comparison. See the [llama.cpp flags and attention fallback](docs/qwen4-pascal-benchmark.md#hardware-and-engine-settings).
 

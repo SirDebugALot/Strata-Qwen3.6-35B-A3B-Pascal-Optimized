@@ -59,6 +59,7 @@ foreach ($file in @(
     "docs/qwen4-pascal-benchmark.md",
     "docs/qwen4-mtp-benchmark.md",
     "bench/results/qwen4-mtp-pascal-20261214.csv",
+    "bench/results/qwen4-llama-b13171-32k-20261214.csv",
     "bench/results/qwen4-mtp-vram-20261214.csv",
     "tools/bench_qwen4_verify.py",
     "docs/qwen4-mtp-cpu-overlap-20261214.md",

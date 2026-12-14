@@ -167,4 +167,27 @@ foreach ($mode in 'off','on') {
 
 ## Comparison data
 
-The [README comparison](../README.md#8-bit-kv-comparison-with-llamacpp-b13171) reuses [six previously measured llama.cpp rows](../bench/results/qwen4-pascal-v0.2.5.csv) with the same weights, input IDs and output cap. See the [original methodology and flags](qwen4-pascal-benchmark.md#hardware-and-engine-settings). The 32K and 64K comparisons cover Strata only. The [128K results](qwen4-long-prefill.md) are from an earlier build with MTP off.
+The [README comparison](../README.md#8-bit-kv-comparison-with-llamacpp-b13171) uses [six archived llama.cpp measurements at 4K–16K](../bench/results/qwen4-pascal-v0.2.5.csv). At 64K we measured only Strata. The [128K results](qwen4-long-prefill.md) are from an earlier build with MTP off.
+
+### 32K comparison with llama.cpp b13171
+
+We paired the two Strata MTP runs above with one new llama.cpp request per task on the same laptop. The [32K CSV](../bench/results/qwen4-llama-b13171-32k-20261214.csv) contains both engines’ timings and input hashes. Each pair used the same UD-IQ3_S shards, identical input token IDs, zero reused prompt tokens and a 512-token output cap. The engines ran in separate sessions.
+
+We used the [same llama.cpp binary and flags as at 4K–16K](qwen4-pascal-benchmark.md#hardware-and-engine-settings) with a 32,768-token context. Both logs confirmed Q8_0 for keys and values (170 MiB each), the Pascal fallback that disables Flash Attention over K/V rows, and 1,021.96 MiB of GPU expert cache from a 1,024 MiB request. Strata used INT8 KV, automatic expert caching and two MTP drafts. Speculation was off in llama.cpp.
+
+| Task | Engine | Input | Output | First token (s) | Full request (s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| News | Strata MTP | 32,182 | 242 | 132.25 | 143.77 |
+| News | llama.cpp | 32,182 | 260 | 285.79 | 317.52 |
+| Python | Strata MTP | 32,238 | 512 | 132.30 | 153.99 |
+| Python | llama.cpp | 32,238 | 512 | 282.64 | 343.37 |
+
+The news summaries stopped at different lengths. Both reported the vote, dates, funding and 338 routes correctly. The llama.cpp summary gave a peak of 10,438 boardings. The fixture’s maximum was 10,469 and Strata described it as “over 10,000.” Both Python answers reached the output cap. Their completed `merge_windows` functions had identical Python syntax trees after removing docstrings. These checks cover only the two prompts.
+
+To run both engines from scratch, use the MTP configuration exported in [Reproduction](#reproduction) and a fresh output directory.
+
+```powershell
+& $py tools/bench_qwen4_kv.py --compare-preset --config "$out/on-long.json" `
+    --llama "D:\llama-b13171\llama-server.exe" --llama-cache-mib 1024 `
+    --contexts 32768 --tasks news code --output "$out/paired-32k"
+```
