@@ -129,6 +129,11 @@ struct Qwen4FusedFfnRow {
 void qwen4_fused_ffn_residual(const float* parts,const Qwen4FusedFfnRow* rows,int tokens,void* stream);
 void qwen4_fused_decode_ffn(const float* cpu_parts,const float* gpu_parts,unsigned gpu_mask,
                            const Qwen4FusedFfnRow& row,void* stream);
+struct Qwen4VerifyFfn {
+    Qwen4FusedFfnRow rows[4];
+    unsigned masks[4];
+};
+void qwen4_verify_combine(const float* cpu,const float* gpu,const Qwen4VerifyFfn& tile,int count,void* stream);
 void moe_combine_multi(const float* parts, const MoeCombineMultiRow* rows, int64_t n_embd,
                        int64_t k, int n_tok, void* stream);
 

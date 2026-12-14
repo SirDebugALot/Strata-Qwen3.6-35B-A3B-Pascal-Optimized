@@ -12,6 +12,17 @@
 
 namespace strata::kernels {
 
+// Verification rows live in separate arenas. The event after routing
+// publishes both the host activations and IDs to the CPU miss queue.
+struct VerifyRouterTile {
+    const float* x[4]{};
+    float* logits[4]{};
+    int* ids[4]{};
+    float* weights[4]{};
+};
+void qwen4_verify_router(const VerifyRouterTile& tile, int count, float* packed,
+                         float* mapped_x, int32_t* mapped_ids, void* stream, bool cpu_q8=false);
+
 // `stream` may be null, in which case the call synchronises before returning.  `ids` is (n_tokens, k) int32 and
 // `weights` is (n_tokens, k) f32, both device pointers.  k must be <= 64.
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,

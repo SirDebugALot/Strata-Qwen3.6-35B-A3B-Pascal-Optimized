@@ -46,13 +46,86 @@ class Qwen4PascalLauncher(unittest.TestCase):
         self.assertIn(message, err.getvalue())
         self.assertFalse(path.exists())
 
+    def test_implicit_iq3_s_drafts(self):
+        model = self.shards(self.root, "UD-IQ3_S")[0]
+        for ctx, depth in ((None, 2), (4096, 2), (8192, 2), (16384, 2), (32768, 2), (32769, 0), (65536, 0), (131072, 0)):
+            with self.subTest(context=ctx):
+                args = ["--max-context", str(ctx)] if ctx else []
+                auto = self.export(self.root / f"auto-{ctx}.json", *args, model=model)
+                manual = self.export(self.root / f"manual-{ctx}.json", *args, "--mtp-drafts", str(depth), model=model)
+                self.assertEqual(auto, manual)
+        override = self.export(self.root / "long-mtp.json", "--max-context", "131072", "--mtp-drafts", "2", model=model)
+        self.assertEqual(override["env"]["STRATA_QWEN4_MTP_DRAFTS"], "2")
+
+    def test_explicit_mtp_depths(self):
+        first = self.shards(self.root, "UD-IQ3_S")[0]
+        for depth in range(4):
+            with self.subTest(depth=depth):
+                cfg = self.export(self.root / f"mtp-{depth}.json", "--mtp-drafts", str(depth), model=first)
+                env = cfg["env"]
+                self.assertEqual(env["STRATA_QWEN4_PROMPT_LOOKUP"], "0" if depth else "1")
+                self.assertEqual(env.get("STRATA_QWEN4_MTP_SPEC", "0"), "1" if depth else "0")
+                if depth:
+                    self.assertEqual(env["STRATA_QWEN4_MTP_DRAFTS"], str(depth))
+                    self.assertEqual(env["STRATA_QWEN4_MTP_COUPLED"], "1")
+                    self.assertEqual(env["STRATA_QWEN4_MTP_AUTO_DISABLE"], "0")
+                    self.assertEqual(env["STRATA_QWEN4_MTP_DRAFT_VOCAB"], "65536")
+                    self.assertEqual(env["STRATA_QWEN4_MTP_DRAFT_PAGES"], "2")
+                    self.assertEqual(env["STRATA_QWEN4_VERIFY_CHUNKS"], "4")
+                for key in ("MTP_ELASTIC", "VERIFY_SSM", "VERIFY_QSA", "VERIFY_HC", "VERIFY_SHARED", "VERIFY_GROUP",
+                            "MTP_TAIL_BATCH", "MTP_STATE_ONLY", "MTP_DRAFT_QUEUE", "MTP_AVX_MULTI", "MTP_IQ4_PAIR",
+                            "MTP_MMVQ", "VERIFY_QUEUE", "VERIFY_SCAN", "VERIFY_PUBLISH",
+                            "VERIFY_FLUSH", "VERIFY_SPARSE", "MTP_PACK_TILE", "MTP_EH_MMQ", "MTP_HC_GEMM",
+                            "MTP_IQ3_PAIR", "MTP_TILE", "VERIFY_EARLY_HITS", "PAIR_IQ_ROWS", "MTP_GU_FAST", "VERIFY_Q4_MULTI",
+                            "VERIFY_COMPACT_ACT", "MTP_DOWN_PAIR", "MTP_DOWN_Q4",
+                            "VERIFY_SHARE_Q8", "VERIFY_ROUTER_TILE", "VERIFY_HC_PAIR", "VERIFY_CACHE_RING", "VERIFY_CACHE_WC",
+                            "VERIFY_EARLY_FILL", "VERIFY_CPU_Q8", "VERIFY_COMBINE"):
+                    self.assertEqual(env.get("STRATA_QWEN4_" + key, "0"), "1" if depth else "0")
+                self.assertEqual(env.get("STRATA_QWEN4_MTP_JOURNAL_GDN", "0"), "1" if depth > 1 else "0")
+                self.assertNotIn("STRATA_QWEN4_MTP_PREFIX", env)
+                self.assertNotIn("STRATA_QWEN4_MTP_DYNAMIC", env)
+        with patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit):
+            self.export(self.root / "invalid-depth.json", "--mtp-drafts", "4", model=first)
+
+    def test_max_vram_is_opt_in(self):
+        model = self.shards(self.root, "UD-IQ3_S")[0]
+        base = self.export(self.root / "auto.json", model=model)
+        self.assertNotIn("--max-vram", base["args"])
+        maximum = self.export(self.root / "max.json", "--max-vram", model=model)
+        self.assertEqual(maximum["args"], base["args"] + ["--max-vram"])
+        self.assertEqual(maximum["env"], base["env"])
+        cap = self.export(self.root / "cap.json", "--max-vram", "--cache-mb", "256", model=model)
+        self.assertEqual(cap["args"][cap["args"].index("--cache-mb") + 1], "256")
+        for args in (("--vram-reserve-mib", "32"), ("--cache-mb", "0")):
+            with self.subTest(args=args), patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit):
+                self.export(self.root / "bad.json", "--max-vram", *args, model=model)
+
+    def test_mtp_window_controls(self):
+        iq3 = self.shards(self.root, "UD-IQ3_S")[0]
+        full = self.export(self.root / "full.json", "--mtp-drafts", "2", "--mtp-prefix", model=iq3)["env"]
+        self.assertEqual(full["STRATA_QWEN4_MTP_PREFIX"], "1")
+        self.assertNotIn("STRATA_QWEN4_MTP_JOURNAL_GDN", full)
+        first = self.shards(self.root, "UD-IQ2_XXS")[0]
+        env = self.export(self.root / "experimental.json", "--mtp-drafts", "3", "--mtp-prefix",
+                          "--mtp-dynamic", model=first)["env"]
+        self.assertEqual(env["STRATA_QWEN4_MTP_PREFIX"], "1")
+        self.assertEqual(env["STRATA_QWEN4_MTP_DYNAMIC"], "1")
+        self.assertNotIn("STRATA_QWEN4_VERIFY_GROUP", env)
+        self.assertNotIn("STRATA_QWEN4_MTP_DRAFT_VOCAB", env)
+        self.assertNotIn("STRATA_QWEN4_VERIFY_QUEUE", env)
+        self.assertNotIn("STRATA_QWEN4_MTP_JOURNAL_GDN", env)
+        for switch in ("--mtp-prefix", "--mtp-dynamic"):
+            with patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit):
+                self.export(self.root / "invalid-window.json", "--mtp-drafts", "1", switch, model=first)
+
     def test_explicit_quant_preserves_pascal_settings(self):
         preset = json.loads(launcher.PRESET.read_text(encoding="utf-8"))
         for quant in ("UD-IQ2_XS", "UD-IQ3_XXS", "UD-IQ3_XS", "UD-IQ3_S", "UD-Q4_K_S",
                       "UD-Q4_K_M", "Q4_K_M"):
             with self.subTest(quant=quant):
                 first = self.shards(self.root, quant)[0]
-                cfg = self.export(self.root / f"{quant}.json", model=first)
+                args = ["--mtp-drafts", "0"] if quant == "UD-IQ3_S" else []
+                cfg = self.export(self.root / f"{quant}.json", *args, model=first)
                 self.assertEqual(cfg["model_name"], f"Qwen4-35B-A3B-{quant}")
                 args = ["--model", str(first), *preset["args"]]
                 if quant == "UD-IQ3_S":

@@ -32,6 +32,27 @@ inline size_t qwen4_reserve_mib(Qwen4Display display, bool specified, int reques
     return display == Qwen4Display::Inactive ? 16 : 96;
 }
 
+// On WDDM the system may already have excluded more memory than the
+// display guard. Credit only confirmed headroom, never another app's usage.
+inline size_t qwen4_net_reserve(size_t guard, size_t total, size_t budget) {
+    if (!budget || budget >= total) return guard;
+    return guard - std::min(guard, total - budget);
+}
+inline size_t qwen4_physical_floor(bool disconnected) {
+    return (disconnected ? 8 : 96)*memory_mib;
+}
+inline size_t qwen4_physical_room(size_t free, bool disconnected) {
+    const size_t floor=qwen4_physical_floor(disconnected);
+    return free - std::min(free, floor);
+}
+// CUDA allocations on WDDM may succeed by paging out another allocation.
+// Require that most of a touched test slab increased actual local usage.
+inline bool qwen4_local_growth(size_t before, size_t after, size_t shared_before,
+                              size_t shared_after, size_t bytes) {
+    return bytes && after>=before && after-before>=bytes-bytes/4 &&
+        shared_after<=shared_before;
+}
+
 inline int parse_reserve_mib(std::string_view s) {
     int mib = 0;
     const auto result = std::from_chars(s.data(), s.data() + s.size(), mib);

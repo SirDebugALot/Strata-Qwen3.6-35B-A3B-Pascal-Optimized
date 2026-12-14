@@ -172,6 +172,112 @@ __global__ void gdn_decode_warp_state(float* __restrict__ state,const float* __r
     output[index]=result;
 }
 
+// Small-window form of gdn_decode_warp_state. One lane keeps its 128
+// recurrent cells in registers across the entire verification window.
+// Both contractions stay serial in i and the decay is rounded before FMA.
+template<bool Journal>
+__global__ void gdn_verify_warp_state(float* __restrict__ state,const float* __restrict__ qkv,
+                                       const float* __restrict__ decay,const float* __restrict__ beta,
+                                       float* __restrict__ output,float* __restrict__ first,int tokens,
+                                       float* __restrict__ second,float* __restrict__ third) {
+    constexpr int width=128, heads=32, key_heads=16, stride=width*heads;
+    constexpr unsigned mask=0xffffffffu;
+    const int lane=threadIdx.x;
+    const int index=blockIdx.x*32+lane, h=index/width;
+    const int key=(h%key_heads)*width+lane;
+    float values[width];
+#pragma unroll
+    for(int i=0;i<width;++i) values[i]=state[i*stride+index];
+#pragma unroll 1
+    for(int t=0;t<tokens;++t) {
+        const float* row=qkv+t*8192;
+        float keys[4],queries[4];
+#pragma unroll
+        for(int group=0;group<4;++group) {
+            keys[group]=row[2048+key+32*group];
+            queries[group]=row[key+32*group];
+        }
+        const float factor=decay[t*heads+h];
+        float dot=0.f;
+#pragma unroll
+        for(int i=0;i<width;++i) {
+            values[i]=__fmul_rn(values[i],factor);
+            dot+=values[i]*__shfl_sync(mask,keys[i/32],i%32);
+        }
+        const float delta=(row[4096+index]-dot)*beta[t*heads+h];
+        if constexpr(Journal) {
+            // Save the actual FP32 update operands. Reconstructing delta
+            // from the final state would amplify rounding error.
+            float* log=t==1 ? second : t==2 ? third : nullptr;
+            if(log) {
+                if(index<2048) log[index]=row[2048+index];
+                log[2048+index]=delta;
+                if(index<heads) log[6144+index]=decay[t*heads+index];
+            }
+        }
+        float result=0.f;
+#pragma unroll
+        for(int i=0;i<width;++i) {
+            values[i]+=__shfl_sync(mask,keys[i/32],i%32)*delta;
+            result+=values[i]*__shfl_sync(mask,queries[i/32],i%32);
+        }
+        output[t*stride+index]=result;
+        if(t==0 && first) {
+#pragma unroll
+            for(int i=0;i<width;++i) first[i*stride+index]=values[i];
+        }
+    }
+#pragma unroll
+    for(int i=0;i<width;++i) state[i*stride+index]=values[i];
+}
+
+// One launch for the entire trunk. A CTA advances 8 successive state
+// rows for one value head, or rebuilds the three raw convolution taps.
+template<bool Third>
+__global__ void gdn_restore_rank_one(float* __restrict__ state,const float* __restrict__ first,
+                                    const float* __restrict__ second,const float* __restrict__ third,
+                                    int tokens) {
+    constexpr int width=128, stride=32*width, cells=width*stride;
+    constexpr int tile=8, state_blocks=32*(width/tile);
+    const int layer=blockIdx.y;
+    const int base=layer*(cells+3*8192);
+    const int block=blockIdx.x;
+    if(block>=state_blocks) {
+        // At T=3 or 4, row 1 is still in the live tail at offset 4-T.
+        // At T=4, row 2 follows it. One lane owns all taps of a channel.
+        const int c=(block-state_blocks)*width+threadIdx.x;
+        const int offset=base+cells+3*c;
+        const float r1=state[offset+4-tokens];
+        if constexpr(Third) {
+            const float r2=state[offset+1];
+            state[offset]=first[offset+2];
+            state[offset+1]=r1;
+            state[offset+2]=r2;
+        } else {
+            state[offset]=first[offset+1];
+            state[offset+1]=first[offset+2];
+            state[offset+2]=r1;
+        }
+        return;
+    }
+    const int h=block%32, col=h*width+threadIdx.x, row=(block/32)*tile;
+    const int k=(h%16)*width+row;
+    const int off=layer*qwen4_gdn_journal_floats;
+    const float decay=second[off+6144+h], delta=second[off+2048+col];
+#pragma unroll
+    for(int i=0;i<tile;++i) {
+        const int dst=base+(row+i)*stride+col;
+        // Same rounded decay followed by the same multiply-add as the scan.
+        float value=__fmul_rn(first[dst],decay);
+        value+=second[off+k+i]*delta;
+        if constexpr(Third) {
+            value=__fmul_rn(value,third[off+6144+h]);
+            value+=third[off+k+i]*third[off+2048+col];
+        }
+        state[dst]=value;
+    }
+}
+
 /// `ggml_ssm_conv`: out[c] = sum_i inp[i][c] * kW[c*d_conv + i], inp = [conv_state | x], and the state slides.
 /// One thread per channel; d_conv is 4, so the serial work per thread is a 4-tap dot and an unrolled shift.
 __global__ void gdn_conv_kernel(float* __restrict__ cs, const float* __restrict__ x,
@@ -200,9 +306,10 @@ __global__ void qwen4_conv_history(const float* state,const float* input,float* 
         history[(blockIdx.y*3+j)*kConvWidth+c]=t==0 ? state[3*c+j] : input[(t-3+j)*pitch+c];
 }
 
-template<bool Single,bool Joined=false,bool Fast=false>
+template<bool Single,bool Joined=false,bool Fast=false,bool Verify=false>
 __global__ void qwen4_conv_norm_kernel(float* state,const float* input,float* output,
-        const float* weights,const float* history,int tokens,float epsilon,float q_scale,float* gate=nullptr) {
+        const float* weights,const float* history,int tokens,float epsilon,float q_scale,float* gate=nullptr,
+        float* first_state=nullptr) {
     // One warp per head. Lane i owns i, i+32, i+64, i+96, as in the
     // separate L2 kernel. Inputs are raw QKV, including history updates.
     const int head=blockIdx.x*4+threadIdx.x/32;
@@ -215,7 +322,7 @@ __global__ void qwen4_conv_norm_kernel(float* state,const float* input,float* ou
         const int c=head*128+lane+32*i;
 #pragma unroll
         for(int j=0;j<3;++j)
-            hist[i][j]=Single ? state[3*c+j] : history[(blockIdx.y*3+j)*kConvWidth+c];
+            hist[i][j]=(Single || Verify) ? state[3*c+j] : history[(blockIdx.y*3+j)*kConvWidth+c];
 #pragma unroll
         for(int j=0;j<4;++j) taps[i][j]=weights[c*4+j];
     }
@@ -255,6 +362,16 @@ __global__ void qwen4_conv_norm_kernel(float* state,const float* input,float* ou
         }
 #pragma unroll
         for(int i=0;i<4;++i) output[offset+i*32]=v[i];
+        if constexpr(Verify) {
+            if(t==0 && first_state) {
+#pragma unroll
+                for(int i=0;i<4;++i) {
+                    const int c=head*128+lane+i*32;
+#pragma unroll
+                    for(int j=0;j<3;++j) first_state[3*c+j]=hist[i][j];
+                }
+            }
+        }
     }
     // Only the last slice owns the persistent convolution state.
     if(end==tokens) {
@@ -960,6 +1077,44 @@ void qwen4_conv_norm(float* state,const float* input,float* output,const float* 
     }
     const auto e=cudaGetLastError();
     if(e!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+}
+
+void qwen4_gdn_verify_sequence(float* state,float* conv_state,float* qkv,const float* conv_weights,
+                               const float* decay,const float* beta,float* output,float* first_snapshot,
+                               int tokens,float epsilon,float q_scale,void* stream,
+                               float* second_journal,float* third_journal) {
+    if(tokens<2 || tokens>4 || !state || !conv_state || !qkv || !conv_weights || !decay ||
+       !beta || !output || !stream)
+        throw std::invalid_argument("qwen4_gdn_verify_sequence: invalid window or buffers");
+    const auto s=static_cast<cudaStream_t>(stream);
+    float* first_conv=first_snapshot?first_snapshot+128*128*32:nullptr;
+    qwen4_conv_norm_kernel<false,false,false,true><<<16,128,0,s>>>(
+        conv_state,qkv,qkv,conv_weights,nullptr,tokens,epsilon,q_scale,nullptr,first_conv);
+    auto e=cudaGetLastError();
+    if(e!=cudaSuccess) throw std::runtime_error(std::string("GDN verification conv: ")+cudaGetErrorString(e));
+    if(second_journal)
+        gdn_verify_warp_state<true><<<128,32,0,s>>>(state,qkv,decay,beta,output,first_snapshot,tokens,
+                                                    second_journal,third_journal);
+    else
+        gdn_verify_warp_state<false><<<128,32,0,s>>>(state,qkv,decay,beta,output,first_snapshot,tokens,
+                                                     nullptr,nullptr);
+    e=cudaGetLastError();
+    if(e!=cudaSuccess) throw std::runtime_error(std::string("GDN verification scan: ")+cudaGetErrorString(e));
+}
+
+void qwen4_gdn_restore_journal(float* state,const float* first_snapshot,const float* second_journal,
+                               const float* third_journal,int tokens,int layers,void* stream) {
+    if(!state || !first_snapshot || !second_journal || !stream || layers<1 || tokens<3 ||
+       tokens>4 || (third_journal && tokens!=4))
+        throw std::invalid_argument("Qwen4 GDN journal: invalid prefix");
+    const dim3 grid(32*(128/8)+8192/128,static_cast<unsigned>(layers));
+    const auto s=static_cast<cudaStream_t>(stream);
+    if(third_journal)
+        gdn_restore_rank_one<true><<<grid,128,0,s>>>(state,first_snapshot,second_journal,third_journal,tokens);
+    else
+        gdn_restore_rank_one<false><<<grid,128,0,s>>>(state,first_snapshot,second_journal,nullptr,tokens);
+    const auto e=cudaGetLastError();
+    if(e!=cudaSuccess) throw std::runtime_error(std::string("Qwen4 GDN journal: ")+cudaGetErrorString(e));
 }
 
 void gdn_conv_silu_sequence(float* conv_state, float* qkv, const float* kW, int tokens,

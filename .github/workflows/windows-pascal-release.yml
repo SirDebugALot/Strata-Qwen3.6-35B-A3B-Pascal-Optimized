@@ -80,6 +80,7 @@ jobs:
           ctest --test-dir build-sm61-unified -R '^test_(model_metadata|unified_runtime)$' --no-tests=error --output-on-failure
           python -m pip install -r requirements-runtime.txt
           python -m unittest discover -s tools -p "test_run*pascal*.py"
+          python -m unittest discover -s tools -p "test_qwen4_verify.py"
           python -m unittest discover -s tools -p "test_setup_qwen36*.py"
 
       - name: Package portable Windows release

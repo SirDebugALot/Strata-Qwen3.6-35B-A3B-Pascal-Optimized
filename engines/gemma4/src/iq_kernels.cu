@@ -2695,6 +2695,46 @@ void s27_launch_ts(bool ts, const NativeExpertLayout& L, int64_t cap_groups, cud
     else s27_launch<TG, TD, true, 4, 4, false>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh);
 }
 
+#if defined(STRATA_QWEN4_EXPERTS) && !defined(__HIPCC__)
+// Qwen4 UD-IQ3_S uses 512-wide down projections. IQ3_S and IQ4_XS
+// need just 2 blocks x 8 parts. Pair two output rows in each warp and
+// retain the original XOR tree within each half. Q4_K has 32 parts;
+// S27<12> separates its scalar dot into a shared load and per-entry apply.
+template<int TD>
+__global__ void __launch_bounds__(256) qwen4_verify_down_512_kernel(
+        const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+        const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
+        const block_q8_1* __restrict__ hq, NativeExpertLayout L, float* __restrict__ out) {
+    using F = Fmt<TD>;
+    using S = std::conditional_t<TD == 12, S27<12>, Split<TD>>;
+    constexpr int lanes = 2 * F::ipb;
+    static_assert(F::qk == 256 && lanes == (TD == 12 ? 32 : 16));
+    const int ng = *n_groups;
+    if (blockIdx.y >= ng) return;
+    const int r = (blockIdx.x * 256 + threadIdx.x) / lanes;
+    const int lane = threadIdx.x & (lanes - 1);
+    const int kbx = lane / F::ipb, iqs = (lane % F::ipb) * F::step;
+    const size_t offset = L.down_off + size_t(r) * L.d_row;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const auto* row = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + offset;
+        const auto w = S::load(row, kbx, iqs);
+        const int begin = grp_start[g], end = grp_start[g + 1];
+        for (int e = begin; e < end; ++e) {
+            float sum = 0.0f;
+            sum += S::apply(w, hq + e * 16 + kbx * 8, iqs);
+            // The old 32-lane path first adds the zero in the idle half.
+            if constexpr (lanes == 16) sum = __fadd_rn(sum, 0.0f);
+#pragma unroll
+            for (int d = lanes / 2; d > 0; d >>= 1)
+                sum += __shfl_xor_sync(0xffffffffu, sum, d, lanes);
+            // Keep the same writer as native_down_{multi_,}kernel.
+            if (lane == (TD == 12 ? 0 : (e - begin) % GRP_NC))
+                out[size_t(ent_dst[e]) * 2048 + r] = sum;
+        }
+    }
+}
+#endif
+
 template<int TG>
 void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
@@ -3700,6 +3740,30 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     check("native_expert_grouped/swiglu");
     }
     if (g_exp_phase == 1) return;
+#if defined(STRATA_QWEN4_EXPERTS) && !defined(__HIPCC__)
+    // The Qwen4 scalar path has at most eight entries. Leave it and all
+    // non-default grouped layouts untouched, including explicit overrides.
+    if (L.n_embd == 2048 && L.n_ff == 512 && cap_entries > 8 && cap_entries <= 32 &&
+        !v1 && !g_old_kernels && !g_no_sub16_gu && em0 == 0) {
+        static const bool pair = env_on("STRATA_QWEN4_MTP_DOWN_PAIR");
+        static const bool q4 = env_on("STRATA_QWEN4_MTP_DOWN_Q4");
+        if (pair && (L.d_type == 21 || L.d_type == 23)) {
+            const dim3 grid(2048 / 16, (unsigned) gy);
+            if (L.d_type == 21)
+                qwen4_verify_down_512_kernel<21><<<grid,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_dst,hq,L,out);
+            else
+                qwen4_verify_down_512_kernel<23><<<grid,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_dst,hq,L,out);
+            check("native_expert_grouped/down IQ pair");
+            return;
+        }
+        if (q4 && L.d_type == 12) {
+            const dim3 grid(2048 / 8, (unsigned) gy);
+            qwen4_verify_down_512_kernel<12><<<grid,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_dst,hq,L,out);
+            check("native_expert_grouped/down Q4_K");
+            return;
+        }
+    }
+#endif
     const int d_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
 #if STRATA_EXP_LAYOUTS

@@ -117,20 +117,20 @@ int main(int argc, char** argv) {
             if (strata::runtime::stage_qwen4_expert(packed.data(), packed.size(), v, expert) != L.bytes)
                 throw std::runtime_error("expert layout mismatch");
             auto blob = device(packed);
-            std::vector<float> x(2048);
+            std::vector<float> x(4 * 2048);
             for (size_t i = 0; i < x.size(); ++i) x[i] = .1f * std::sin(float(i) * .017f);
             auto dx = device(x);
             uint8_t *xq = nullptr, *scratch = nullptr;
             float *output = nullptr, *reference = nullptr;
-            check(cudaMalloc(&xq, 2048 / 32 * 36));
-            check(cudaMalloc(&scratch, strata::kernels::native_expert_scratch_bytes(1, 512)));
-            check(cudaMalloc(&output, 2048 * sizeof(float)));
+            check(cudaMalloc(&xq, 4 * 2048 / 32 * 36));
+            check(cudaMalloc(&scratch, strata::kernels::native_expert_scratch_bytes(32, 512)));
+            check(cudaMalloc(&output, 4 * 2048 * sizeof(float)));
             check(cudaMalloc(&reference, 2048 * sizeof(float)));
             auto ptr = device(std::vector<unsigned long long>{reinterpret_cast<unsigned long long>(blob)});
             auto start = device(std::vector<int32_t>{0, 1});
             auto count = device(std::vector<int32_t>{1});
-            auto idx = device(std::vector<int32_t>{0});
-            strata::kernels::quantize_q8_1_rows(dx, 1, 2048, xq, nullptr);
+            auto idx = device(std::vector<int32_t>{0,1,2,3});
+            strata::kernels::quantize_q8_1_rows(dx, 4, 2048, xq, nullptr);
 #ifdef STRATA_QWEN4_TEST_GGML
             if (!layer) check_hit_packet(dx, xq);
 #endif
@@ -152,6 +152,23 @@ int main(int argc, char** argv) {
             for (size_t row = 0; row < got.size(); ++row) {
                 if (!std::isfinite(ref[row]) || std::fabs(got[row] - ref[row]) > 1e-5f)
                     throw std::runtime_error("grouped and standalone GPU down differ at row " + std::to_string(row));
+            }
+            // The verifier reserves up to 32 entries, but one expert may
+            // occur in just one of four rows. Check all actual group lengths
+            // against the small-grid path with identical GU arithmetic.
+            std::vector<float> window(4*2048), control(4*2048);
+            for(int32_t n=1;n<=4;++n) {
+                check(cudaMemcpy(start+1,&n,sizeof(n),cudaMemcpyHostToDevice));
+                auto project=[&](int capacity,std::vector<float>& result) {
+                    check(cudaMemset(output,0xff,4*2048*sizeof(float)));
+                    strata::kernels::native_expert_grouped(L,ptr,start,count,idx,idx,1,capacity,xq,scratch,output,nullptr);
+                    check(cudaMemcpy(result.data(),output,n*2048*sizeof(float),cudaMemcpyDeviceToHost));
+                };
+                project(4,control);
+                project(32,window);
+                for(int i=0;i<n*2048;++i)
+                    if(!std::isfinite(window[i]) || window[i]!=control[i])
+                        throw std::runtime_error("MTP grouped down mismatch at element "+std::to_string(i));
             }
             cudaFree(blob); cudaFree(dx); cudaFree(xq); cudaFree(scratch); cudaFree(output); cudaFree(reference);
             cudaFree(ptr); cudaFree(start); cudaFree(count); cudaFree(idx);

@@ -14,6 +14,10 @@ static double millis(Clock::time_point a, Clock::time_point b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
 }
 Engine::Engine(const Options& options) : options_(options), architecture_(model_architecture(options.model)) {
+    if (options_.qwen4_max_vram && (architecture_ != "qwen4exp" || options_.qwen4_backend == "llama.cpp"))
+        throw std::invalid_argument("--max-vram requires native Qwen4");
+    if (options_.qwen4_max_vram && (options_.reserve_explicit || !options_.cache_mib))
+        throw std::invalid_argument("--max-vram conflicts with --vram-reserve-mib and --cache-mb 0");
     if ((options_.qwen36_pascal || options_.no_adapt || !options_.profile_save.empty() ||
          !options_.dump_logits.empty()) && architecture_ != "qwen35moe")
         throw std::invalid_argument("--qwen36-pascal, --profile-save, --no-adapt and --dump-logits require a qwen35moe GGUF");

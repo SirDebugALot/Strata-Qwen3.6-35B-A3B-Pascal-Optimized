@@ -43,8 +43,8 @@
 
 namespace strata::kernels {
 namespace {
-__global__ void mtp_pack_input_kernel(const float* embedding,const float* enorm,const float* residual,
-                                      const float* hnorm,float* packed) {
+__device__ __forceinline__ void mtp_pack_row(const float* embedding,const float* enorm,const float* residual,
+                                              const float* hnorm,float* packed) {
     const bool hidden=blockIdx.x!=0;
     const int width=hidden?8192:2048;
     const float* x=hidden?residual:embedding;
@@ -65,10 +65,90 @@ __global__ void mtp_pack_input_kernel(const float* embedding,const float* enorm,
         else for(int c=0;c<4;++c) packed[c*4096+i]=value;
     }
 }
+__global__ void mtp_pack_input_kernel(const float* embedding,const float* enorm,const float* residual,
+                                      const float* hnorm,float* packed) {
+    mtp_pack_row(embedding,enorm,residual,hnorm,packed);
+}
+struct MtpResidualRows { const float* prev[kMtpPackTileRows]; };
+__global__ void mtp_pack_tile_kernel(const float* embeddings,const float* enorm,MtpResidualRows rows,
+                                     const float* hnorm,float* packed) {
+    const int t=blockIdx.y;
+    mtp_pack_row(embeddings+t*2048,enorm,rows.prev[t],hnorm,packed+t*16384);
+}
+}
+void qwen4_mtp_pack_tile(const float* embeddings,const float* enorm,const float* const* residuals,
+                         const float* hnorm,float* packed,int rows,void* stream) {
+    if(rows<1 || rows>kMtpPackTileRows || !embeddings || !enorm || !residuals || !hnorm || !packed)
+        throw std::invalid_argument("Qwen4 MTP pack tile: invalid inputs");
+    MtpResidualRows sources{};
+    std::copy_n(residuals,rows,sources.prev);
+    mtp_pack_tile_kernel<<<dim3(2,rows),256,0,static_cast<cudaStream_t>(stream)>>>(
+        embeddings,enorm,sources,hnorm,packed);
+    const auto error=cudaGetLastError();
+    if(error!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 void qwen4_mtp_pack_input(const float* embedding,const float* enorm,const float* residual,
                           const float* hnorm,float* packed,void* stream) {
     mtp_pack_input_kernel<<<2,256,0,static_cast<cudaStream_t>(stream)>>>(embedding,enorm,residual,hnorm,packed);
+    const auto error=cudaGetLastError();
+    if(error!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+// Build the exact same stable grouping as the CPU: first occurrence orders
+// groups and increasing row/slot orders entries. All lanes remain active.
+namespace {
+__global__ void verify_groups_kernel(VerifyCacheMap map, int entries, VerifyHitGroups* out) {
+    const int lane=threadIdx.x;
+    const int id=lane<entries?map.ids[lane/8][lane&7]:-1;
+    const auto ptr=unsigned(id)<256?map.experts[id]:0ULL;
+    constexpr unsigned all=0xffffffffu;
+    const unsigned mask=__ballot_sync(all,ptr!=0);
+    unsigned peers=0;
+    for(int i=0;i<entries;++i)
+        if(__shfl_sync(all,id,i)==id) peers|=1u<<i;
+    const unsigned before=(1u<<lane)-1;
+    const bool leader=ptr && !(peers&before);
+    const unsigned firsts=__ballot_sync(all,leader);
+    int offset=leader?__popc(peers):0;
+#pragma unroll
+    for(int i=1;i<32;i*=2) {
+        const int prior=__shfl_up_sync(all,offset,i);
+        if(lane>=i) offset+=prior;
+    }
+    const int start=__shfl_sync(all,offset,__ffs(peers|(!peers))-1)-__popc(peers);
+    if(leader) {
+        const int g=__popc(firsts&before);
+        out->ptr[g]=ptr;
+        out->start[g]=start;
+    }
+    if(ptr) {
+        const int i=start+__popc(peers&before);
+        out->dst[i]=lane;
+        out->token[i]=lane/8;
+    }
+    if(!lane) {
+        out->count=__popc(firsts);
+        out->start[__popc(firsts)]=__popc(mask);
+    }
+}
+}
+void qwen4_verify_groups(const VerifyCacheMap& map, int rows, VerifyHitGroups* groups, void* stream) {
+    verify_groups_kernel<<<1,32,0,static_cast<cudaStream_t>(stream)>>>(map,rows*8,groups);
+    const auto error=cudaGetLastError();
+    if(error!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+namespace {
+__global__ void verify_publish_kernel(VerifyRouteRows rows,float* packed,float* host_x,int32_t* host_ids) {
+    const int t=blockIdx.y;
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    const float x=rows.x[t][i];
+    packed[t*2048+i]=x;
+    host_x[t*2048+i]=x;
+    if(i<8) host_ids[t*8+i]=rows.ids[t][i];
+}
+}
+void qwen4_verify_publish(VerifyRouteRows rows,int count,float* packed,float* host_x,
+                         int32_t* host_ids,void* stream) {
+    verify_publish_kernel<<<dim3(8,count),256,0,static_cast<cudaStream_t>(stream)>>>(rows,packed,host_x,host_ids);
     const auto error=cudaGetLastError();
     if(error!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -807,36 +887,45 @@ __global__ void gr_norm_multi_kernel(GrMultiArgs m, float* packed = nullptr) {
     }
 }
 
-template <typename Activation>
+template <typename Activation, int Columns=MAX_GR_TOKENS, bool PackedQ8=false>
 __global__ void gr_down_multi_kernel(GrMultiArgs m) {
-    __shared__ float partial[MAX_GR_TOKENS][WARPS];
+    __shared__ float partial[Columns][WARPS];
     const int k = blockIdx.x;
     if (k >= m.hc_lr) return;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
-    const uint16_t* row = m.w_down + (size_t)k * m.hc_dim;
-    float acc[MAX_GR_TOKENS] = {};
+    const uint16_t* row = m.w_down + (size_t)k * (PackedQ8 ? 256*17 : m.hc_dim);
+    float acc[Columns] = {};
     for (int i = warp * 32 + lane; i < m.hc_dim; i += WARPS * 32) {
-        const float w = bf16_bits_to_f32(row[i]);
+        float w;
+        if constexpr (PackedQ8) {
+            // One Q8_0 block per warp. Keep the same 256 logical lanes as
+            // gr_down_q8_vec4 and round the weight before all token FMAs.
+            const uint16_t* block = row + (i / 32) * 17;
+            const uint16_t scale = block[0];
+            const float d = __half2float(__ushort_as_half(scale));
+            const float value = d * reinterpret_cast<const int8_t*>(block+1)[lane];
+            w = (scale & 0x7c00u) == 0x7c00u ? hc_weight<false>(value) : hc_weight<true>(value);
+        } else w = bf16_bits_to_f32(row[i]);
 #pragma unroll
-        for (int t = 0; t < MAX_GR_TOKENS; ++t) {
-            if (t >= m.T) break;
+        for (int t = 0; t < Columns; ++t) {
+            if (!PackedQ8 && t >= m.T) break;
             const auto& ws = m.a[t].ws;
             if constexpr (std::is_same_v<Activation, float>) acc[t] += ws.xn[i] * w;
             else acc[t] += bf16_bits_to_f32(ws.xq[i]) * w;
         }
     }
 #pragma unroll
-    for (int t = 0; t < MAX_GR_TOKENS; ++t) {
-        if (t >= m.T) break;
+    for (int t = 0; t < Columns; ++t) {
+        if (!PackedQ8 && t >= m.T) break;
         const float sum = warp_sumf(acc[t]);
         if (lane == 0) partial[t][warp] = sum;
     }
     __syncthreads();
     if (warp == 0) {
 #pragma unroll
-        for (int t = 0; t < MAX_GR_TOKENS; ++t) {
-            if (t >= m.T) break;
+        for (int t = 0; t < Columns; ++t) {
+            if (!PackedQ8 && t >= m.T) break;
             const float p = lane < WARPS ? partial[t][lane] : 0.0f;
             const float sum = warp_sumf(p);
             if (lane == 0) {
@@ -847,6 +936,144 @@ __global__ void gr_down_multi_kernel(GrMultiArgs m) {
             }
         }
     }
+}
+
+// Match gr_gate_q6_row's 16-lane vector path. A half-warp owns a 256-wide
+// row for all columns, with the four streams combined in their original order.
+template<int T>
+__global__ void gr_verify_gate_q6(GrMultiArgs m) {
+    constexpr int width = THREADS / 16 / 4;
+    const int tid = threadIdx.x;
+    if (blockIdx.x == 0) {
+        const int stream = tid / 32;
+        if (stream >= 4) return;
+        const int lane = tid % 32;
+        const auto* weight = m.w_inject + stream * 8192;
+        float sum[T] = {};
+#pragma unroll 4
+        for (int i=lane; i<8192; i+=32) {
+            const float w = bf16_bits_to_f32(weight[i]);
+#pragma unroll
+            for (int t=0; t<T; ++t) sum[t] += activation_f32(m.a[t].ws.xq[i]) * w;
+        }
+#pragma unroll
+        for (int t=0; t<T; ++t) {
+            const float dot = warp_sumf(sum[t]);
+            if (!lane) m.a[t].inject[stream] = dot;
+        }
+        return;
+    }
+    const int r = tid / 16, lane = tid % 16;
+    const int base = (blockIdx.x - 1) * width;
+    const int i = base + r % width + (r / width) * 2048;
+    const auto* row = m.w_up + i * 105;
+    const uint16_t raw = row[104];
+    const float d = __half2float(__ushort_as_half(raw));
+    const float scaled = d * reinterpret_cast<const int8_t*>(row + 96)[lane];
+    float even[T] = {}, odd[T] = {};
+#pragma unroll
+    for (int half_block=0; half_block<2; ++half_block) {
+        const int low = half_block*32 + lane;
+        const unsigned lo0 = row[low], lo1 = row[low+16], hi = row[64+half_block*16+lane];
+#pragma unroll
+        for (int q=0; q<4; ++q) {
+            const int group = half_block*4 + q;
+            const unsigned lo = (q & 1) ? lo1 : lo0;
+            const unsigned codes = ((lo >> (q<2 ? 0 : 4)) & 0x0f0fu) |
+                                   (((hi >> (2*q)) & 0x0303u) << 4);
+            const float s = __shfl_sync(0xffffffffu, scaled, 2*group + (lane>>3), 16);
+            const float v0 = s*(int(codes & 63u)-32), v1 = s*(int(codes >> 8)-32);
+            const bool finite = (raw & 0x7c00u) != 0x7c00u;
+            const float w0 = finite ? hc_weight<true>(v0) : hc_weight<false>(v0);
+            const float w1 = finite ? hc_weight<true>(v1) : hc_weight<false>(v1);
+#pragma unroll
+            for (int t=0; t<T; ++t) {
+                const unsigned x = reinterpret_cast<const unsigned*>(m.a[t].ws.lq)[group*16+lane];
+                even[t] += __uint_as_float(x << 16) * w0;
+                odd[t] += __uint_as_float(x & 0xffff0000u) * w1;
+            }
+        }
+    }
+    __shared__ float gated[T][width*4];
+#pragma unroll
+    for (int t=0; t<T; ++t) {
+#pragma unroll
+        for (int off=8; off; off>>=1) {
+            even[t] += __shfl_down_sync(0xffffffffu, even[t], off, 16);
+            odd[t] += __shfl_down_sync(0xffffffffu, odd[t], off, 16);
+        }
+        if (!lane) gated[t][r] = m.a[t].ws.xn[i] * sigmoid_f(even[t] + odd[t]);
+    }
+    __syncthreads();
+    if (tid < width) {
+#pragma unroll
+        for (int t=0; t<T; ++t) {
+            float sum = 0.f;
+#pragma unroll
+            for (int c=0; c<4; ++c) sum += gated[t][tid+c*width];
+            m.a[t].mixed[base+tid] = sum*0.25f;
+        }
+    }
+}
+
+// The FFN router depends on all four residual streams. Decode one
+// Q8_0 pair per half-warp lane and share the two weights across T
+// activations. Restore the original 32-lane sum in even/odd order.
+template<int T>
+__global__ void gr_verify_down_pair(GrMultiArgs m) {
+    const int tid=threadIdx.x, lane=tid&15;
+    const uint16_t* row=m.w_down+blockIdx.x*256*17;
+    const auto* base=row+(tid/16)*17;
+    float a[T]={}, b[T]={};
+#pragma unroll 4
+    for(int j=0;j<32;++j) {
+        const auto* block=base+j*8*17;
+        const unsigned raw=block[0];
+        const float d=__half2float(__ushort_as_half(raw));
+        const char2 code=reinterpret_cast<const char2*>(block+1)[lane];
+        const bool finite=(raw&0x7c00u)!=0x7c00u;
+        const float wa=finite?hc_weight<true>(d*code.x):hc_weight<false>(d*code.x);
+        const float wb=finite?hc_weight<true>(d*code.y):hc_weight<false>(d*code.y);
+#pragma unroll
+        for(int t=0;t<T;++t) {
+            const unsigned x=reinterpret_cast<const unsigned*>(m.a[t].ws.xq)[j*128+tid];
+            a[t]+=__uint_as_float(x<<16)*wa;
+            b[t]+=__uint_as_float(x&0xffff0000u)*wb;
+        }
+    }
+    __shared__ float partial[T][8];
+#pragma unroll
+    for(int t=0;t<T;++t) {
+#pragma unroll
+        for(int off=8;off;off>>=1) {
+            a[t]+=__shfl_down_sync(0xffffffffu,a[t],off,16);
+            b[t]+=__shfl_down_sync(0xffffffffu,b[t],off,16);
+        }
+        if(!lane) partial[t][tid/16]=a[t]+b[t];
+    }
+    __syncthreads();
+    if(tid<32) {
+#pragma unroll
+        for(int t=0;t<T;++t) {
+            const float sum=warp_sumf(tid<8?partial[t][tid]:0.f);
+            if(!tid) store_activation(m.a[t].ws.lq,blockIdx.x,silu_f(sum/4.f));
+        }
+    }
+}
+
+template <int T>
+void launch_verify_hc(const GrMultiArgs& m,cudaStream_t stream) {
+    gr_norm_multi_kernel<<<4*T,THREADS,0,stream>>>(m);
+    static const bool paired=[] {
+        const char* p=std::getenv("STRATA_QWEN4_VERIFY_HC_PAIR");
+        return p && p[0]=='1' && !p[1];
+    }();
+    bool aligned=paired;
+    if(paired) for(int t=0;t<T;++t)
+        aligned=aligned && !(reinterpret_cast<uintptr_t>(m.a[t].ws.xq)&3u);
+    if(aligned) gr_verify_down_pair<T><<<256,128,0,stream>>>(m);
+    else gr_down_multi_kernel<uint16_t,T,true><<<256,THREADS,0,stream>>>(m);
+    gr_verify_gate_q6<T><<<1+8192/(THREADS/16),THREADS,0,stream>>>(m);
 }
 
 template <typename Activation>
@@ -1134,6 +1361,30 @@ bool gr_read_multi_supported(const GrShapes& s, int n_tok) noexcept {
     return n_tok >= 2 && n_tok <= MAX_GR_TOKENS && s.n_embd > 0 && s.hc > 0 && s.hc_lr > 0 &&
            s.n_embd <= INT_MAX && s.hc <= INT_MAX && s.hc_lr <= INT_MAX &&
            s.hc * s.n_embd <= INT_MAX;
+}
+
+bool gr_verify_packed_supported() noexcept {
+    return !native_mmvf && !fp32_activations;
+}
+
+void gr_verify_packed(const GrReadMultiArgs* rows, int tokens, const float* norm,
+                      const void* down_q8, const void* up_q6, const uint16_t* inject,
+                      void* stream) {
+    if (!gr_verify_packed_supported() || !rows || !norm || !down_q8 || !up_q6 || !inject ||
+        !stream || tokens<2 || tokens>4)
+        throw std::invalid_argument("invalid Qwen4 packed HC verification window");
+    GrMultiArgs m{};
+    m.T=tokens; m.hc=4; m.n_embd=2048; m.hc_dim=8192; m.hc_lr=256; m.eps=1e-6f;
+    m.w_norm=norm; m.w_inject=inject;
+    m.w_down=static_cast<const uint16_t*>(down_q8);
+    m.w_up=static_cast<const uint16_t*>(up_q6);
+    std::copy_n(rows,tokens,m.a);
+    auto st=static_cast<cudaStream_t>(stream);
+    if (tokens==2) launch_verify_hc<2>(m,st);
+    else if (tokens==3) launch_verify_hc<3>(m,st);
+    else launch_verify_hc<4>(m,st);
+    const auto e=cudaGetLastError();
+    if (e!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
 }
 
 namespace {

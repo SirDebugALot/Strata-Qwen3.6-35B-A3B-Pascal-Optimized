@@ -197,7 +197,7 @@ def timed_llama(exe, model, ids, ctx, n, label, out, options):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=ROOT / "qwen4-35b-a3b-iq2-server.json", type=Path)
-    parser.add_argument("--llama", required=True, type=Path)
+    parser.add_argument("--llama", type=Path, help="llama-server executable (required for llama runs)")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--contexts", nargs="+", type=int, default=[4096, 8192, 16384])
     parser.add_argument("--tasks", nargs="+", choices=["news", "code"], default=["news", "code"])
@@ -208,6 +208,8 @@ def main():
                         default="-ngl 99 -ncmoe 40 --moe-cache-mib 1024 "
                                 "--moe-cache-cpu-share 0 -fa off -b 2048 -ub 512")
     opts = parser.parse_args()
+    if "llama" in opts.engines and opts.llama is None:
+        parser.error("--llama is required when benchmarking llama.cpp")
     if not 1 <= opts.generate <= 512:
         parser.error("--generate must be between 1 and 512 to fit the reserved context space")
     out = opts.output.resolve()
@@ -239,10 +241,11 @@ def main():
                 row.update(engine=engine, context=ctx, task=task, input_tokens=len(ids),
                            requested_tokens=opts.generate, prompt_sha256=digest(json.dumps(ids).encode()))
                 row.update(prefill_tps=len(ids)*1000/row["prompt_ms"],
-                           decode_tps=row["generated"]*1000/row["decode_ms"])
+                           decode_tps=((row["generated"]-1)*1000/row["decode_ms"]
+                                       if row["decode_ms"] and row["generated"] > 1 else None))
                 path.write_text(json.dumps(row, indent=2, ensure_ascii=False), encoding="utf8")
                 print(label, "done", row["generated"],
-                      round(row["prefill_tps"], 2), round(row["decode_tps"], 2), flush=True)
+                      round(row["prefill_tps"], 2), round(row["decode_tps"], 2) if row["decode_tps"] is not None else "n/a", flush=True)
 
 
 if __name__ == "__main__":

@@ -63,12 +63,23 @@ def main():
     parser.add_argument("--cache-mb", type=int, metavar="MIB",
                         help="GPU expert cache budget in MiB. -1 uses available VRAM (default), "
                              "0 disables caching, and a positive number caps the cache.")
-    parser.add_argument("--vram-reserve-mib", type=int, metavar="MIB",
-                        help="Total VRAM to leave free in MiB. By default the engine reserves "
-                             "16 MiB if the GPU display is inactive and 96 MiB if active or unknown.")
+    reserve = parser.add_mutually_exclusive_group()
+    reserve.add_argument("--max-vram", action="store_true",
+                        help="Try additional decode expert pages against physical VRAM on Windows. "
+                             "Stop when local residency stops growing.")
+    reserve.add_argument("--vram-reserve-mib", type=int, metavar="MIB",
+                        help="Explicit CUDA headroom in MiB. WDDM headroom counts toward the default "
+                             "of 16 MiB if display inactive or 96 MiB otherwise.")
     parser.add_argument("--prompt-batch", type=int, metavar="ROWS",
                         help="Upper bound for a prompt tile. The engine fits each request to free VRAM.")
     parser.add_argument("--max-context", type=int, metavar="TOKENS", help="Context limit including generated tokens.")
+    parser.add_argument("--mtp-drafts", type=int, choices=(0, 1, 2, 3),
+                        help="In-file MTP drafts. Defaults to 2 for UD-IQ3_S up to 32K, otherwise 0. "
+                             "Use 0 for Prompt Lookup and conversation prefix caching.")
+    parser.add_argument("--mtp-dynamic", action="store_true",
+                        help="Test draft depths up to --mtp-drafts and choose by time per returned token.")
+    parser.add_argument("--mtp-prefix", action="store_true",
+                        help="Force full rollback snapshots (~63 MiB per extra row). IQ3_S uses a compact journal by default.")
     parser.add_argument("--port", type=int)
     parser.add_argument("--no-open", action="store_true")
     parser.add_argument("--write-config", type=Path, help="save a ready-to-use server JSON and exit")
@@ -79,6 +90,8 @@ def main():
         parser.error("--max-context must be between 1 and 131072.")
     if opts.cache_mb is not None and not -1 <= opts.cache_mb <= 2**31 - 1:
         parser.error("--cache-mb must be -1, 0 or a positive MiB limit up to 2147483647.")
+    if opts.max_vram and opts.cache_mb == 0:
+        parser.error("--max-vram requires the expert cache. Omit --cache-mb 0.")
     if opts.vram_reserve_mib is not None and not 0 <= opts.vram_reserve_mib <= 2**31 - 1:
         parser.error("--vram-reserve-mib must be between 0 and 2147483647.")
     try:
@@ -91,7 +104,15 @@ def main():
 
     cfg = json.loads(PRESET.read_text(encoding="utf-8"))
     cfg["model_name"] = model_name
-    if model_name.upper() == "QWEN4-35B-A3B-UD-IQ3_S":
+    iq3_s = model_name.upper() == "QWEN4-35B-A3B-UD-IQ3_S"
+    context = opts.max_context or int(cfg["args"][cfg["args"].index("--max-context") + 1])
+    # The MTP block allocates separate history for the full context. Keep
+    # the tested long-context and other quant profiles unless explicitly set.
+    if opts.mtp_drafts is None:
+        opts.mtp_drafts = 2 if iq3_s and context <= 32768 else 0
+    if (opts.mtp_dynamic or opts.mtp_prefix) and opts.mtp_drafts < 2:
+        parser.error("--mtp-dynamic and --mtp-prefix require --mtp-drafts 2 or 3.")
+    if iq3_s:
         # The native planner reduces this ceiling to the unread prompt and
         # the device budget after KV growth. Verification has its own window.
         cfg["args"][cfg["args"].index("--prompt-batch") + 1] = "16384"
@@ -166,12 +187,76 @@ def main():
             "STRATA_QWEN4_SHARED_SWIGLU_Q8": "1",
             "STRATA_QWEN4_GDN_NORM_Q8": "1",
         })
+    if opts.mtp_drafts:
+        cfg["env"].update({
+            "STRATA_QWEN4_PROMPT_LOOKUP": "0",
+            "STRATA_QWEN4_MTP_SPEC": "1",
+            "STRATA_QWEN4_MTP_DRAFTS": str(opts.mtp_drafts),
+            "STRATA_QWEN4_MTP_COUPLED": "1",
+            "STRATA_QWEN4_MTP_AUTO_DISABLE": "0",
+            "STRATA_QWEN4_MTP_COMPACT_WORKSPACE": "1",
+            "STRATA_QWEN4_MTP_INDEXER_JOURNAL": "1",
+            "STRATA_QWEN4_MTP_AVX_EXPERTS": "1",
+        })
+        if iq3_s:
+            # Only greedy drafts use the short output projection. The target
+            # and probability-based drafts keep the complete vocabulary.
+            cfg["env"].update({
+                "STRATA_QWEN4_VERIFY_SSM": "1",
+                "STRATA_QWEN4_VERIFY_QSA": "1",
+                "STRATA_QWEN4_VERIFY_HC": "1",
+                "STRATA_QWEN4_VERIFY_SHARED": "1",
+                "STRATA_QWEN4_VERIFY_GROUP": "1",
+                "STRATA_QWEN4_MTP_ELASTIC": "1",
+                "STRATA_QWEN4_MTP_DRAFT_VOCAB": "65536",
+                "STRATA_QWEN4_MTP_DRAFT_PAGES": "2",
+                "STRATA_QWEN4_MTP_TAIL_BATCH": "1",
+                "STRATA_QWEN4_MTP_PACK_TILE": "1",
+                "STRATA_QWEN4_MTP_EH_MMQ": "1",
+                "STRATA_QWEN4_MTP_HC_GEMM": "1",
+                "STRATA_QWEN4_MTP_STATE_ONLY": "1",
+                "STRATA_QWEN4_MTP_DRAFT_QUEUE": "1",
+                "STRATA_QWEN4_MTP_AVX_MULTI": "1",
+                "STRATA_QWEN4_MTP_IQ4_PAIR": "1",
+                "STRATA_QWEN4_MTP_IQ3_PAIR": "1",
+                "STRATA_QWEN4_MTP_MMVQ": "1",
+                "STRATA_QWEN4_MTP_TILE": "1",
+                "STRATA_QWEN4_VERIFY_QUEUE": "1",
+                "STRATA_QWEN4_VERIFY_CHUNKS": "4",
+                "STRATA_QWEN4_VERIFY_SCAN": "1",
+                "STRATA_QWEN4_VERIFY_PUBLISH": "1",
+                "STRATA_QWEN4_VERIFY_EARLY_HITS": "1",
+                "STRATA_QWEN4_VERIFY_COMBINE": "1",
+                "STRATA_QWEN4_VERIFY_CPU_Q8": "1",
+                "STRATA_QWEN4_VERIFY_HC_PAIR": "1",
+                "STRATA_QWEN4_VERIFY_CACHE_RING": "1",
+                "STRATA_QWEN4_VERIFY_CACHE_WC": "1",
+                "STRATA_QWEN4_VERIFY_EARLY_FILL": "1",
+                "STRATA_QWEN4_VERIFY_ROUTER_TILE": "1",
+                "STRATA_QWEN4_PAIR_IQ_ROWS": "1",
+                "STRATA_QWEN4_MTP_GU_FAST": "1",
+                "STRATA_QWEN4_VERIFY_Q4_MULTI": "1",
+                "STRATA_QWEN4_VERIFY_COMPACT_ACT": "1",
+                "STRATA_QWEN4_MTP_DOWN_PAIR": "1",
+                "STRATA_QWEN4_MTP_DOWN_Q4": "1",
+                "STRATA_QWEN4_VERIFY_SHARE_Q8": "1",
+                "STRATA_QWEN4_VERIFY_FLUSH": "1",
+                "STRATA_QWEN4_VERIFY_SPARSE": "1",
+            })
+            if opts.mtp_drafts > 1 and not opts.mtp_prefix:
+                cfg["env"]["STRATA_QWEN4_MTP_JOURNAL_GDN"] = "1"
+        if opts.mtp_dynamic:
+            cfg["env"]["STRATA_QWEN4_MTP_DYNAMIC"] = "1"
+        if opts.mtp_prefix:
+            cfg["env"]["STRATA_QWEN4_MTP_PREFIX"] = "1"
     if opts.prompt_batch is not None:
         cfg["args"][cfg["args"].index("--prompt-batch") + 1] = str(opts.prompt_batch)
     if opts.max_context is not None:
         cfg["args"][cfg["args"].index("--max-context") + 1] = str(opts.max_context)
     if opts.cache_mb is not None:
         cfg["args"][cfg["args"].index("--cache-mb") + 1] = str(opts.cache_mb)
+    if opts.max_vram:
+        cfg["args"].append("--max-vram")
     if opts.vram_reserve_mib is not None:
         cfg["args"] += ["--vram-reserve-mib", str(opts.vram_reserve_mib)]
     cfg["args"] = ["--model", str(model), *cfg["args"]]

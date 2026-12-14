@@ -10,6 +10,10 @@ import re
 import bench_qwen4_pascal as bench
 
 
+def profile_env(cfg):
+    return {k: v for k, v in cfg.get("env", {}).items() if k.startswith("STRATA_QWEN4_")}
+
+
 def run(cfg, llama, tokenizer, template, out, ctx, task, profile, engine, warm, llama_cache_mib):
     limit = 768 if warm else ctx - 512
     ids = bench.prompt_ids(tokenizer, template, task, limit)
@@ -30,7 +34,15 @@ def run(cfg, llama, tokenizer, template, out, ctx, task, profile, engine, warm, 
         if engine == "strata":
             expected = bench.server.engine_args(cfg)
             expected[expected.index("--max-context") + 1] = str(ctx)
+            # Speculation lives in the environment, so the command line
+            # alone cannot distinguish the MTP and Prompt Lookup profiles.
             same_run = saved == expected
+            if "strata_env" in row:
+                same_run = same_run and row["strata_env"] == profile_env(cfg)
+            else:
+                log = (out / (label + ".engine.log")).read_text(encoding="utf8", errors="replace")
+                mtp = cfg.get("env", {}).get("STRATA_QWEN4_MTP_SPEC") == "1"
+                same_run = same_run and ("MTP speculation" in log) == mtp
         else:
             same_run = (saved[0] == str(llama) and saved[saved.index("-m") + 1] == model
                         and saved[saved.index("--moe-cache-mib") + 1] == str(llama_cache_mib))
@@ -42,6 +54,7 @@ def run(cfg, llama, tokenizer, template, out, ctx, task, profile, engine, warm, 
     print(label, "start", len(ids), flush=True)
     if engine == "strata":
         row = bench.timed_strata(cfg, ids, ctx, n, label, out)
+        row["strata_env"] = profile_env(cfg)
         kv = "int8"
         marker = rf"Qwen4 QSA storage: kv={kv} layers=10 context={ctx}\b"
         if profile != "preset" and row["engine_stats"].get("drafts_offered", 0):
@@ -109,6 +122,9 @@ def main():
         if key.startswith("STRATA_QWEN4_"):
             del os.environ[key]
     cfg = json.loads(opts.config.read_text(encoding="utf-8-sig"))
+    if "q8" in opts.profiles and profile_env(cfg).get("STRATA_QWEN4_MTP_SPEC") == "1":
+        parser.error("The fixed-budget q8 profile requires an export with --mtp-drafts 0. "
+                     "Use --profiles preset for the MTP configuration.")
     if "--global-kv-q8" not in cfg["args"]:
         parser.error("Use the Qwen4 Pascal INT8 KV preset")
     tok, template = bench.server.load_frontend(cfg, out)
@@ -132,7 +148,9 @@ def main():
         return
     fields = ("profile engine kv context task input_tokens generated requested_tokens "
               "prefill_tps decode_tps prompt_ms decode_ms first_token_s finish prompt_sha256").split()
-    with (out / "results.csv").open("w", newline="", encoding="utf8") as f:
+    # A mismatched resume must not truncate a previous successful matrix.
+    partial = out / "results.csv.partial"
+    with partial.open("w", newline="", encoding="utf8") as f:
         writer = csv.DictWriter(f, fields, extrasaction="ignore", lineterminator="\n")
         writer.writeheader()
         for ci, ctx in enumerate(opts.contexts):
@@ -149,6 +167,7 @@ def main():
                             raise RuntimeError("Mismatched input IDs")
                         writer.writerow(row)
                         f.flush()
+    partial.replace(out / "results.csv")
 
 
 if __name__ == "__main__":

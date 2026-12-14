@@ -50,6 +50,7 @@ struct QsaGateTile {
     int first = 0;
     int tokens = 0;
     bool identity_q8_pair = false; // Only when both rows attend to a causal identity prefix.
+    bool decode_order = false; // Verification must use the same splits and reductions as single-row decode.
 };
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,

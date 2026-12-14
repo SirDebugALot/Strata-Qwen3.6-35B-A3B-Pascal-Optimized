@@ -1,5 +1,7 @@
 # Qwen4 UD-IQ3_S long-context prefill on Pascal
 
+> These results predate the two-draft preset. See the [new 4K–64K comparison with MTP on and off](qwen4-mtp-benchmark.md) for the current source build. The v0.2.5 launcher already has MTP off. Omit `--mtp-drafts 0` with that launcher.
+
 These measurements come from development builds leading to v0.2.5. They used the same weights as the [final 4K–16K comparison](qwen4-pascal-benchmark.md). We kept this six-request sweep together because the output limit, workloads and selected tile size are consistent. A [later 32K news test](qwen4-iq3s-round8.md) reached 244.40 tok/s prefill and 17.06 tok/s decode with 200 generated tokens. That shorter test has a different generation limit.
 
 [Round seven](qwen4-iq3s-round7.md) repeats the near-full 32K news workload and checks automatic resizing under live GPU memory pressure.
@@ -59,7 +61,7 @@ From the project root on Windows, build the unified SM61 engine, then use the fi
 ```powershell
 $model = 'D:\models\UD-IQ3_S\Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf'
 $python = '.\.venv\Scripts\python.exe'
-& $python tools\run_qwen4_pascal.py $model --max-context 131072 --write-config .\long.json
+& $python tools\run_qwen4_pascal.py $model --max-context 131072 --mtp-drafts 0 --write-config .\long.json
 & $python tools\bench_qwen4_kv.py --strata-only --profiles preset --no-prime --config .\long.json --contexts 32768 65536 131072 --tasks news code --output .\long-results
 ```
 

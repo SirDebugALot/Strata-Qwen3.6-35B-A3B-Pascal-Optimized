@@ -116,6 +116,15 @@ static void test_qwen4_cache_plan() {
         try { (void)parse_cache_mib(bad); } catch(const std::invalid_argument&) { rejected=true; }
         check(rejected, "invalid cache size accepted");
     }
+    check(qwen4_net_reserve(16,4096,3403)==0 && qwen4_net_reserve(96,4096,3403)==0 &&
+          qwen4_net_reserve(96,4096,4064)==64 && qwen4_net_reserve(96,4096,0)==96 &&
+          qwen4_net_reserve(96,4096,4097)==96, "WDDM headroom credit");
+    check(qwen4_physical_room(6*memory_mib,true)==0 &&
+          qwen4_physical_room(128*memory_mib,true)==120*memory_mib &&
+          qwen4_physical_room(128*memory_mib,false)==32*memory_mib, "max VRAM guard");
+    check(qwen4_local_growth(100,116,32,32,16) && !qwen4_local_growth(100,100,32,48,16) &&
+          !qwen4_local_growth(100,116,32,33,16) && !qwen4_local_growth(100,98,10,9,16),
+          "max VRAM rejects migration and shared-only allocations");
     Qwen4CachePlan plan;
     const auto estimate=[](int rows){return size_t(100+rows);};
     check(plan.prompt_room(64*memory_mib,16*memory_mib)==0 &&

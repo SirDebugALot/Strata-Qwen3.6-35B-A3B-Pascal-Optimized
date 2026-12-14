@@ -21,7 +21,11 @@ For [other tested quantizations and exact GGUF downloads](docs/qwen4-quant-compa
 RUN-QWEN4-PASCAL.bat "D:\models\UD-IQ3_S\Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf"
 ```
 
-Open [local chat on port 8005](http://127.0.0.1:8005/) after the ready message. The [launcher](tools/run_qwen4_pascal.py) detects UD-IQ3_S and grows the KV cache in 4,096-token steps. The [16K preset](presets/qwen4-pascal-iq2-xxs.json) uses INT8 KV, adaptive expert caching and Prompt Lookup with MTP off. See the [benchmark and model hashes](docs/qwen4-pascal-benchmark.md).
+Open [local chat on port 8005](http://127.0.0.1:8005/) after the ready message. The [launcher](tools/run_qwen4_pascal.py) applies quant-specific settings to the [16K preset](presets/qwen4-pascal-iq2-xxs.json). UD-IQ3_S uses INT8 KV in 4,096-token steps and an adaptive GPU expert cache. See the [tested model hashes](docs/qwen4-pascal-benchmark.md#exact-model-files).
+
+**Check your version.** The v0.2.5 ZIP uses Prompt Lookup and has MTP off. The newer source launcher enables two MTP drafts by default for UD-IQ3_S through 32K. Other quants and longer contexts keep Prompt Lookup. Use the launcher and engine from the same build.
+
+With the newer launcher, append `--mtp-drafts 0` for multi-turn chat. This allows the engine to reuse matching conversation prefixes when KV placement permits. MTP prepares the draft block for the full input on each turn. Use `--mtp-drafts 2` to request the [measured MTP configuration](docs/qwen4-mtp-benchmark.md) explicitly.
 
 ### Long prompts in v0.2.5
 
@@ -33,11 +37,11 @@ RUN-QWEN4-PASCAL.bat "D:\models\UD-IQ3_S\Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.g
 
 Use `32768` for 32K or `131072` for 128K. Leave `--prompt-batch` unset to let the engine fit a tile to available VRAM. The [32K–128K study](docs/qwen4-long-prefill.md) used 48 GB of system RAM with a 4 GB GPU. At 128K the engine kept six of ten KV layers in system RAM. This allowed a 130,541-token input but increased PCIe traffic during generation. Close other GPU workloads if memory is tight.
 
-See the [4K–16K results](docs/qwen4-pascal-benchmark.md) and [kernel and cache experiments](docs/qwen4-iq3s-round10.md).
+See the [4K–64K MTP comparison](docs/qwen4-mtp-benchmark.md), [v0.2.5 results](docs/qwen4-pascal-benchmark.md) and [kernel and cache experiments](docs/qwen4-iq3s-round10.md).
 
 **Expert cache** defaults to automatic sizing (`--cache-mb -1`). Strata uses available VRAM after model and workspace allocations. It can preload all supported routed experts when they fit. On larger cards, leave the default in place. To cap usage, append a positive MiB value such as `--cache-mb 2048`. Use `--cache-mb 0` to disable the GPU expert cache.
 
-At startup, Strata checks display activity through NVML using the CUDA device's PCI bus ID. It leaves **16 MiB** free for an inactive display and **96 MiB** for active or unknown status. Override the total headroom separately with `--vram-reserve-mib 16` or another nonnegative MiB value. Lowering it cannot fit more experts if all are already resident.
+Automatic mode accounts for existing WDDM headroom before applying the 16 MiB (inactive display) or 96 MiB (active or unknown) reserve. You can set a manual CUDA reserve with `--vram-reserve-mib N`. Newer source builds also accept `--max-vram` to probe extra decode expert pages against measured Windows local memory usage. This optional mode can raise paging risk. It respects positive cache caps and cannot be combined with `--cache-mb 0` or `--vram-reserve-mib`. The v0.2.5 ZIP uses the older reserve policy and lacks this switch.
 
 Use the executable and launcher from the same ZIP. Earlier native Qwen4 builds treated `-1` as cache off. Regenerate saved configurations after upgrading. For UD-IQ3_S, export a fresh config with `--write-config` so the launcher includes the quant-specific kernel and cache settings. Changing `--cache-mb` alone leaves the older kernel choices in place.
 

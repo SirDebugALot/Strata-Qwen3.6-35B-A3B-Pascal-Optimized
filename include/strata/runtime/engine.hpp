@@ -53,6 +53,7 @@ struct Options {
     bool qwen36_pascal = false;
     bool no_adapt = false;
     std::string profile_save, dump_logits;
+    bool qwen4_max_vram = false; // opportunistic expert growth during decode only
     bool reserve_explicit = false; // native Qwen4 otherwise chooses by display state
 };
 struct Sampling {

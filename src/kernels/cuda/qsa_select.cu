@@ -842,7 +842,7 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
 }
 
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                    const QsaShapes& s, int32_t* ids, void* stream) {
+                    const QsaShapes& s, int32_t* ids, void* stream, bool verify) {
     // keys in registers when every query's blocks fit (contexts up to ~135K cells); the same ids. STRATA_TOPK_OLD=1:
     // the kernel that reads them from memory on every pass
     static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
@@ -869,8 +869,13 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     }();
     // Decode allocates max_cells / 4 + 2 score slots (4098 at 16K).
     // The register capacity, not the prefill cutoff, bounds this variant.
-    const bool scalar=nq==1 && scalar_selection_enabled();
-    if ((scalar || (compact && nq>=8)) && max_blocks<=2048)
+    const bool small_verify=verify && nq>=2 && nq<=4;
+    const bool scalar=(nq==1 && scalar_selection_enabled()) || small_verify;
+    // Verification supplies the active score pitch, not the full context capacity.
+    // Keep the same radix and tie rules, but avoid 1024 threads x 33 keys at 2K.
+    if (small_verify && max_blocks<=256*3)
+        block_topk_reg_kernel<256,3,true><<<(unsigned)nq,256,0,(cudaStream_t)stream>>>(scores, steps, max_blocks, cap, ids);
+    else if ((scalar || (compact && nq>=8)) && max_blocks<=2048)
         block_topk_reg_kernel<256,8><<<(unsigned)nq,256,0,(cudaStream_t)stream>>>(scores, steps, max_blocks, cap, ids);
     else if ((scalar && max_blocks<=256*17) || (compact && nq>=8 && max_blocks<=4097))
         block_topk_reg_kernel<256,17><<<(unsigned)nq,256,0,(cudaStream_t)stream>>>(scores, steps, max_blocks, cap, ids);

@@ -533,8 +533,12 @@ __global__ void __launch_bounds__(THREADS) attn_identity_pair_chunk_kernel(
 __global__ void attn_merge_warp33(const float* __restrict__ part_acc,
                                   const float* __restrict__ part_m,
                                   const float* __restrict__ part_l,
-                                  float* __restrict__ attn) {
+                                  float* __restrict__ attn, long long stride=0) {
     constexpr int G=8, splits=33;
+    part_acc+=blockIdx.z*stride;
+    part_m+=blockIdx.z*stride;
+    part_l+=blockIdx.z*stride;
+    attn+=blockIdx.z*16*HD;
     constexpr unsigned mask=0xffffffffu;
     const int h=blockIdx.y, lane=threadIdx.x&31;
     const int d=blockIdx.x*blockDim.x+threadIdx.x;
@@ -668,7 +672,8 @@ static bool qsa_opt(const char* name) {
 template<int G>
 static void striped_batch(dim3 grid,cudaStream_t st,const float* q,QsaAttnPools pools,
                           const int* ids,const int* steps,int heads,int page,float scale,
-                          float* acc,float* m,float* l,int chunks,int cap,long long stride,long long pitch) {
+                          float* acc,float* m,float* l,int chunks,int cap,long long stride,long long pitch,
+                          bool decode_order=false) {
     static const bool wide=qsa_opt("STRATA_QWEN4_QSA_V8");
     static const bool thin=qsa_opt("STRATA_QWEN4_QSA_ROW32");
     auto launch=[&]<int N,bool Compact>() {
@@ -685,7 +690,7 @@ static void striped_batch(dim3 grid,cudaStream_t st,const float* q,QsaAttnPools 
             static const bool pair=qsa_opt("STRATA_QWEN4_QSA_VALUE_PAIR");
             // The smaller CTA amortizes scale loads across columns on
             // batched prompts. A single query needs the extra warps.
-            if(pair && grid.z>1) {
+            if(pair && grid.z>1 && !decode_order) {
                 if(reduce4) {
                     static const bool prob4=qsa_opt("STRATA_QWEN4_QSA_PROB4");
                     static const bool stage_v=qsa_opt("STRATA_QWEN4_QSA_VSCALE");
@@ -806,7 +811,7 @@ static void qsa_decode_attn_batch_impl(const float* q, const QsaAttnPools& pools
     static const bool use4=qsa_opt("STRATA_QWEN4_QSA_PAGE4");
     static const bool big=qsa_opt("STRATA_QWEN4_QSA_CHUNK128");
     const bool tuned=kv_mode==1 && G==8 && striped_q8_enabled() && s.page_size==4 &&
-                     s.n_head_kv==2 && !gate.identity_q8_pair && n_q>1;
+                     s.n_head_kv==2 && !gate.identity_q8_pair && !gate.decode_order && n_q>1;
     const bool two=tuned && big && cap>=128;
     const int cells=two?128:CHUNK;
     const int n_chunks=int((cap+cells-1)/cells);
@@ -835,22 +840,31 @@ static void qsa_decode_attn_batch_impl(const float* q, const QsaAttnPools& pools
     else if (kv_mode==1 && gate.identity_q8_pair && G==8 && s.n_head_kv==2 && n_q%2==0) {
         pair_q8_chunk<<<dim3(n_chunks,2,n_q/2),THREADS,0,st>>>(q,pools,steps,(int)s.page_size,
             part_acc,part_m,part_l,n_chunks,stride);
-    } else if (kv_mode == 1 && G==8 && striped_q8_enabled())
-        striped_batch<G>(grid,st,q,pools,ids,steps,(int)s.n_head_kv,(int)s.page_size,
-                         scale,part_acc,part_m,part_l,n_chunks,(int)cap,stride,ids_stride);
-    else if (kv_mode == 1)
+    } else if (kv_mode == 1 && G==8 && striped_q8_enabled()) {
+        static const bool reuse_keys=qsa_opt("STRATA_QWEN4_QSA_DECODE_KEYS");
+        if(gate.decode_order && !(reuse_keys && s.page_size==4 && s.n_head_kv==2))
+            attn_chunk_kernel<1,G,true><<<grid,THREADS,0,st>>>(q,pools,ids,steps,(int)s.n_head_kv,
+                (int)s.page_size,scale,part_acc,part_m,part_l,n_chunks,(int)cap,stride,ids_stride);
+        else
+            striped_batch<G>(grid,st,q,pools,ids,steps,(int)s.n_head_kv,(int)s.page_size,
+                             scale,part_acc,part_m,part_l,n_chunks,(int)cap,stride,ids_stride,gate.decode_order);
+    } else if (kv_mode == 1)
         attn_chunk_kernel<1, G><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride, ids_stride);
     else
         attn_chunk_kernel<0, G><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride, ids_stride);
     static const bool shared=qsa_opt("STRATA_QWEN4_QSA_MERGE_SHARED");
+    static const bool warp_merge=qsa_opt("STRATA_QWEN4_QSA_WARP_MERGE");
     const dim3 merge((unsigned)s.n_head,(unsigned)n_q);
     if(gate.packed) {
         if(G!=8 || s.n_head!=16) throw std::invalid_argument("packed QSA requires 16 query heads");
         if(two) attn_merge_kernel<8,false,true><<<merge,HD,0,st>>>(part_acc,part_m,part_l,n_chunks,nullptr,stride,gate);
         else qsa_merge_gated_q8(scratch,gate.q_full,gate.packed,(int)cap,gate.first,(int)n_q,gate.tokens,stream);
-    } else if(shared && G==8 && n_chunks<=64)
+    } else if(gate.decode_order && warp_merge && kv_mode==1 && G==8 &&
+              s.n_head_kv==2 && s.page_size==4 && n_chunks==33)
+        attn_merge_warp33<<<dim3(HD/64,16,(unsigned)n_q),64,0,st>>>(part_acc,part_m,part_l,attn,stride);
+    else if(!gate.decode_order && shared && G==8 && n_chunks<=64)
         attn_merge_kernel<G,true><<<merge,HD,0,st>>>(part_acc,part_m,part_l,n_chunks,attn,stride);
     else
         attn_merge_kernel<G><<<merge,HD,0,st>>>(part_acc,part_m,part_l,n_chunks,attn,stride);

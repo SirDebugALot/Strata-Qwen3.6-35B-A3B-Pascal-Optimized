@@ -14,6 +14,10 @@ namespace strata::kernels::cpu {
 bool iq256_gu_separate(int type,const uint8_t* gate,const uint8_t* up,size_t stride,
                        int width,const void* activation,float* ff,int begin,int end);
 
+/// Two Qwen4 verification rows for one IQ3_S expert. On fallback ff is untouched.
+bool iq256_qwen4_gu_multi(int type, const uint8_t* gate, const uint8_t* up, size_t stride,
+                          int width, const void* const* acts, int nt, float* const* ff, int begin, int end);
+
 bool iq256_supported(int ggml_type) noexcept;
 /// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]), rows [r0, r1); gate rows at blob, up rows at blob + up_off.
 void iq256_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,

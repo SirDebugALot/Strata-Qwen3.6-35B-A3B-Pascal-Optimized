@@ -236,7 +236,20 @@ __global__ void qwen4_fused_decode_ffn_kernel(const float* cpu_parts,const float
     qwen4_fused_ffn_row<true>(cpu_parts,gpu_parts,gpu_mask,row);
 }
 
+__global__ void verify_combine_kernel(const float* cpu,const float* gpu,Qwen4VerifyFfn tile) {
+    const int t=blockIdx.y;
+    const int offset=t*8*2048;
+    qwen4_fused_ffn_row<true>(cpu+offset,gpu+offset,tile.masks[t],tile.rows[t]);
+}
+
 }  // namespace
+
+void qwen4_verify_combine(const float* cpu,const float* gpu,const Qwen4VerifyFfn& tile,int count,void* stream) {
+    if(count<1 || count>4) throw std::invalid_argument("invalid verification FFN count");
+    verify_combine_kernel<<<dim3(8,count),256,0,static_cast<cudaStream_t>(stream)>>>(cpu,gpu,tile);
+    const auto e=cudaGetLastError();
+    if(e!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+}
 
 void shared_expert_set_native_bf16(bool enabled) { native_bf16 = enabled; }
 

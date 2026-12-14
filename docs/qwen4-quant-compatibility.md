@@ -83,10 +83,10 @@ The Pascal preset requests `STRATA_QWEN4_MMQ_GROUP_EXPERTS=auto`. At startup, af
 
 ## Reproduce a run
 
-After setting up the runtime, run these commands in Command Prompt from the extracted package or the built repository. Choose fresh config and output names for each run.
+After setting up the runtime, run these commands in Command Prompt from the extracted package or the built repository. Choose fresh config and output names for each run. For the v0.2.5 launcher, omit `--mtp-drafts 0` since it already has MTP off.
 
 ```bat
-.venv\Scripts\python.exe tools\run_qwen4_pascal.py "D:\models\UD-IQ3_S" --write-config iq3-s.json
+.venv\Scripts\python.exe tools\run_qwen4_pascal.py "D:\models\UD-IQ3_S" --mtp-drafts 0 --write-config iq3-s.json
 .venv\Scripts\python.exe tools\check_qwen4_quant.py iq3-s.json iq3-s-results
 ```
 

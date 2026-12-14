@@ -1,5 +1,7 @@
 # Qwen4-35B-A3B UD-IQ3_S on a GTX 1050 Ti Mobile
 
+> These results predate the two-draft preset. See the [new 4K–64K comparison with MTP on and off](qwen4-mtp-benchmark.md) for the current source build. The v0.2.5 launcher already has MTP off. Omit `--mtp-drafts 0` with that launcher.
+
 December 14, 2026 · [12 measurements](../bench/results/qwen4-pascal-v0.2.5.csv) · [Strata engine source](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/commit/40f7c7ae81c2a79ac08205e092e5ef8824fc3b9f) · [llama.cpp b13171](https://github.com/ggml-org/llama.cpp/releases/tag/b13171) · [32K through 128K](qwen4-long-prefill.md)
 
 The Windows v0.2.5 engine reached **244.47–271.69 tok/s prefill** and **16.37–17.59 tok/s decode**. We reran Strata on the same laptop and matched all six input lengths and token ID hashes to the [archived llama.cpp measurements](../bench/results/qwen4-pascal-2026-12-14.csv). Both engines used the same Unsloth UD-IQ3_S shards and 8-bit KV. The llama.cpp binary was not rerun.
@@ -102,7 +104,7 @@ $model = "D:\models\UD-IQ3_S\Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf"
 $out = "D:\bench\iq3s-01"
 $env:CUDA_CACHE_PATH = (New-Item -ItemType Directory -Force "$out\cuda-cache").FullName
 $env:CUDA_CACHE_MAXSIZE = "2147483647"
-& $py tools/run_qwen4_pascal.py $model --write-config "$out\preset.json"
+& $py tools/run_qwen4_pascal.py $model --mtp-drafts 0 --write-config "$out\preset.json"
 & $py tools/bench_qwen4_kv.py --config "$out\preset.json" --profiles preset `
   --strata-only --output "$out\runs"
 & $py tools/bench_qwen4_kv.py --config "$out\preset.json" --profiles preset `

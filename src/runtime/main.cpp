@@ -152,7 +152,8 @@ int main(int argc, char** argv) {
                           "--qwen4-backend native (default) or llama.cpp (requires an explicitly built diagnostic adapter)\n"
                           "--draft-model FILE --expert-profile FILE --vram-reserve-mib N --cache-mb N\n"
                           "Native Qwen --cache-mb: -1 auto (default), 0 off, positive MiB cap\n"
-                          "Qwen4 --vram-reserve-mib: total headroom (default 16 MiB if display inactive, 96 otherwise)\n"
+                          "Qwen4 --max-vram: probe physical VRAM for extra resident decode experts\n"
+                          "Qwen4 --vram-reserve-mib: manual CUDA headroom (auto credits WDDM headroom)\n"
                           "--qwen36-pascal: use the published Qwen3.6 Pascal cache policy\n"
                           "--profile-save FILE: resume and save Qwen3.6 routing counts separately from the seed\n"
                           "--no-adapt --dump-logits FILE: Qwen3.6 cache training and first-token diagnostics\n"
@@ -185,6 +186,7 @@ int main(int argc, char** argv) {
                 options.reserve_mib = parse_reserve_mib(value());
                 options.reserve_explicit = true;
             }
+            else if (flag == "--max-vram") options.qwen4_max_vram = true;
             else if (flag == "--cache-mb") options.cache_mib = parse_cache_mib(value());
             else if (flag == "--stage-mib") options.stage_mib = std::stoi(value());
             else if (flag == "--stage-ahead") options.stage_ahead = std::stoi(value());

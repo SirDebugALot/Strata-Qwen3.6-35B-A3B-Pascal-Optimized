@@ -56,10 +56,12 @@ def main():
     parser.add_argument("--keep-first", action="store_true",
                         help="compare row-zero snapshot and original replay with a fixed cache")
     parser.add_argument("--phases", action="store_true",
-                        help="test single-stream VRAM reuse with the default 16K UD-IQ3_S config")
+                        help="test single-stream VRAM reuse with the 16K UD-IQ3_S --mtp-drafts 0 config")
     args = parser.parse_args()
-    args.out.mkdir(parents=True, exist_ok=False)
     cfg = json.loads(args.config.read_text(encoding="utf-8-sig"))
+    if cfg["env"].get("STRATA_QWEN4_MTP_SPEC") == "1":
+        parser.error("This test needs Prompt Lookup. Export a config with --mtp-drafts 0.")
+    args.out.mkdir(parents=True, exist_ok=False)
     cfg["env"]["STRATA_QWEN4_VRAM_TRACE"] = "1"
     if args.phases:
         check_phases(cfg, args.out)

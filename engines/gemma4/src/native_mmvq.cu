@@ -242,6 +242,21 @@ __device__ __forceinline__ float q5_q8_dot_impl(
     return dm5f.x * sumf_d - dm5f.y * sumf_m;
 }
 
+struct Q5VectorHeader { half2 dm; unsigned sm; };
+
+__device__ __forceinline__ Q5VectorHeader q5_vector_header(const Q5KBlock* bq5, int bq8_offset) {
+    // The Q5_K block stride is 176 bytes. At an aligned base the whole
+    // header is one vector load. Gather two scale and two minimum bytes.
+    static_assert(sizeof(Q5KBlock) == 176);
+    const uint4 header = *reinterpret_cast<const uint4*>(bq5);
+    const unsigned selector = (bq8_offset & 2) ? 0x7632u : 0x5410u;
+    const unsigned base = __byte_perm(header.y, header.z, selector);
+    const unsigned low = __byte_perm(header.w, header.w >> 4, selector);
+    const unsigned sm = bq8_offset < 4 ? (base & 0x3f3f3f3fu) :
+        ((base >> 2) & 0x30303030u) | (low & 0x0f0f0f0fu);
+    return {*reinterpret_cast<const half2*>(&header.x), sm};
+}
+
 template<int SumStride = 0, bool VectorHeader = false>
 __device__ __forceinline__ float q5_q8_dot(const Q5KBlock* __restrict__ bq5,
                                           const Q81Block* __restrict__ bq8, int iqs,
@@ -259,16 +274,8 @@ __device__ __forceinline__ float q5_q8_dot(const Q5KBlock* __restrict__ bq5,
     vh[1] = qh[4] >> bq8_offset;
 
     if constexpr (VectorHeader) {
-        // The Q5_K block stride is 176 bytes. At an aligned base the
-        // whole header (d, dmin and 12 scale bytes) is one vector load.
-        // Each selector gathers two scale bytes and two minimum bytes.
-        static_assert(SumStride != 0 && sizeof(Q5KBlock) == 176);
-        const uint4 header = *reinterpret_cast<const uint4*>(bq5);
-        const unsigned selector = (bq8_offset & 2) ? 0x7632u : 0x5410u;
-        const unsigned base = __byte_perm(header.y, header.z, selector);
-        const unsigned low = __byte_perm(header.w, header.w >> 4, selector);
-        const unsigned sm = bq8_offset < 4 ? (base & 0x3f3f3f3fu) :
-            ((base >> 2) & 0x30303030u) | (low & 0x0f0f0f0fu);
+        static_assert(SumStride != 0);
+        const auto header = q5_vector_header(bq5, bq8_offset);
         int sums[2];
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -278,9 +285,8 @@ __device__ __forceinline__ float q5_q8_dot(const Q5KBlock* __restrict__ bq5,
             sums[i] = v.z;
             d8[i] = __int_as_float(v.w);
         }
-        const auto* scale = reinterpret_cast<const uint8_t*>(&sm);
-        return q5_q8_dot_impl<true>(vl, vh, u, scale, scale + 2,
-            *reinterpret_cast<const half2*>(&header.x), d8, sums);
+        const auto* scale = reinterpret_cast<const uint8_t*>(&header.sm);
+        return q5_q8_dot_impl<true>(vl, vh, u, scale, scale + 2, header.dm, d8, sums);
     }
 
     const uint16_t* scales = reinterpret_cast<const uint16_t*>(bq5->scales);
@@ -918,14 +924,15 @@ __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
 }
 
 #if !defined(__HIPCC__)
-// Qwen4 Q6_K, 512 or 2048 inputs per row. A warp reads each 210-byte block in
+// Qwen4 Q6_K, an even count of blocks per row. A warp reads each 210-byte block in
 // two aligned transactions at the instruction level (32 and 21 dwords).
 // An odd block starts two bytes before its nominal base. Each even block
 // reads two bytes from the paired odd block, so neither edge crosses a
 // row boundary. Preserve the original lane's codes, scale pair and Q8_1.
+struct Q6Packet { int vl, vh; float d; int8_t scales[5]; };
+
 template<bool Odd>
-__device__ __forceinline__ float q6_q8_packet(const uint32_t* __restrict__ row, int k,
-                                               const Q81Block* __restrict__ x, int lane) {
+__device__ __forceinline__ Q6Packet q6_weight_packet(const uint32_t* __restrict__ row, int k, int lane) {
     constexpr unsigned mask = 0xffffffffu;
     const uint32_t* src = row + k * sizeof(Q6KBlock) / sizeof(uint32_t);
     const uint32_t first = src[lane];
@@ -941,11 +948,18 @@ __device__ __forceinline__ float q6_q8_packet(const uint32_t* __restrict__ row, 
     vh >>= 2 * ((lane % 16) / 8);
     const int offset = 8 * (lane / 16) + (lane % 16) / 4 + (Odd ? 2 : 0);
     const int shift = 8 * (offset % 4);
-    int8_t scales[5];
-    scales[0] = int8_t(__shfl_sync(mask, tail, 16 + offset / 4) >> shift);
-    scales[4] = int8_t(__shfl_sync(mask, tail, 17 + offset / 4) >> shift);
+    Q6Packet pkt{int(vl), int(vh)};
+    pkt.scales[0] = int8_t(__shfl_sync(mask, tail, 16 + offset / 4) >> shift);
+    pkt.scales[4] = int8_t(__shfl_sync(mask, tail, 17 + offset / 4) >> shift);
     const uint32_t last = __shfl_sync(mask, tail, 20);
-    const float d = __half2float(__ushort_as_half(uint16_t(last >> (Odd ? 16 : 0))));
+    pkt.d = __half2float(__ushort_as_half(uint16_t(last >> (Odd ? 16 : 0))));
+    return pkt;
+}
+
+template<bool Odd>
+__device__ __forceinline__ float q6_q8_packet(const uint32_t* __restrict__ row, int k,
+                                               const Q81Block* __restrict__ x, int lane) {
+    const auto pkt = q6_weight_packet<Odd>(row,k,lane);
     const int bq8_offset = 4 * (lane / 16) + (lane % 16) / 8;
     int u[2];
     float d8[2];
@@ -954,7 +968,7 @@ __device__ __forceinline__ float q6_q8_packet(const uint32_t* __restrict__ row, 
         u[i] = reinterpret_cast<const int*>(x[bq8_offset + 2 * i].qs)[lane % 8];
         d8[i] = __low2float(x[bq8_offset + 2 * i].ds);
     }
-    return q6_q8_dot_impl<true>(int(vl), int(vh), u, scales, d, d8);
+    return q6_q8_dot_impl<true>(pkt.vl, pkt.vh, u, pkt.scales, pkt.d, d8);
 }
 #endif
 
@@ -1733,6 +1747,130 @@ void launch_q4_metadata(const Q4KBlock* w, const Q4KMetadata* meta, const Q81Blo
         native_q4_k_metadata_kernel<NCOLS><<<blocks, dim3(WARP,WARPS), 0, stream>>>(w,meta,x,y,n_in,n_out);
 }
 
+#if defined(STRATA_QWEN4_EXPERTS) && !defined(__HIPCC__)
+// SM61 verifier. Each warp owns one output row and applies one unpacked
+// weight block across all candidate tokens. The four logical warps retain
+// their original dot order, including k+4 for Q6_K and k+8 for Q5_K.
+// No transpose, cross-warp partials or scratch allocation between layers.
+template<class F, int Cols, int Width, int Rows>
+__launch_bounds__(Rows * WARP, 2)
+__global__ void qwen4_verify_k_rows(const typename F::Block* __restrict__ w,
+                                    const Q81Block* __restrict__ inputs,
+                                    float* __restrict__ out, int n_out) {
+    constexpr bool q6 = std::is_same_v<F,Q6KTraits>;
+    constexpr int blocks = Width / QK, stride = Width / 8;
+    static_assert(Cols >= 2 && Cols <= 4 && (Width == 2048 || Width == 4096 || (q6 && Width == 512)));
+    // One int4 supplies all activation data for each Q6 dot or half a Q5
+    // dot. Each CTA stages the columns once for its eight output rows.
+    __shared__ int4 tile[Cols * stride];
+    const int lane = int(threadIdx.x), warp = int(threadIdx.y);
+    for (int i = warp * WARP + lane; i < Cols * stride; i += Rows * WARP) {
+        const int col = i / stride, p = i % stride;
+        const auto* x = inputs + col * (Width / Q8K);
+        if constexpr (q6) {
+            const auto* a = x + (p / 32) * 8 + 4 * ((p % 32) / 16) + (p % 16) / 8;
+            tile[i] = make_int4(reinterpret_cast<const int*>(a[0].qs)[p % 8],
+                                reinterpret_cast<const int*>(a[2].qs)[p % 8],
+                                __float_as_int(__low2float(a[0].ds)),
+                                __float_as_int(__low2float(a[2].ds)));
+        } else {
+            const int q = p % (Width / 16);
+            const auto& a = x[(q / 4) * 2 + p / (Width / 16)];
+            const auto* bytes = reinterpret_cast<const int*>(a.qs) + q % 4;
+            const int lo = bytes[0], hi = bytes[4];
+            const int sum = STRATA_DP4A(0x01010101, lo, STRATA_DP4A(0x01010101, hi, 0));
+            tile[i] = make_int4(lo,hi,sum,__float_as_int(__low2float(a.ds)));
+        }
+    }
+    __syncthreads();
+    // The activation is immutable until all the assigned rows finish. A
+    // grid-stride warp can reuse it without another CTA barrier. At a full
+    // grid each warp still has just one row.
+    for (int row = int(blockIdx.x) * Rows + warp; row < n_out; row += int(gridDim.x) * Rows) {
+        const auto* weights = w + std::size_t(row) * blocks;
+        float sum[Cols] = {};
+#pragma unroll 2
+        for (int group = 0; group < (blocks < WARPS ? blocks : WARPS); ++group) {
+            float partial[Cols] = {};
+#pragma unroll
+            for (int k = group * (WARP / F::T) + lane / F::T; k < blocks; k += F::BPI) {
+                if constexpr (q6) {
+                    const auto* words = reinterpret_cast<const uint32_t*>(weights);
+                    const auto pkt = (group & 1) ? q6_weight_packet<true>(words,k,lane)
+                                                 : q6_weight_packet<false>(words,k,lane);
+#pragma unroll
+                    for (int c=0; c<Cols; ++c) {
+                        const int4 v = tile[c * stride + k * WARP + lane];
+                        const int u[] = {v.x,v.y};
+                        const float d[] = {__int_as_float(v.z),__int_as_float(v.w)};
+                        partial[c] += q6_q8_dot_impl<true>(pkt.vl,pkt.vh,u,pkt.scales,pkt.d,d);
+                    }
+                } else {
+                    const auto* block = weights + k;
+                    const int offset = 2 * ((lane % 16) / 4);
+                    const auto* ql = reinterpret_cast<const int*>(block->qs + 16 * offset) + lane % 4;
+                    const auto* qh = reinterpret_cast<const int*>(block->qh) + lane % 4;
+                    const int vl[] = {ql[0],ql[4]}, vh[] = {qh[0] >> offset,qh[4] >> offset};
+                    const auto header = q5_vector_header(block,offset);
+                    const auto* scale = reinterpret_cast<const uint8_t*>(&header.sm);
+#pragma unroll
+                    for (int c=0; c<Cols; ++c) {
+                        const int at = c * stride + 16 * k + lane % 16;
+                        const int4 a = tile[at], b = tile[at + Width/16];
+                        const int u[] = {a.x,a.y,b.x,b.y}, sums[] = {a.z,b.z};
+                        const float d[] = {__int_as_float(a.w),__int_as_float(b.w)};
+                        partial[c] += q5_q8_dot_impl<true>(vl,vh,u,scale,scale+2,header.dm,d,sums);
+                    }
+                }
+            }
+#pragma unroll
+            for (int c=0; c<Cols; ++c) sum[c] += partial[c];
+        }
+#pragma unroll
+        for (int c=0; c<Cols; ++c) {
+            const float value = warp_sum(sum[c]);
+            if (lane == 0) out[std::size_t(c)*n_out + row] = value;
+        }
+    }
+}
+
+template<class F, int Cols>
+bool qwen4_verify_k_launch(const typename F::Block* w, const Q81Block* x, float* out,
+                            int width, int n_out, cudaStream_t stream) {
+    constexpr bool q6 = std::is_same_v<F,Q6KTraits>;
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_QWEN4_MTP_MMVQ");
+        return v && v[0] && !v[1] ? v[0]-'0' : 0;
+    }();
+    if ((mode != 1 && mode != (q6 ? 6 : 5)) ||
+        (reinterpret_cast<std::uintptr_t>(w) & (q6 ? 3u : 15u))) return false;
+    constexpr int rows = 8;
+    const dim3 threads(WARP, rows);
+    static const int tile = [] {
+        const char* v = std::getenv("STRATA_QWEN4_MTP_TILE");
+        return v && v[0] && !v[1] ? v[0]-'0' : 0;
+    }();
+    // 1 = automatic, 3 = vocabulary only, 5/6 = just that K format.
+    // 2,4,8 select a maximum number of rows per warp. Keep enough CTAs
+    // for the smaller projections and never enlarge the original grid.
+    const unsigned full = (unsigned(n_out) + rows - 1) / rows;
+    unsigned groups = 1;
+    if (tile == 1 || tile == (q6 ? 6 : 5) || (tile == 3 && n_out == 248320))
+        groups = n_out >= 8192 ? 8u : n_out >= 4096 ? 4u : 2u;
+    else if (tile == 2 || tile == 4 || tile == 8) groups = unsigned(tile);
+    const unsigned blocks = full <= 128 ? full : std::max(128u, (full + groups - 1) / groups);
+    if (width == 2048)
+        qwen4_verify_k_rows<F,Cols,2048,rows><<<blocks,threads,0,stream>>>(w,x,out,n_out);
+    else if (width == 4096)
+        qwen4_verify_k_rows<F,Cols,4096,rows><<<blocks,threads,0,stream>>>(w,x,out,n_out);
+    else if constexpr (q6) {
+        if (width != 512) return false;
+        qwen4_verify_k_rows<F,Cols,512,rows><<<blocks,threads,0,stream>>>(w,x,out,n_out);
+    } else return false;
+    return true;
+}
+#endif
+
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
@@ -1745,6 +1883,11 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         return;
     }
     const dim3 threads(WARP, WARPS);
+#if defined(STRATA_QWEN4_EXPERTS) && !defined(__HIPCC__)
+    if constexpr (NCOLS <= 4 && (std::is_same_v<F,Q5KTraits> || std::is_same_v<F,Q6KTraits>)) {
+        if (qwen4_verify_k_launch<F,NCOLS>(w,x,y,n_in,n_out,s)) return;
+    }
+#endif
     // the PAIR arguments, unused here (launch_pdl passes every parameter)
     const typename F::Block* const no_w2 = nullptr;
     float* const no_y2 = nullptr;

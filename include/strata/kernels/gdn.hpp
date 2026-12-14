@@ -90,6 +90,21 @@ void gdn_step_sequence(float* state, const float* qkv, const float* gate, const 
                        float* output, int tokens, const GdnShapes& shape, void* stream,
                        bool gate_is_precomputed_decay = false);
 
+/// Exact Qwen4 verification scan. qkv has T x 8192 raw inputs, modified in
+/// place. On return first_snapshot, when provided, contains 128*128*32
+/// recurrent and 3*8192 convolution floats after token zero, on device.
+/// Each optional journal records a later row's rank-one state update.
+inline constexpr int qwen4_gdn_journal_floats=2048+4096+32;
+void qwen4_gdn_verify_sequence(float* state, float* conv_state, float* qkv, const float* conv_weights,
+                               const float* decay, const float* beta, float* output, float* first_snapshot,
+                               int tokens, float epsilon, float q_scale, void* stream,
+                               float* second_journal=nullptr, float* third_journal=nullptr);
+/// Restore the second (or third) committed row from a short verification
+/// window. The live state still holds that window's final convolution tail.
+void qwen4_gdn_restore_journal(float* state, const float* first_snapshot,
+                               const float* second_journal, const float* third_journal,
+                               int tokens, int layers, void* stream);
+
 /// Experimental 32-token chunk scan for Qwen4 prefill on SM61. The FP32 math
 /// is algebraically equivalent to gdn_step_sequence but changes accumulation
 /// order; callers must keep it opt-in and validate output parity.

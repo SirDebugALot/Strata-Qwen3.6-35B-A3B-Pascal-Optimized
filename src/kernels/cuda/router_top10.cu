@@ -59,6 +59,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 namespace strata::kernels {
 namespace {
@@ -200,13 +201,83 @@ __device__ __forceinline__ RouteKey warp_best(RouteKey v) {
     return v;
 }
 
-template<bool Publish>
+// Match q8k_quant_avx2: round the multiply separately, then apply the
+// reference mantissa trick. Only the low byte is consumed by the IQ kernels.
+__device__ __forceinline__ unsigned cpu_q8_byte(float x,float scale) {
+    const float r=__fadd_rn(__fmul_rn(x,scale),12582912.f);
+    const int v=int(__float_as_uint(r)&0x007fffffu)-0x00400000;
+    return unsigned(v<127?v:127)&255u;
+}
+__device__ __forceinline__ unsigned cpu_q8_word(float4 x,float scale) {
+    return cpu_q8_byte(x.x,scale) | (cpu_q8_byte(x.y,scale)<<8) |
+           (cpu_q8_byte(x.z,scale)<<16) | (cpu_q8_byte(x.w,scale)<<24);
+}
+__device__ __forceinline__ float cpu_q8_first(float4 v,float amax) {
+    return fabsf(v.x)==amax?v.x:fabsf(v.y)==amax?v.y:fabsf(v.z)==amax?v.z:v.w;
+}
+__device__ __forceinline__ float cpu_q8_max(float4 v) {
+    return fmaxf(fmaxf(fabsf(v.x),fabsf(v.y)),fmaxf(fabsf(v.z),fabsf(v.w)));
+}
+
+// One warp per contiguous 256-value block. Keep the full FP32 projection
+// arena for the shared and GPU experts. Only the mapped CPU view changes:
+// 2048 natural-order bytes then eight FP32 d values in the original row.
+__device__ __forceinline__ void publish_cpu_q8(const float4* src, float4* packed,
+                                               float* host,int warp,int lane) {
+    constexpr unsigned mask=0xffffffffu;
+    const int i=warp*64+lane;
+    const float4 a=src[i],b=src[i+32];
+    packed[i]=a;
+    packed[i+32]=b;
+    const float ma=cpu_q8_max(a),mb=cpu_q8_max(b);
+    float m=fmaxf(0.f,fmaxf(ma,mb));
+#pragma unroll
+    for(int off=16;off;off>>=1) m=fmaxf(m,__shfl_xor_sync(mask,m,off));
+    unsigned q0=0,q1=0;
+    float d=0.f;
+    if(m>0.f) {
+        // Pick the signed first maximum. The first 128 elements have
+        // priority over any equal-magnitude value in the second half.
+        const unsigned lo=__ballot_sync(mask,ma==m),hi=__ballot_sync(mask,mb==m);
+        const int winner=__ffs(lo?lo:hi)-1;
+        const float mx=__shfl_sync(mask,cpu_q8_first(lo?a:b,m),winner);
+        const float scale=__fdiv_rn(-127.f,mx);
+        d=__fdiv_rn(1.f,scale);
+        q0=cpu_q8_word(a,scale);
+        q1=cpu_q8_word(b,scale);
+    }
+    auto* words=reinterpret_cast<unsigned*>(host);
+    words[i]=q0;
+    words[i+32]=q1;
+    if(!lane) host[512+warp]=d;
+}
+
+template<bool Publish, bool Verify=false, bool CpuQ8=false>
 __global__ void qwen4_router_kernel(const float* logits, int* ids, float* weights,
                                     const float4* x, float4* mapped_x,
-                                    int32_t* mapped_ids, float* mapped_weights) {
+                                    int32_t* mapped_ids, float* mapped_weights,
+                                    VerifyRouterTile tile={}, float4* packed=nullptr) {
     const int e = threadIdx.x, lane = e & 31, warp = e >> 5;
-    const int base = blockIdx.x * 8;
-    const float value = logits[blockIdx.x * 256 + e];
+    const int base = Verify ? 0 : blockIdx.x * 8;
+    if constexpr (Verify) {
+        const int t=blockIdx.x;
+        logits=tile.logits[t];
+        ids=tile.ids[t];
+        weights=tile.weights[t];
+        // Place two 1024-float stripes in the shared projection arena and
+        // in mapped host memory while computing this token's top eight.
+        const auto* src=reinterpret_cast<const float4*>(tile.x[t]);
+        if constexpr (CpuQ8) {
+            publish_cpu_q8(src,packed+t*512,reinterpret_cast<float*>(mapped_x)+t*2048,warp,lane);
+        } else {
+            const auto a=src[e], b=src[e+256];
+            packed[t*512+e]=a;
+            packed[t*512+e+256]=b;
+            mapped_x[t*512+e]=a;
+            mapped_x[t*512+e+256]=b;
+        }
+    }
+    const float value = logits[(Verify ? 0 : blockIdx.x * 256) + e];
     if constexpr (Publish) {
         // Each thread publishes eight activation elements while the CTA
         // prepares the route. The consumer waits for cudaEventSynchronize.
@@ -270,6 +341,7 @@ __global__ void qwen4_router_kernel(const float* logits, int* ids, float* weight
         const float scale = float(double(selected[e]) / normalizer);
         ids[base + e] = id;
         weights[base + e] = scale;
+        if constexpr (Verify) mapped_ids[blockIdx.x*8+e]=id;
         if constexpr (Publish) {
             mapped_ids[e] = id;
             mapped_weights[e] = scale;
@@ -278,6 +350,19 @@ __global__ void qwen4_router_kernel(const float* logits, int* ids, float* weight
 }
 
 }  // namespace
+
+void qwen4_verify_router(const VerifyRouterTile& tile, int count, float* packed,
+                         float* mapped_x, int32_t* mapped_ids, void* stream, bool cpu_q8) {
+    if(cpu_q8)
+        qwen4_router_kernel<false,true,true><<<count,256,0,static_cast<cudaStream_t>(stream)>>>(
+            nullptr,nullptr,nullptr,nullptr,reinterpret_cast<float4*>(mapped_x),
+            mapped_ids,nullptr,tile,reinterpret_cast<float4*>(packed));
+    else qwen4_router_kernel<false,true><<<count,256,0,static_cast<cudaStream_t>(stream)>>>(
+        nullptr,nullptr,nullptr,nullptr,reinterpret_cast<float4*>(mapped_x),
+        mapped_ids,nullptr,tile,reinterpret_cast<float4*>(packed));
+    const auto status=cudaGetLastError();
+    if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
 
 void qwen4_router_publish(const float* logits, int* ids, float* weights, const float* x,
                           float* mapped_x, int32_t* mapped_ids, float* mapped_weights, void* stream) {

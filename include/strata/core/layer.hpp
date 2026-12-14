@@ -43,6 +43,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace strata::runtime { class Qwen4Ple; }
@@ -450,6 +451,7 @@ struct QsaPrefillBuffers {
     int32_t* host_pos_k = nullptr;///< per-QSA-layer pinned K RoPE-position rows
     int host_staging_layers = 0;   ///< number of independent host staging slices
     int capacity = 0;
+    uint64_t attn_scratch_floats = 0; ///< split-K storage available to the MTP state-only pass
 };
 constexpr int kQsaPrefillTileDefault = 128;
 constexpr int kQsaPrefillTileMax = 256;
@@ -483,10 +485,16 @@ uint64_t qsa_buffers_init(const ModelGeometry& g, int64_t max_cells, void* base,
 bool qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base,
                const QsaState& st, const QsaBuffers& b, const float* x, float* out, void* stream,
                std::string& err, float* dump = nullptr);
+/// Append one accepted position to the first MTP layer's resident K/V and indexer.
+bool qsa_mtp_append(const WeightTable& tables, const ModelGeometry& g, int64_t pos,
+                    const QsaState& st, const QsaBuffers& b, const float* mixed, void* stream, std::string& err);
 bool qsa_layer_prefill_eligible(const WeightTable& tables, int64_t layer, int tokens);
+/// MTP prompt catch-up needs only K/V and the indexer. For state_only, pass
+/// scratch.mixed as input, reserve a resident KV pool and omit the output.
 bool qsa_layer_prefill(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base,
                        const QsaState& st, const QsaBuffers& b, const float* mixed, float* out, int tokens,
-                       QsaPrefillBuffers& scratch, void* stream, std::string& err, float* const* dumps = nullptr);
+                       QsaPrefillBuffers& scratch, void* stream, std::string& err, float* const* dumps = nullptr,
+                       bool state_only = false);
 
 // ================================ THE DOORBELL ================================
 
@@ -751,6 +759,48 @@ bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t 
                      const MoEBuffers& mb, int64_t k, const BlockBuffers& bb, void* stream, std::string& err,
                      const Doorbell* db = nullptr, const PleRun* ple = nullptr, int half = 0,
                      int stage_prefix = 0, bool skip_shared = false, bool skip_mixer_gr_read = false);
+
+/// Small Qwen4 verification windows share QKV and gate weights. Run block_layer_pre half 3
+/// for every row first, preserving any layer-1 PLE history snapshot immediately after row 0.
+/// Project into an aligned device arena of gdn_verify_bytes(tokens) bytes, then consume
+/// each row in order with gdn_verify_row followed by block_layer_pre half 4. The caller
+/// may checkpoint GDN state between rows. The arena stays live through the last row.
+uint64_t gdn_verify_bytes(int tokens);
+bool gdn_verify_eligible(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int tokens);
+bool gdn_verify_project(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
+                        const BlockBuffers* bb, int tokens, void* scratch, void* stream, std::string& err);
+bool gdn_verify_row(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
+                    const GdnBuffers& gb, const BlockBuffers& bb, int row, int tokens,
+                    void* scratch, void* stream, std::string& err, bool defer_output = false);
+/// Replace all deferred gdn_verify_row calls after gdn_verify_project. The
+/// optional device snapshot stores state + convolution for this layer only.
+/// False with an empty error permits a scalar fallback before any mutation.
+bool gdn_verify_scan(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
+                     const GdnBuffers& gb, const BlockBuffers* bb, int tokens, void* scratch,
+                     float* first_snapshot, void* stream, std::string& err,
+                     float* second_journal=nullptr, float* third_journal=nullptr);
+
+/// With deferred GDN output, or for QSA, use verify_mixer_bytes(tokens) bytes. Run
+/// all causal rows in order before verify_mixer_output, then run half 4 for each row.
+/// QSA needs a distinct pinned step and position upload for each asynchronous row.
+/// host_rows points to the verifier's otherwise unused 2048-float host slab per row.
+uint64_t verify_mixer_bytes(int tokens);
+bool gdn_verify_output_eligible(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int tokens);
+bool qsa_verify_eligible(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int tokens);
+bool qsa_verify_project(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
+                        const BlockBuffers* bb, int tokens, void* scratch, void* stream, std::string& err);
+bool qsa_verify_row(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos,
+                    int32_t pos_base, const QsaState& qs, const QsaBuffers& qb, const BlockBuffers& bb,
+                    int row, int tokens, void* scratch, void* host_rows, void* stream, std::string& err);
+/// Alternative to all qsa_verify_row calls after qsa_verify_project. Calls save_state
+/// on the same stream immediately after each indexer append. False with no error
+/// means no work was submitted and the caller can still run the scalar path.
+bool qsa_verify_sparse(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos,
+                       int32_t pos_base, const QsaState& qs, const QsaBuffers& qb, const BlockBuffers* bb,
+                       int tokens, void* scratch, void* host_rows, void* stream, std::string& err,
+                       const std::function<void(int)>& save_state);
+bool verify_mixer_output(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
+                         const BlockBuffers* bb, int tokens, void* scratch, void* stream, std::string& err);
 
 /// Layer-major GDN mixer path for a short Qwen4 prefill tile. Each token's hyper-connection read (and layer-1
 /// PLE update) is prepared first, then QKV/gate/output projections are batched while the GDN recurrence stays

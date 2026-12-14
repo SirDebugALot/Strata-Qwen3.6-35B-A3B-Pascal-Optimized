@@ -339,7 +339,7 @@ static bool gdn_layer_impl(const WeightTable& tables, const ModelGeometry& g, in
                            const float* mixed, float* out, void* stream, std::string& err,
                            const float* pre_qkv, const float* pre_z, float* capture_y,
                            float* pre_alpha, float* pre_beta) {    const LayerView v(tables, layer);    const int64_t C = g.ssm_conv_channels;
-if (pre_z) cudaMemcpyAsync(b.z,pre_z,(size_t)g.ssm_value_dim*sizeof(float),cudaMemcpyDeviceToDevice,(cudaStream_t)stream);
+const float* z_input = pre_z ? pre_z : b.z;
 // ---- resolve.  Every one of these was shape-checked by `check_layer` at load time, so a miss here is a
 //      NAME problem and not a geometry one, and the message says which name.
 const WeightRef* w_qkv = v.get("attn_qkv.weight");    const WeightRef* w_gate = v.get("attn_gate.weight");    const WeightRef* w_out = v.get("ssm_out.weight");    const WeightRef* w_alpha = v.get("ssm_alpha.weight");    const WeightRef* w_beta = v.get("ssm_beta.weight");    const WeightRef* w_conv = v.get("ssm_conv1d.weight");    const WeightRef* w_norm = v.get("ssm_norm.weight");    const WeightRef* w_dt = v.get("ssm_dt.bias");    const WeightRef* w_a = v.get("ssm_a");    const char* missing = !w_qkv ? "attn_qkv.weight" : !w_gate ? "attn_gate.weight"                          : !w_out ? "ssm_out.weight" : !w_alpha ? "ssm_alpha.weight"                          : !w_beta ? "ssm_beta.weight" : !w_conv ? "ssm_conv1d.weight"                          : !w_norm ? "ssm_norm.weight" : !w_dt ? "ssm_dt.bias"                          : !w_a ? "ssm_a" : nullptr;    if (missing) { err = v.name(missing) + " is missing"; return false; }
@@ -457,16 +457,17 @@ if (decode_ab) {
 if (!pre_z && !gemv_quantized(*w_gate, p_gate, f_gate, b.x_q8_0, b.x_q8k, b.z, g.n_embd, g.ssm_value_dim, v.name("attn_gate.weight"), stream, err, mixed,
                     w_qkv->native_data != nullptr && w_gate->native_data != nullptr)) return false;
 try {
-    if (fused_gdn) fused_gdn_step_norm(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, beta_values, b.z, ssm_norm, RMS_EPS, b.y,
+    if (fused_gdn) fused_gdn_step_norm(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, beta_values, z_input, ssm_norm, RMS_EPS, b.y,
                                        (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream);
-    else if (native_gdn_enabled()) native_gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
-    else gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
+    else if (native_gdn_enabled()) native_gdn_out_norm(b.o, z_input, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
+    else gdn_out_norm(b.o, z_input, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
 } catch (const std::exception& error) { err = v.name("gdn_out_norm") + ": " + error.what(); return false; }
 st_end(layer, 14, stream);
 // ---- 8. out = ssm_out @ y, whose activation is whatever THIS layer's `ssm_out` asks for
 st_begin(layer, 15, stream);
 if (capture_y) {
-    cudaMemcpyAsync(capture_y, b.y, (size_t) g.ssm_value_dim * sizeof(float), cudaMemcpyDeviceToDevice, st);
+    if (capture_y != b.y)
+        cudaMemcpyAsync(capture_y, b.y, (size_t) g.ssm_value_dim * sizeof(float), cudaMemcpyDeviceToDevice, st);
     st_end(layer, 15, stream);
     return true;
 }
@@ -478,6 +479,150 @@ bool gdn_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
                const float* mixed, float* out, void* stream, std::string& err) {
     return gdn_layer_impl(tables,g,layer,b,mixed,out,stream,err,nullptr,nullptr,nullptr,nullptr,nullptr);
 }
+
+uint64_t gdn_verify_bytes(int tokens) {
+    if (tokens < 2 || tokens > 4) return 0;
+    return size_t(tokens) * (8192 + 4096) * sizeof(float) + strata::kernels::native_q8_1_bytes(2048, tokens);
+}
+
+// Reuse the eight 2048-float expert slots per row on the verification stream.
+// The first 12288*T floats hold GDN [QKV | Z] or QSA [Q | K | V | spare].
+// The last 4096*T hold Q8_1 inputs, then the gated mixer results in FP32.
+// Once all causal rows are complete the first region is free for Q8_1 and out.
+uint64_t verify_mixer_bytes(int tokens) {
+    return tokens >= 2 && tokens <= 4 ? size_t(tokens) * 16384 * sizeof(float) : 0;
+}
+
+static float* verify_gated(void* scratch, int tokens) {
+    return static_cast<float*>(scratch) + 12288 * tokens;
+}
+
+static bool verify_weight(const WeightRef* w, int type, int in, int out) {
+    return w && w->native_data && w->native_type == type && w->ne0 == in && w->ne1 == out;
+}
+
+static void verify_quantize_inputs(const BlockBuffers* bb, int tokens, void* scratch, void* stream) {
+    using namespace strata::kernels;
+    auto* xq = reinterpret_cast<uint8_t*>(verify_gated(scratch, tokens));
+    const size_t stride = native_q8_1_bytes(2048);
+    for (int t = 0; t < tokens; ++t)
+        native_quantize_q8_1(bb[t].mixed, xq + t * stride, 2048, 1, stream);
+}
+
+bool gdn_verify_eligible(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int tokens) {
+    if (tokens < 2 || tokens > 4 || g_fused_gr || !strata::kernels::native_mmvq_multi_exact() ||
+        g.n_embd != 2048 || g.ssm_conv_channels != 8192 || g.ssm_value_dim != 4096 ||
+        layer < 0 || layer >= g.n_layers || is_qsa_layer(g, layer)) return false;
+    const LayerView v(tables, layer);
+    // Match the UD-IQ3_S projection pair. Other formats keep their scalar decode policy.
+    return verify_weight(v.get("attn_qkv.weight"), 13, 2048, 8192) &&
+           verify_weight(v.get("attn_gate.weight"), 13, 2048, 4096);
+}
+
+bool gdn_verify_output_eligible(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int tokens) {
+    return gdn_verify_eligible(tables, g, layer, tokens) &&
+           verify_weight(LayerView(tables, layer).get("ssm_out.weight"), 13, 4096, 2048);
+}
+
+bool gdn_verify_project(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
+                        const BlockBuffers* bb, int tokens, void* scratch, void* stream, std::string& err) {
+    using namespace strata::kernels;
+    if (!bb || !scratch || !gdn_verify_eligible(tables, g, layer, tokens)) {
+        err = "gdn_verify_project: missing buffers or unsupported projection pair";
+        return false;
+    }
+    const LayerView v(tables, layer);
+    const auto* qkv = v.get("attn_qkv.weight");
+    const auto* gate = v.get("attn_gate.weight");
+    auto* qkv_out = static_cast<float*>(scratch);
+    auto* z = qkv_out + tokens * g.ssm_conv_channels;
+    auto* xq = reinterpret_cast<uint8_t*>(z + tokens * g.ssm_value_dim);
+    try {
+        // The HC outputs live in distinct row slabs. Quantize directly into one
+        // contiguous Q8_1 tile and feed both projections from the same tile.
+        verify_quantize_inputs(bb, tokens, scratch, stream);
+        native_mmvq(qkv->native_type, qkv->native_data, xq, qkv_out, 2048, 8192, tokens, stream);
+        native_mmvq(gate->native_type, gate->native_data, xq, z, 2048, 4096, tokens, stream);
+    } catch (const std::exception& e) {
+        err = std::string("gdn_verify_project: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
+bool gdn_verify_scan(const WeightTable& tables,const ModelGeometry& g,int64_t layer,
+                     const GdnBuffers& gb,const BlockBuffers* bb,int tokens,void* scratch,
+                     float* first_snapshot,void* stream,std::string& err,
+                     float* second_journal,float* third_journal) {
+    using namespace strata::kernels;
+    err.clear();
+    if(!bb || !scratch || !stream || !gb.state || !gb.conv_state || !gb.qkv || !gb.h ||
+       gb.conv_out!=gb.qkv+8192 || !native_bf16_projections || native_gdn_enabled() ||
+       g.ssm_state_size!=128 || g.ssm_k_heads!=16 || g.ssm_v_heads!=32 || g.ssm_d_conv!=4 ||
+       !gdn_verify_output_eligible(tables,g,layer,tokens) ||
+       !qwen4_env_enabled("STRATA_QWEN4_CONV_NORM_DECODE") ||
+       !qwen4_env_enabled("STRATA_QWEN4_DECODE_AB")) return false;
+    const LayerView v(tables,layer);
+    const auto* alpha=v.get("ssm_alpha.weight");
+    const auto* beta=v.get("ssm_beta.weight");
+    const auto* conv=v.get("ssm_conv1d.weight");
+    const auto* dt=v.get("ssm_dt.bias");
+    const auto* ssm_a=v.get("ssm_a");
+    const auto* norm=v.get("ssm_norm.weight");
+    if(!alpha || !alpha->data || !beta || !beta->data || !conv || !conv->data ||
+       !dt || !dt->data || !ssm_a || !ssm_a->data || !norm || !norm->data) return false;
+    auto* qkv=static_cast<float*>(scratch);
+    const auto* z=qkv+8192*tokens;
+    auto* y=verify_gated(scratch,tokens);
+    // The scalar GDN buffers for QKV + conv_out are consecutive and idle
+    // after verification projected all inputs into the expert arena. They
+    // fit four 4096-float output rows. h holds the two small gate arrays.
+    auto* o=gb.qkv;
+    auto* decay=gb.h;
+    auto* betas=decay+32*tokens;
+    try {
+        // The gate-pair kernel expects token-major input. Group the mixed
+        // rows in the still unused gated-output span, then overwrite with Y.
+        for(int t=0;t<tokens;++t) {
+            const auto e=cudaMemcpyAsync(y+2048*t,bb[t].mixed,2048*sizeof(float),
+                                         cudaMemcpyDeviceToDevice,static_cast<cudaStream_t>(stream));
+            if(e!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+        }
+        bf16_gemv_qwen4_gate_pair(y,static_cast<const uint16_t*>(alpha->data),
+            static_cast<const uint16_t*>(beta->data),decay,betas,tokens,stream);
+        gdn_gate_beta_sequence(decay,betas,static_cast<const float*>(dt->data),
+            static_cast<const float*>(ssm_a->data),tokens,32,stream,true);
+        qwen4_gdn_verify_sequence(gb.state,gb.conv_state,qkv,static_cast<const float*>(conv->data),
+            decay,betas,o,first_snapshot,tokens,RMS_EPS,1.0f/std::sqrt(128.f),stream,
+            second_journal,third_journal);
+        gdn_out_norm_sequence(o,z,static_cast<const float*>(norm->data),y,tokens,32,128,RMS_EPS,stream);
+    } catch(const std::exception& e) {
+        err=std::string("gdn_verify_scan: ")+e.what();
+        return false;
+    }
+    return true;
+}
+
+bool gdn_verify_row(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
+                    const GdnBuffers& gb, const BlockBuffers& bb, int row, int tokens,
+                    void* scratch, void* stream, std::string& err, bool defer_output) {
+    if (!scratch || tokens < 2 || tokens > 4 || row < 0 || row >= tokens) {
+        err = "gdn_verify_row: invalid verification row";
+        return false;
+    }
+    const auto* qkv = static_cast<const float*>(scratch);
+    const auto* z = qkv + tokens * g.ssm_conv_channels;
+    GdnBuffers b = gb;
+    if (defer_output) b.y = verify_gated(scratch, tokens) + row * 4096;
+    if (!gdn_layer_impl(tables, g, layer, b, bb.mixed, bb.block_out, stream, err,
+                        qkv + row * g.ssm_conv_channels, z + row * g.ssm_value_dim,
+                        defer_output ? b.y : nullptr, nullptr, nullptr)) return false;
+    if (defer_output) return true;
+    const strata::kernels::GrShapes gs{g.n_embd, g.hc, g.hc_lr};
+    strata::kernels::gr_write(bb.R, bb.block_out, bb.inject, gs, bb.R, stream);
+    return true;
+}
+
 bool gdn_layer_prefill_eligible(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int tokens) {
     using namespace strata::kernels;
     if (tokens < 2 || tokens > kGdnPrefillTileMax || !native_mmvq_multi_exact()) return false;
@@ -1540,8 +1685,8 @@ uint64_t qsa_prefill_buffers_init(const ModelGeometry& g,int capacity,void* base
     b.q_batch=static_cast<float*>(take(attn_row));
     b.attn_batch=static_cast<float*>(take(attn_row));
     b.gated_batch=static_cast<float*>(take(attn_row));
-    b.attn_scratch=static_cast<float*>(take((uint64_t)kQsaPrefillAttentionBatch*
-        strata::kernels::qsa_decode_attn_scratch_floats(cap,s)*4));
+    b.attn_scratch_floats=(uint64_t)kQsaPrefillAttentionBatch*strata::kernels::qsa_decode_attn_scratch_floats(cap,s);
+    b.attn_scratch=static_cast<float*>(take(b.attn_scratch_floats*sizeof(float)));
     const int staging_layers=g.qsa_interval>0
         ? std::max(1,(int)((g.n_layers+g.qsa_interval-1)/g.qsa_interval)) : 1;
     const size_t host_rows=(size_t)host_capacity*(size_t)staging_layers;
@@ -1576,7 +1721,7 @@ void qsa_prefill_buffers_free(QsaPrefillBuffers& b) noexcept {
 // needs nothing from the layer it is called for beyond its index.
 static void dump_slot(float* dump, const ModelGeometry& g, int64_t layer, const float* src, uint64_t off,
                       uint64_t n, void* stream);
-static bool qsa_layer_impl(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base, const QsaState& st, const QsaBuffers& b, const float* x, float* out, void* stream, std::string& err, float* dump, const float* pre_k, const float* pre_v, const float* pre_qfull, bool prefill_dynamic_attn_capacity = false, float* deferred_output_projection = nullptr) {    using namespace strata::kernels;    const QsaShapes s = qsa_shapes(g);    const LayerView v(tables, layer);    const int64_t n_kv = pos + 1;    /* P7 audit: RoPE reads cos/sin row pos_base + pos, and the table holds max_cells rows. */    if ((int64_t) pos_base + pos >= st.max_cells || pos_base < 0) {        err = "qsa_layer: position " + std::to_string((long long) pos_base + pos) + " is outside the RoPE table (" + std::to_string((long long) st.max_cells) + " rows)";        return false;    }    const int64_t width = qsa_selection_width(n_kv, s);    const int64_t cap = qsa_selection_width(kTopkMaxCells, s);
+static bool qsa_layer_impl(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base, const QsaState& st, const QsaBuffers& b, const float* x, float* out, void* stream, std::string& err, float* dump, const float* pre_k, const float* pre_v, const float* pre_qfull, bool prefill_dynamic_attn_capacity = false, float* deferred_output_projection = nullptr, bool state_only = false) {    using namespace strata::kernels;    const QsaShapes s = qsa_shapes(g);    const LayerView v(tables, layer);    const int64_t n_kv = pos + 1;    /* P7 audit: RoPE reads cos/sin row pos_base + pos, and the table holds max_cells rows. */    if ((int64_t) pos_base + pos >= st.max_cells || pos_base < 0) {        err = "qsa_layer: position " + std::to_string((long long) pos_base + pos) + " is outside the RoPE table (" + std::to_string((long long) st.max_cells) + " rows)";        return false;    }    const int64_t width = qsa_selection_width(n_kv, s);    const int64_t cap = qsa_selection_width(kTopkMaxCells, s);
     if (!qsa_pool_fits(st, s, n_kv)) { err = "qsa_layer: KV pool too small"; return false; }
     const bool identity_selection = width == n_kv;
     // A shared scratch buffer can revisit a shorter prefix in the next
@@ -1602,9 +1747,9 @@ struct Req { const char* suf; };    const WeightRef* w_idxk = v.get("indexer.k_p
 // THE TWO BF16 PROJECTIONS: the arena holds them re-rounded to 2 B/elem, which is what `bf16_gemv` wants.
 // Reading one as f32 would walk 2x its length inside the arena without faulting.
 if (w_idxk->kind != WeightKind::Bf16InF32 || w_idxq->kind != WeightKind::Bf16InF32) {        err = v.name("indexer.*_proj.weight") + " must be engine form 1 (bf16); they are " +              std::to_string((int) w_idxk->kind) + " and " + std::to_string((int) w_idxq->kind);        return false;    }
-if (pre_k) cudaMemcpyAsync(b.kcur,pre_k,(size_t)g.n_head_kv*g.head_dim*sizeof(float),cudaMemcpyDeviceToDevice,(cudaStream_t)stream);
-    if (pre_v) cudaMemcpyAsync(b.vcur,pre_v,(size_t)g.n_head_kv*g.head_dim*sizeof(float),cudaMemcpyDeviceToDevice,(cudaStream_t)stream);
-    if (pre_qfull) cudaMemcpyAsync(b.q_full,pre_qfull,(size_t)g.n_head*2*g.head_dim*sizeof(float),cudaMemcpyDeviceToDevice,(cudaStream_t)stream);
+    if (pre_k && pre_k != b.kcur) cudaMemcpyAsync(b.kcur,pre_k,(size_t)g.n_head_kv*g.head_dim*sizeof(float),cudaMemcpyDeviceToDevice,(cudaStream_t)stream);
+    if (pre_v && pre_v != b.vcur) cudaMemcpyAsync(b.vcur,pre_v,(size_t)g.n_head_kv*g.head_dim*sizeof(float),cudaMemcpyDeviceToDevice,(cudaStream_t)stream);
+    if (pre_qfull && pre_qfull != b.q_full) cudaMemcpyAsync(b.q_full,pre_qfull,(size_t)g.n_head*2*g.head_dim*sizeof(float),cudaMemcpyDeviceToDevice,(cudaStream_t)stream);
 // ---- 1. the three activation formats, once each
 if (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data) {
         quantize_q8_K(x, b.x_q8k, g.n_embd, stream);
@@ -1677,6 +1822,9 @@ if (st.kv_hybrid) {
                                       st.cos_tab, st.sin_tab, stream);
         }
     }
+// A resident MTP append already completed every persistent state update.
+// Query selection and attention only produce the next prediction.
+if (state_only) return true;
 // ---- 6. the query projection, and the HALF-SPLIT into q and gate.
 //
 // **`attn_q` IS *NOT* ALWAYS Q2_0.**  It is Q2_0 on TWO of the twelve QSA layers, Q3_K on six and IQ4_XS on
@@ -1765,6 +1913,7 @@ try {
     else qsa_gate_apply_f32(b.attn, b.q_full, s, b.attn32, stream);
 } catch (const std::exception& error) { err = v.name("qsa_gate") + ": " + error.what(); return false; }
     if (deferred_output_projection != nullptr) {
+        if (deferred_output_projection == b.attn32) return true;
         if (cudaMemcpyAsync(deferred_output_projection, b.attn32,
                             (size_t) g.n_head * g.head_dim * sizeof(float),
                             cudaMemcpyDeviceToDevice, (cudaStream_t) stream) != cudaSuccess) {
@@ -1785,6 +1934,237 @@ bool qsa_layer(const WeightTable& tables,const ModelGeometry& g,int64_t layer,in
                std::string& err,float* dump) {
     return qsa_layer_impl(tables,g,layer,pos,pos_base,st,b,x,out,stream,err,dump,nullptr,nullptr,nullptr);
 }
+bool qsa_mtp_append(const WeightTable& tables,const ModelGeometry& g,int64_t pos,
+                    const QsaState& st,const QsaBuffers& b,const float* mixed,void* stream,std::string& err) {
+    if(st.kv_mode!=0 || !mixed) {
+        err="qsa_mtp_append: resident KV and mixed input required"; return false;
+    }
+    return qsa_layer_impl(tables,g,g.n_layers,pos,0,st,b,mixed,nullptr,stream,err,
+                          nullptr,nullptr,nullptr,nullptr,false,nullptr,true);
+}
+bool qsa_verify_eligible(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int tokens) {
+    if (tokens < 2 || tokens > 4 || g_fused_gr || !strata::kernels::native_mmvq_multi_exact() ||
+        g.n_embd != 2048 || g.n_head != 16 || g.n_head_kv != 2 || g.head_dim != 256 ||
+        layer < 0 || layer >= g.n_layers || !is_qsa_layer(g, layer)) return false;
+    const LayerView v(tables, layer);
+    // UD-IQ3_S has four Q6_K projections. Keep heterogeneous and BF16 layers scalar.
+    return verify_weight(v.get("attn_q.weight"), 14, 2048, 8192) &&
+           verify_weight(v.get("attn_k.weight"), 14, 2048, 512) &&
+           verify_weight(v.get("attn_v.weight"), 14, 2048, 512) &&
+           verify_weight(v.get("attn_output.weight"), 14, 4096, 2048);
+}
+
+bool qsa_verify_project(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
+                        const BlockBuffers* bb, int tokens, void* scratch, void* stream, std::string& err) {
+    if (!bb || !scratch || !qsa_verify_eligible(tables, g, layer, tokens)) {
+        err = "qsa_verify_project: missing buffers or unsupported projections";
+        return false;
+    }
+    const LayerView v(tables, layer);
+    auto* q = static_cast<float*>(scratch);
+    auto* k = q + tokens * 8192;
+    auto* xq = verify_gated(scratch, tokens);
+    try {
+        verify_quantize_inputs(bb, tokens, scratch, stream);
+        const auto project = [&](const char* name, float* out, int n) {
+            const auto* w = v.get(name);
+            strata::kernels::native_mmvq(w->native_type, w->native_data, xq, out, 2048, n, tokens, stream);
+        };
+        project("attn_q.weight", q, 8192);
+        project("attn_k.weight", k, 512);
+        project("attn_v.weight", k + tokens * 512, 512);
+    } catch (const std::exception& e) {
+        err = std::string("qsa_verify_project: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
+bool qsa_verify_row(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos,
+                    int32_t pos_base, const QsaState& qs, const QsaBuffers& qb, const BlockBuffers& bb,
+                    int row, int tokens, void* scratch, void* host_rows, void* stream, std::string& err) {
+    if (!host_rows || !scratch || tokens < 2 || tokens > 4 || row < 0 || row >= tokens) {
+        err = "qsa_verify_row: missing buffers or invalid row";
+        return false;
+    }
+    // The mapped uploads can still be pending when the next row is prepared.
+    // Keep host sources distinct until the layer's router completion event.
+    QsaState state = qs;
+    state.host_step = static_cast<int32_t*>(host_rows) + row * 2048;
+    state.host_pos = state.host_step + strata::kernels::kStepCount + 1;
+    // K is normalized and rotated in place. Its row belongs only to this step.
+    QsaBuffers b = qb;
+    auto* q = static_cast<float*>(scratch);
+    b.q_full = q + row * 8192;
+    b.kcur = q + tokens * 8192 + row * 512;
+    b.vcur = b.kcur + tokens * 512;
+    b.attn32 = verify_gated(scratch, tokens) + row * 4096;
+    return qsa_layer_impl(tables, g, layer, pos, pos_base, state, b, bb.mixed, bb.block_out, stream, err,
+                          bb.dump, b.kcur, b.vcur, b.q_full, false, b.attn32);
+}
+
+bool qsa_verify_sparse(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos,
+                       int32_t pos_base, const QsaState& st, const QsaBuffers& qb, const BlockBuffers* bb,
+                       int tokens, void* scratch, void* host_rows, void* stream, std::string& err,
+                       const std::function<void(int)>& save_state) {
+    using namespace strata::kernels;
+    err.clear();
+    const auto s=qsa_shapes(g);
+    const int64_t cap=qsa_selection_width(kTopkMaxCells,s);
+    if(!bb || !scratch || !host_rows || !stream || !save_state || !native_bf16_projections ||
+       !g_fast_select || !g_fast_attn || native_flash_attn_short || st.kv_mode!=0 || st.host.present() ||
+       !st.kv_int8 || st.kv_q4 || st.kv_hybrid || !st.k_q || !st.v_q || !st.k_scale || !st.v_scale ||
+       !st.page_table || !st.idx_tail || !st.idx_dead || !st.idx_pooled || !st.idx_block_pos ||
+       g.idx_q_heads!=4 || g.idx_key_dim!=128 || s.idx_block!=4 || s.n_rot!=64 || cap!=2051 ||
+       pos_base!=0 || pos<0 || pos+tokens<=cap || pos+tokens>st.max_cells ||
+       !qsa_verify_eligible(tables,g,layer,tokens) || !qsa_pool_fits(st,s,pos+tokens) ||
+       !qb.k_scratch || qb.v_scratch!=qb.k_scratch+cap*512) return false;
+    const LayerView v(tables,layer);
+    const auto* ik=v.get("indexer.k_proj.weight");
+    const auto* iq=v.get("indexer.q_proj.weight");
+    const auto* ikn=v.get("indexer.k_norm.weight");
+    const auto* iqn=v.get("indexer.q_norm.weight");
+    const auto* kn=v.get("attn_k_norm.weight");
+    const auto* qn=v.get("attn_q_norm.weight");
+    if(!ik || !ik->data || ik->kind!=WeightKind::Bf16InF32 ||
+       !iq || !iq->data || iq->kind!=WeightKind::Bf16InF32 ||
+       !ikn || !ikn->data || !iqn || !iqn->data || !kn || !kn->data || !qn || !qn->data)
+        return false;
+
+    // The direct INT8 reader never gathers K/V. Borrow both consecutive
+    // gather buffers for partial sums and all temporary verification rows.
+    // Scores are consumed before the split attention overwrites them.
+    const int64_t pitch=(pos+tokens)/s.idx_block+1;
+    const uint64_t partials=qsa_decode_attn_scratch_floats(cap,s);
+    if(uint64_t(pitch)>partials) return false;
+    Cursor c{reinterpret_cast<uint8_t*>(qb.k_scratch)};
+    auto* work=c.take<float>(tokens*partials);
+    auto* ids=c.take<int32_t>(tokens*cap);
+    auto* raw=c.take<float>(tokens*128);
+    auto* query=c.take<float>(tokens*512);
+    auto* q=c.take<float>(tokens*4096);
+    auto* attn=c.take<float>(tokens*4096);
+    constexpr int header=kStepCount+2+4+16;
+    auto* steps=c.take<int32_t>(tokens*header);
+    if(c.used>2*cap*512*sizeof(uint16_t)) return false;
+    const auto* kp=steps+tokens*kStepCount;
+    const auto* ip=kp+tokens*2;
+    const auto* qp=ip+tokens*4;
+    auto* qfull=static_cast<float*>(scratch);
+    auto* k=qfull+tokens*8192;
+    auto* val=k+tokens*512;
+    auto* gated=verify_gated(scratch,tokens);
+    const float* inputs[4]{};
+    float* keys[4]{};
+    float* queries[4]{};
+    for(int t=0;t<tokens;++t) {
+        if(bb[t].dump || !bb[t].mixed) return false;
+        inputs[t]=bb[t].mixed;
+        keys[t]=raw+t*128;
+        queries[t]=query+t*512;
+    }
+    auto* h=static_cast<int32_t*>(host_rows);
+    for(int t=0;t<tokens;++t) {
+        qsa_step_fill(h+t*kStepCount,pos+t,s);
+        std::fill_n(h+tokens*kStepCount+t*2,2,int32_t(pos+t));
+        std::fill_n(h+tokens*(kStepCount+2)+t*4,4,int32_t(pos+t));
+        std::fill_n(h+tokens*(kStepCount+6)+t*16,16,int32_t(pos+t));
+    }
+    const auto cs=static_cast<cudaStream_t>(stream);
+    auto check=[](cudaError_t e) {
+        if(e!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+    };
+    auto prepare=[&](float* x, const WeightRef* norm, int rows, int width, const int32_t* positions) {
+        auto* gamma=static_cast<const float*>(norm->data);
+        if(native_qsa_enabled()) native_qsa_rms_norm_weighted(x,gamma,x,width,rows,RMS_EPS,stream);
+        else rms_norm_weighted(x,gamma,rows,width,RMS_EPS,stream);
+        if(native_rope_enabled())
+            native_rope_apply(x,x,rows,width,(int)s.n_rot,rope_scaling(),positions,stream);
+        else rope_neox_apply(x,x,rows,width,(int)s.n_rot,st.cos_tab,st.sin_tab,positions,stream);
+    };
+    try {
+        int32_t* mapped=nullptr;
+        if(g_publish_kernel && cudaHostGetDevicePointer((void**)&mapped,h,0)==cudaSuccess)
+            copy_i32_from_mapped(steps,mapped,tokens*header,stream);
+        else check(cudaMemcpyAsync(steps,h,tokens*header*sizeof(int32_t),cudaMemcpyHostToDevice,cs));
+        prepare(k,kn,tokens*2,256,kp);
+        kv_append_q8_batch(st.k_q,st.v_q,st.k_scale,st.v_scale,st.page_table,pos,k,val,tokens,s,stream);
+        bf16_gemv_fp32_mmvf_multi_ptrs(inputs,static_cast<const uint16_t*>(ik->data),keys,
+                                      2048,128,tokens,4,stream);
+        // Only the indexer is recurrent. Save every requested prefix before
+        // appending the next key. KV rows are append-only, masked by steps.
+        const QsaIndexerBuffers ib{st.idx_tail,st.idx_dead,st.idx_pooled,st.idx_block_pos};
+        for(int t=0;t<tokens;++t) {
+            const auto* p=steps+t*kStepCount+kStepPos;
+            const auto* w=static_cast<const float*>(ikn->data);
+            if(native_qsa_indexer_enabled())
+                native_qsa_indexer_append(keys[t],p,pos_base,w,RMS_EPS,ib,s,st.max_cells,rope_scaling(),stream);
+            else indexer_key_append(keys[t],p,pos_base,w,RMS_EPS,ib,s,st.cos_tab,st.sin_tab,stream);
+            save_state(t);
+        }
+        bf16_gemv_fp32_mmvf_multi_ptrs(inputs,static_cast<const uint16_t*>(iq->data),queries,
+                                      2048,512,tokens,4,stream);
+        prepare(query,iqn,tokens*4,128,ip);
+        // Per-row n_bid forces the final partial block to use idx_dead even if
+        // a later row completed it. TopK emits identity IDs below the cutoff.
+        qsa_block_scores(st.idx_pooled,st.idx_dead,query,steps,tokens,pitch,s,work,stream);
+        qsa_block_topk(work,steps,tokens,pitch,cap,s,ids,stream,true);
+        static const bool fused=qwen4_env_enabled("STRATA_QWEN4_DECODE_QUERY_FUSE");
+        if(fused && !native_qsa_enabled() && !native_rope_enabled())
+            qsa_prepare_query(qfull,q,static_cast<const float*>(qn->data),tokens*16,
+                              st.cos_tab,st.sin_tab,qp,stream);
+        else {
+            check(cudaMemcpy2DAsync(q,256*sizeof(float),qfull,512*sizeof(float),256*sizeof(float),
+                                    tokens*16,cudaMemcpyDeviceToDevice,cs));
+            prepare(q,qn,tokens*16,256,qp);
+        }
+        QsaGateTile mode{};
+        mode.decode_order=true;
+        qsa_decode_attn_batch(q,qsa_attn_pools(st),ids,steps,cap,s,work,attn,tokens,stream,cap,mode);
+        if(native_qsa_enabled()) native_qsa_gate_apply_multi(attn,qfull,gated,16,256,tokens,stream);
+        else qsa_gate_apply_f32_multi(attn,qfull,s,gated,tokens,stream);
+    } catch(const std::exception& e) {
+        err=std::string("qsa_verify_sparse: ")+e.what();
+        return false;
+    }
+    return true;
+}
+
+bool verify_mixer_output(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
+                         const BlockBuffers* bb, int tokens, void* scratch, void* stream, std::string& err) {
+    using namespace strata::kernels;
+    if (!bb || !scratch || tokens < 2 || tokens > 4 || layer < 0 || layer >= g.n_layers ||
+        g.n_embd != 2048 || g_fused_gr) {
+        err = "verify_mixer_output: invalid window or missing buffers";
+        return false;
+    }
+    const bool qsa = is_qsa_layer(g, layer);
+    const auto* w = LayerView(tables, layer).get(qsa ? "attn_output.weight" : "ssm_out.weight");
+    if (!verify_weight(w, qsa ? 14 : 13, 4096, 2048)) {
+        err = "verify_mixer_output: unsupported output projection";
+        return false;
+    }
+    auto* projected = static_cast<float*>(scratch) + tokens * 2048;
+    const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
+    try {
+        native_quantize_q8_1(verify_gated(scratch, tokens), scratch, 4096, tokens, stream);
+        native_mmvq(w->native_type, w->native_data, scratch, projected, 4096, 2048, tokens, stream);
+        if (gr_write_multi_supported(gs, tokens)) {
+            std::array<GrWriteMultiArgs, 4> args{};
+            for (int t = 0; t < tokens; ++t)
+                args[t] = {bb[t].R, projected + t * 2048, bb[t].inject, bb[t].R};
+            gr_write_multi(args.data(), tokens, gs, stream);
+        } else {
+            for (int t = 0; t < tokens; ++t)
+                gr_write(bb[t].R, projected + t * 2048, bb[t].inject, gs, bb[t].R, stream);
+        }
+    } catch (const std::exception& e) {
+        err = std::string("verify_mixer_output: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
 bool qsa_layer_prefill_eligible(const WeightTable& tables,int64_t layer,int tokens) {
     using namespace strata::kernels;
     if(tokens<2 || tokens>kQsaPrefillTileMax || !native_mmvq_multi_exact()) return false;
@@ -1803,16 +2183,20 @@ bool qsa_layer_prefill_eligible(const WeightTable& tables,int64_t layer,int toke
 }
 bool qsa_layer_prefill(const WeightTable& tables,const ModelGeometry& g,int64_t layer,int64_t pos,int32_t pos_base,
                        const QsaState& st,const QsaBuffers& b,const float* mixed,float* out,int tokens,
-                       QsaPrefillBuffers& scratch,void* stream,std::string& err,float* const* dumps) {
+                       QsaPrefillBuffers& scratch,void* stream,std::string& err,float* const* dumps,bool state_only) {
     using namespace strata::kernels;
     struct QsaPrefillStageScope {
         int64_t layer; void* stream;
         QsaPrefillStageScope(int64_t l,void* s):layer(l),stream(s) { stage_mark_begin(layer,18,stream); }
         ~QsaPrefillStageScope() { stage_mark_end(layer,18,stream); }
     } qsa_prefill_stage_scope(layer,stream);
-    if(!qsa_layer_prefill_eligible(tables,layer,tokens) || !mixed || !out || scratch.capacity<tokens ||
+    if(!qsa_layer_prefill_eligible(tables,layer,tokens) || !mixed || (!state_only && !out) || scratch.capacity<tokens ||
        !scratch.qfull || !scratch.k || !scratch.v || !scratch.host_step || !scratch.host_pos) {
         err="qsa_layer_prefill: unsupported projection layout or insufficient tile scratch"; return false;
+    }
+    if(state_only && (layer!=g.n_layers || dumps || mixed!=scratch.mixed || st.kv_mode ||
+       st.kv_q4 || st.kv_hybrid || pos<0 || pos_base<0 || pos+pos_base+tokens>st.max_cells)) {
+        err="qsa_layer_prefill: invalid MTP state-only tile"; return false;
     }
     if (!qsa_pool_fits(st, qsa_shapes(g), pos + tokens)) {
         err = "qsa_layer_prefill: KV pool too small"; return false;
@@ -1841,13 +2225,18 @@ bool qsa_layer_prefill(const WeightTable& tables,const ModelGeometry& g,int64_t 
             bf16_gemv_fp32_mmvf_multi(mixed,g.n_embd,static_cast<const uint16_t*>(wv->data),
                                       scratch.v,kv_rows,g.n_embd,kv_rows,tokens,stream);
         }
-        const bool packed=scratch.dense_in && tokens>=32 &&
+        const bool packed=!state_only && scratch.dense_in && tokens>=32 &&
             scratch.dense_in(scratch.dense_context,*wq,mixed,scratch.qfull,tokens,g.n_embd,q_rows,stream,false) &&
             (bf16_kv || (scratch.dense_in(scratch.dense_context,*wk,mixed,scratch.k,tokens,g.n_embd,kv_rows,stream,
                              wk->native_type==wq->native_type) &&
             scratch.dense_in(scratch.dense_context,*wv,mixed,scratch.v,tokens,g.n_embd,kv_rows,stream,
                              wv->native_type==wk->native_type)));
-        for(int first=0;!packed && first<tokens;) {
+        // A state-only MTP tile never consumes the query projection.
+        // Borrow its output for a single Q8_1 conversion shared by both K/V.
+        const bool pack_kv=state_only && !bf16_kv && qwen4_env_enabled("STRATA_QWEN4_MTP_PACK_TILE") &&
+            native_q8_1_bytes((int)g.n_embd,1)<=size_t(q_rows)*sizeof(float);
+        if(pack_kv) native_quantize_q8_1(mixed,scratch.qfull,(int)g.n_embd*tokens,1,stream);
+        for(int first=0;!packed && !(bf16_kv && state_only) && first<tokens;) {
             const int count=qwen4_prefill_mmvq_count(first,tokens,projection_cols);
             const float* x=mixed+(size_t)first*g.n_embd;
             if(bf16_kv) {
@@ -1857,14 +2246,17 @@ bool qsa_layer_prefill(const WeightTable& tables,const ModelGeometry& g,int64_t 
                 first+=count;
                 continue;
             }
-            qwen4_prefill_quantize(wk->native_type,x,wk->native_q8_1,(int)g.n_embd,count,stream);
-            qwen4_native_mmvq_prefill(wk->native_type,wk->native_data,wk->native_q8_1,
+            void* k_input=wk->native_q8_1;
+            if(pack_kv) k_input=reinterpret_cast<uint8_t*>(scratch.qfull)+size_t(first)*native_q8_1_bytes((int)g.n_embd,1);
+            else qwen4_prefill_quantize(wk->native_type,x,k_input,(int)g.n_embd,count,stream);
+            qwen4_native_mmvq_prefill(wk->native_type,wk->native_data,k_input,
                         scratch.k+(size_t)first*g.n_head_kv*g.head_dim,
                         (int)g.n_embd,(int)(g.n_head_kv*g.head_dim),count,stream);
-            if(!shared_q8_1) native_quantize_q8_1(x,wv->native_q8_1,(int)g.n_embd,count,stream);
-            qwen4_native_mmvq_prefill(wv->native_type,wv->native_data,shared_q8_1?wk->native_q8_1:wv->native_q8_1,
+            if(!pack_kv && !shared_q8_1) native_quantize_q8_1(x,wv->native_q8_1,(int)g.n_embd,count,stream);
+            qwen4_native_mmvq_prefill(wv->native_type,wv->native_data,(pack_kv || shared_q8_1)?k_input:wv->native_q8_1,
                         scratch.v+(size_t)first*g.n_head_kv*g.head_dim,
                         (int)g.n_embd,(int)(g.n_head_kv*g.head_dim),count,stream);
+            if(state_only) { first+=count; continue; }
             if(!shared_q8_1) native_quantize_q8_1(x,wq->native_q8_1,(int)g.n_embd,count,stream);
             qwen4_native_mmvq_prefill(wq->native_type,wq->native_data,shared_q8_1?wk->native_q8_1:wq->native_q8_1,
                         scratch.qfull+(size_t)first*g.n_head*2*g.head_dim,
@@ -1885,12 +2277,12 @@ bool qsa_layer_prefill(const WeightTable& tables,const ModelGeometry& g,int64_t 
     const bool identity_tile=pos>=0 && pos+tokens<=cap;
     const bool indexer_batch_ready=!indexer_needed || (scratch.idx_raw && w_idxk && w_idxk->data &&
         w_idxk->kind==WeightKind::Bf16InF32 && w_ikn && w_ikn->data);
-    const bool identity_q8=st.kv_mode==0 && st.kv_int8 && !st.kv_q4 && !st.kv_hybrid &&
+    const bool identity_q8=st.kv_mode==0 && st.kv_int8 && !st.kv_q4 && !st.kv_hybrid && (state_only || (
         qwen4_env_enabled("STRATA_QWEN4_QSA_INT8_IDENTITY_BATCH") &&
         !qwen4_env_enabled("STRATA_QWEN4_QSA_COMPARE") &&
         !qwen4_env_enabled("STRATA_QWEN4_QSA_PREFILL_CACHE_SCALAR") &&
         !qwen4_env_enabled("STRATA_QWEN4_QSA_KV_APPEND_SCALAR") &&
-        !qwen4_env_enabled("STRATA_QWEN4_QSA_QUERY_SCALAR");
+        !qwen4_env_enabled("STRATA_QWEN4_QSA_QUERY_SCALAR")));
     const bool identity_f16=st.kv_mode==0 && !st.kv_int8 && !st.kv_q4 && !st.kv_hybrid;
     const bool batch_ready=indexer_batch_ready && (identity_f16 || identity_q8) &&
         scratch.steps && scratch.positions && scratch.host_pos_k && scratch.identity_ids &&
@@ -1914,7 +2306,11 @@ bool qsa_layer_prefill(const WeightTable& tables,const ModelGeometry& g,int64_t 
         cap<=g.n_head*g.head_dim &&
         score_rows>0 && (score_rows==tokens || !qwen4_env_enabled("STRATA_QWEN4_QSA_FORCE_SCALAR_OVERFLOW")) &&
         qwen4_env_enabled("STRATA_QWEN4_QSA_SPARSE_BATCH");
-    if(dynamic_attention_capacity && !identity_batch && !sparse_batch) {
+    if(state_only && (!indexer_batch_ready || !scratch.steps || !scratch.positions ||
+                      !scratch.host_pos_k || !w_kn || !w_kn->data)) {
+        err="qsa_layer_prefill: missing MTP state-only staging"; return false;
+    }
+    if(!state_only && dynamic_attention_capacity && !identity_batch && !sparse_batch) {
         static bool reported=false;
         if(!reported) {
             std::fprintf(stderr,"QSA prefill dynamic attention capacity active: layer=%lld pos=%lld rows=%d max_cells=%lld first_width=%lld last_width=%lld\n",
@@ -1927,7 +2323,7 @@ bool qsa_layer_prefill(const WeightTable& tables,const ModelGeometry& g,int64_t 
     // Diagnostic: populate the whole resident KV tile with the single-token K path,
     // then let the established scalar QSA path consume it. This checks whether
     // future cells in the cache alter the causal attention result.
-    if(identity_batch && qwen4_env_enabled("STRATA_QWEN4_QSA_PREFILL_CACHE_SCALAR")) {
+    if(!state_only && identity_batch && qwen4_env_enabled("STRATA_QWEN4_QSA_PREFILL_CACHE_SCALAR")) {
         for(int t=0;t<tokens;++t) {
             float* krow=b.kcur;
             float* vrow=b.vcur;
@@ -1948,9 +2344,9 @@ bool qsa_layer_prefill(const WeightTable& tables,const ModelGeometry& g,int64_t 
     }
     // Both paths update the indexer for subsequent rows. A tile straddling
     // the identity boundary uses the causal selector for all of its rows.
-    if((identity_batch || sparse_batch) && qwen4_qsa_batch_prefill_enabled()) {
+    if(state_only || ((identity_batch || sparse_batch) && qwen4_qsa_batch_prefill_enabled())) {
         static bool reported_batch=false;
-        if(identity_batch && !reported_batch) {
+        if(!state_only && identity_batch && !reported_batch) {
             std::fprintf(stderr,"QSA identity-tile batch active: layer=%lld pos=%lld rows=%d indexer_catchup=%d context=%lld kv=%s\n",
                 (long long)layer,(long long)pos,tokens,indexer_needed?1:0,(long long)st.max_cells,identity_q8?"int8":"fp16");
             reported_batch=true;
@@ -2040,6 +2436,9 @@ bool qsa_layer_prefill(const WeightTable& tables,const ModelGeometry& g,int64_t 
                         ib,shapes,st.cos_tab,st.sin_tab,stream);
             }
         }
+        // The drafter receives the following token's residual from the trunk.
+        // Its own query, attention result and FFN are dead after this append.
+        if(state_only) return true;
         int32_t* sparse_ids=nullptr;
         if(sparse_batch) {
             stage_mark_begin(layer,34,stream);

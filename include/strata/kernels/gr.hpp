@@ -24,9 +24,34 @@
 
 namespace strata::kernels {
 
+// Scatter the route to host-mapped buffers and gather the verifier's FFN inputs
+// in a single launch. The caller fences host reads with the route event.
+struct VerifyCacheMap {
+    unsigned long long experts[256];
+    const int32_t* ids[4];
+};
+struct VerifyHitGroups {
+    unsigned long long ptr[32];
+    int32_t start[33], dst[32], token[32], count;
+};
+void qwen4_verify_groups(const VerifyCacheMap& map, int rows, VerifyHitGroups* groups, void* stream);
+
+struct VerifyRouteRows {
+    const float* x[4];
+    const int32_t* ids[4];
+};
+void qwen4_verify_publish(VerifyRouteRows rows,int count,float* packed,float* host_x,
+                         int32_t* host_ids,void* stream);
+
 /// Pack the normalized token embedding and four-stream residual into Qwen4's nextn input.
 void qwen4_mtp_pack_input(const float* embedding,const float* enorm,const float* residual,
                           const float* hnorm,float* packed,void* stream);
+/// Pack contiguous prompt embeddings with independently allocated previous
+/// trunk residuals. Residual pointers are copied into the launch parameters.
+constexpr int kMtpPackTileRows = 128;
+void qwen4_mtp_pack_tile(const float* embeddings,const float* enorm,
+                         const float* const* residuals,const float* hnorm,
+                         float* packed,int rows,void* stream);
 
 /// Select the activation precision for subsequent gr_read launches (default: false/BF16).
 /// Configure before creating/capturing a session, and do not mutate concurrently with gr_read.
@@ -165,6 +190,12 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
 /// Uses the selected scalar arithmetic contract. The native-MMVF variant groups BF16-weight projections across
 /// rows while preserving each row's scalar FMA and reduction order.
 bool gr_read_multi_supported(const GrShapes& s, int n_tok) noexcept;
+/// Qwen4 single-stream verification, 2..4 rows. Each weight block is decoded
+/// once for all input rows. Requires separate GR workspaces per token.
+bool gr_verify_packed_supported() noexcept;
+void gr_verify_packed(const GrReadMultiArgs* rows, int tokens, const float* norm,
+                      const void* down_q8, const void* up_q6, const uint16_t* inject,
+                      void* stream);
 void gr_read_multi(const GrReadMultiArgs* a, int n_tok, const float* w_norm, const uint16_t* w_down,
                   const uint16_t* w_up, const uint16_t* w_inject, float eps, const GrShapes& s, void* stream);
 
