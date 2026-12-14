@@ -56,8 +56,21 @@ foreach ($file in @(
     "LICENSE",
     "data/expert-profile-qwen36.bin",
     "presets/qwen4-pascal-iq2-xxs.json",
+    "docs/qwen4-pascal-benchmark.md",
     "docs/qwen4-quant-compatibility.md",
-    "bench/results/qwen4-pascal-2026-12-13.csv",
+    "bench/results/qwen4-pascal-2026-12-14.csv",
+    "docs/qwen4-iq3s-decode.md",
+    "bench/results/qwen4-ud-iq3-s-decode-2026-12-13.csv",
+    "docs/qwen4-iq3s-round2.md",
+    "bench/results/qwen4-ud-iq3-s-round2.csv",
+    "docs/qwen4-iq3s-round3.md",
+    "bench/results/qwen4-ud-iq3-s-round3.csv",
+    "docs/qwen4-iq3s-round4.md",
+    "bench/results/qwen4-ud-iq3-s-round4.csv",
+    "docs/qwen4-iq3s-round5.md",
+    "bench/results/qwen4-ud-iq3-s-round5.csv",
+    "docs/qwen4-iq3s-round6.md",
+    "bench/results/qwen4-ud-iq3-s-round6.csv",
     "tools/bench_qwen4_pascal.py",
     "tools/check_qwen4_quant.py",
     "tools/bench_qwen4_kv.py",
@@ -92,12 +105,10 @@ $buildInfo = [ordered]@{
     cuda_toolkit = "12.9"
     engine_sha256 = (Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash.ToLowerInvariant()
     model_included = $false
-    presets = @("unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_XXS", "unsloth/Qwen3.6-35B-A3B-MTP-GGUF:UD-IQ3_XXS")
+    presets = @("unsloth/Qwen4-35B-A3B-GGUF:UD-IQ3_S", "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_XXS", "unsloth/Qwen3.6-35B-A3B-MTP-GGUF:UD-IQ3_XXS")
 }
-$report = "docs/qwen4-pascal-benchmark.md"
 $sourceURL = "https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/blob/$commit"
-$text = [IO.File]::ReadAllText((Join-Path $root $report))
-$text = $text -replace '\]\(\.\./(src/|include/|README\.md)', ("]($sourceURL/" + '$1')
+$generated = @{ "BUILD-INFO.json" = ($buildInfo | ConvertTo-Json) }
 
 # Stream straight into a single top-level ZIP folder. No stale staging files
 # or deeply nested temporary paths, even with Windows PowerShell 5.1.
@@ -109,9 +120,14 @@ $archive = [IO.Compression.ZipFile]::Open($temp, 'Create')
 try {
     foreach ($file in $files.Keys) {
         $source = (Get-Item -LiteralPath $files[$file]).FullName
+        if ($file -like "docs/*.md") {
+            # Keep links between packaged reports local and point source links to this revision.
+            $text = [IO.File]::ReadAllText($source)
+            $generated[$file] = $text -replace '\]\(\.\./(src/|include/|engines/|README\.md)', ("]($sourceURL/" + '$1')
+            continue
+        }
         [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $source, "$packageName/$file") | Out-Null
     }
-    $generated = @{ "BUILD-INFO.json" = ($buildInfo | ConvertTo-Json); $report = $text }
     foreach ($file in $generated.Keys) {
         $writer = [IO.StreamWriter]::new($archive.CreateEntry("$packageName/$file").Open())
         try { $writer.WriteLine($generated[$file]) } finally { $writer.Dispose() }

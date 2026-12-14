@@ -1,14 +1,23 @@
-# Qwen4 UD-IQ3_S decode on a 4 GB Pascal GPU
+# Qwen4 UD-IQ3_S decode on a 4 GB Pascal GPU, first pass
+
+The [sixth-pass source build](qwen4-iq3s-round6.md#results) averaged **225.06 tok/s prefill and 17.22 tok/s decode** across the English news and Python tasks. The table below compares the fifth and sixth passes on the same laptop with 2,048 input tokens, 200 generated tokens and a 16K context. Each task used A-B-B-A order with two launches per build. The [CSV](../bench/results/qwen4-ud-iq3-s-round6.csv) labels these series `r6FrequencyNews` and `r6FrequencyCode`.
+
+| Task | Prefill, fifth → sixth (tok/s) | Decode, fifth → sixth (tok/s) | Decode gain |
+|---|---:|---:|---:|
+| News summary | 228.62 → 228.15 | 16.25 → 17.27 | +6.31% |
+| Python interval merging | 220.40 → 221.96 | 16.51 → 17.16 | +3.95% |
+
+The rest of this report documents the **first pass** against v0.2.3. Its measurements and configuration apply to that earlier comparison.
 
 ## What was measured
 
 The model is Unsloth [Qwen4-35B-A3B UD-IQ3_S](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ3_S). Both GGUF shards are required. The first shard has SHA-256 `f90fbe8b2910dab37fb5302320f68282c760370834011f3b914f07641f02380b`. The second contains the n-gram table. The test machine reused the identical table already on disk.
 
-The reference is the unified Windows `sm_61` release [qwen4-v0.2.3](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.3) (commit `98b4185`). The candidate uses the same native Strata executor on a GTX 1050 Ti Mobile 4 GB, i7-8750H and 48 GB RAM. Each run starts a fresh process with 12 threads, a 16,384-token context, a 2,048-token prompt tile, Q8 KV, MTP off and greedy generation. The English news and Python fixtures from [the benchmark tool](../tools/bench_qwen4_pascal.py) are trimmed to whole entries and padded before the instruction to give exactly 2,048 rendered tokens. Generation is capped at 200 tokens. Throughput uses engine timings, excluding model load, page warming and the separate arithmetic check.
+The reference is the unified Windows `sm_61` release [qwen4-v0.2.3](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.3) (commit `98b4185`). The first-pass candidate uses the same native Strata executor on a GTX 1050 Ti Mobile 4 GB, i7-8750H and 48 GB RAM. Each run starts a fresh process with 12 threads, a 16,384-token context, a 2,048-token prompt tile, Q8 KV, MTP off and greedy generation. The English news and Python fixtures from [the benchmark tool](../tools/bench_qwen4_pascal.py) are trimmed to whole entries and padded before the instruction to give exactly 2,048 rendered tokens. Generation is capped at 200 tokens. Throughput uses engine timings, excluding model load, page warming and the separate arithmetic check.
 
 ## End-to-end results
 
-With automatic expert caching and Prompt Lookup enabled, the optimized launcher improved decode by **14.9% on the news prompt**. The second Python block showed a similar **14.8% gain** after both engines had seen the Python input. Sustained 16 tok/s remains out of reach on this machine.
+With automatic expert caching and Prompt Lookup enabled, the first pass improved decode by **14.9% on the news prompt** and **18.2% across both Python blocks** compared with v0.2.3. The second Python block alone showed a **14.8% gain**.
 
 | English input | Runs in order | Prefill A → B (tok/s) | Decode A → B (tok/s) | Decode gain | Expert hit rate A → B | Cache budget |
 |---|---|---:|---:|---:|---:|---:|
@@ -16,7 +25,7 @@ With automatic expert caching and Prompt Lookup enabled, the optimized launcher 
 | Python interval merging, all runs | ABBAABBA | 197.55 → 208.93 | 11.73 → 13.87 | +18.2% | 38.74% → 38.83% | 1,069 MiB |
 | Python, second block only | ABBA | 209.51 → 209.11 | 12.07 → 13.86 | +14.8% | 38.63% → 38.79% | 1,069 MiB |
 
-A is the release and B is the new build. Each block contains two fresh launches per build. Every B decode run beat every A run on the same task. The Python subset overlaps the preceding row. The very first A launch on Python ran at 161.83 tok/s prefill, while the next three A runs were near 209 tok/s. The cause was not isolated. The table keeps that run and reports the second block separately. There is no consistent evidence of a prefill improvement. Expert hit rates stayed close on both tasks.
+A is v0.2.3 and B is the first-pass build. Each block contains two fresh launches per build. Every B decode run beat every A run on the same task. The Python subset overlaps the preceding row. The very first A launch on Python ran at 161.83 tok/s prefill, while the next three A runs were near 209 tok/s. The cause was not isolated. The table keeps that run and reports the second block separately. There is no consistent evidence of a prefill improvement. Expert hit rates stayed close on both tasks.
 
 | Input and order | Individual decode rates (tok/s) |
 |---|---|
@@ -28,7 +37,7 @@ The [12 measurements (CSV)](../bench/results/qwen4-ud-iq3-s-decode-2026-12-13.cs
 
 ## Why this quant needs its own fast path
 
-The 40 layers use three combinations of expert formats. Gate/up → down is IQ3_XXS → IQ3_S in 8 layers, IQ3_S → IQ4_XS in 16 and IQ4_XS → Q4_K in 16. The CPU still computes about 62% of routed experts on this GPU. GDN uses Q5_K, while the QSA projections, HC up matrices and vocabulary projection use Q6_K.
+The 40 layers use three combinations of expert formats. Gate/up → down is IQ3_XXS → IQ3_S in 8 layers, IQ3_S → IQ4_XS in 16 and IQ4_XS → Q4_K in 16. The CPU handled about 62% of expert calls in the first pass. GDN uses Q5_K, while the QSA projections, HC up matrices and vocabulary projection use Q6_K.
 
 In the first instrumented run, gate/up accounted for about 26 of 36 ms of CPU expert work per token. The detailed profiler disables pipelining, so those numbers serve only to locate costs. The new `STRATA_QWEN4_DECODE_WALL=1` trace preserves the pipeline. A scalar decode step averaged 85.38 ms in the initial run. CPU miss work occupied 29.50 ms, route waits 36.26 ms and the output head 7.04 ms. The waits include earlier queued GPU work. Adding separate GPU event durations to them would double-count time.
 
@@ -57,7 +66,7 @@ The final trace averaged 70.20 ms per scalar step. Time in the output head fell 
 
 ### Output checks
 
-Capping the cache alone at 896 MiB with Prompt Lookup off gave **102 identical leading tokens**. Both processes ended with 625 cached experts, but their per-layer distributions differed. The adaptive scorer includes measured CPU miss cost. That can change which rows execute on the CPU and which use the GPU's Q8_1 activations. Even two invocations of the unmodified release with automatic caching produced different suffixes.
+Capping the cache alone at 896 MiB with Prompt Lookup off gave **102 identical leading tokens**. Both processes ended with 625 cached experts, but their per-layer distributions differed. The first-pass adaptive scorer included measured CPU miss cost. That can change which rows execute on the CPU and which use the GPU's Q8_1 activations. Even two invocations of the unmodified release with automatic caching produced different suffixes. The sixth-pass UD-IQ3_S preset uses route frequency and removes CPU timing from the replacement score.
 
 For a stronger control we kept that 896 MiB cap, disabled both adaptive swaps and the CPU cost estimate, and kept Prompt Lookup off. Two reference launches and the optimized binary produced **the same 200 token IDs** (SHA-256 of the Python token list starts with `85cf78d0a`) and a 32.542% hit rate. This checks a fixed route policy on one prompt. It does not establish quality equivalence on arbitrary tasks.
 
@@ -65,13 +74,13 @@ All 12 timed runs answered the separate 17 + 25 check with 42 followed by the en
 
 ### Reproducing the comparison
 
-Build `strata-engine` with the unified sm_61 project. Select the first UD-IQ3_S shard explicitly with `RUN-QWEN4-PASCAL.bat`, or export the server JSON with the following command.
+To reproduce this historical candidate, build `strata-engine` from [commit `92eecb0`](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/tree/92eecb0ccc9ddc64b914c15749c74afaed9b8f3a) using the unified sm_61 project. Select the first UD-IQ3_S shard explicitly with `RUN-QWEN4-PASCAL.bat`, or export the server JSON with the following command.
 
 ```powershell
 .venv\Scripts\python.exe tools\run_qwen4_pascal.py "PATH\Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf" --write-config iq3s.json
 ```
 
-The launcher enables these five settings only for the UD-IQ3_S model name. Other models retain the original Pascal preset. When a directory contains both models the launcher still prefers UD-IQ2_XXS. For an in-binary control, set all five values to `"0"` in the exported JSON.
+The first-pass launcher enabled these five settings only for the UD-IQ3_S model name. When a directory contains both models the launcher prefers UD-IQ2_XXS. For an in-binary control with that historical build, set all five values to `"0"` in the exported JSON. Current builds have [additional settings and a different Q6_K row count](qwen4-iq3s-round6.md#correctness-and-reproduction).
 
 | Setting | UD-IQ3_S value |
 |---|---:|

@@ -13,21 +13,21 @@ Use Windows 10 or 11, an AVX2-capable CPU, a Pascal `sm_61` GPU such as the GTX 
 
 ## Qwen4 35B-A3B
 
-For the benchmark model, download **both** GGUF shards from [Unsloth UD-IQ2_XXS, revision 93903a4](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/93903a4ac761af2b3f55e5f42e42a5264031f542/UD-IQ2_XXS) into the same folder. The two files total 23.40 GB. Pass the folder or the first shard to the launcher.
+For the benchmark model, download **both** GGUF shards from [Unsloth UD-IQ3_S, revision 3260a77](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ3_S) into the same folder. The two files total 29.81 GB. Pass the folder or the first shard to the launcher.
 
 For [other tested quantizations and exact GGUF downloads](docs/qwen4-quant-compatibility.md#original-gguf-downloads), pass the single GGUF or shard 00001 with all matching shards in the same folder. Specify the filename to select a different model when UD-IQ2_XXS is also present. The formats of the weights kept on the GPU affect how much VRAM remains for the expert cache and prefill workspace.
 
 ```bat
-RUN-QWEN4-PASCAL.bat "D:\models\UD-IQ2_XXS"
+RUN-QWEN4-PASCAL.bat "D:\models\UD-IQ3_S\Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf"
 ```
 
-Open [local chat on port 8005](http://127.0.0.1:8005/) after the ready message. The [16K preset](presets/qwen4-pascal-iq2-xxs.json) uses INT8 KV, adaptive expert caching and Prompt Lookup with MTP off. See the [benchmark and model hashes](docs/qwen4-pascal-benchmark.md).
+Open [local chat on port 8005](http://127.0.0.1:8005/) after the ready message. The [launcher](tools/run_qwen4_pascal.py) detects UD-IQ3_S and grows the KV cache in 4,096-token steps. The [16K preset](presets/qwen4-pascal-iq2-xxs.json) uses INT8 KV, adaptive expert caching and Prompt Lookup with MTP off. See the [benchmark and model hashes](docs/qwen4-pascal-benchmark.md).
 
 **Expert cache** defaults to automatic sizing (`--cache-mb -1`). Strata uses available VRAM after model and workspace allocations. It can preload all supported routed experts when they fit. On larger cards, leave the default in place. To cap usage, append a positive MiB value such as `--cache-mb 2048`. Use `--cache-mb 0` to disable the GPU expert cache.
 
 At startup, Strata checks display activity through NVML using the CUDA device's PCI bus ID. It leaves **16 MiB** free for an inactive display and **96 MiB** for active or unknown status. Override the total headroom separately with `--vram-reserve-mib 16` or another nonnegative MiB value. Lowering it cannot fit more experts if all are already resident.
 
-Use the executable and launcher from the same ZIP. Earlier native Qwen4 builds treated `-1` as cache off. Regenerate saved configurations after upgrading. To update a JSON config manually, use `"-1"` after `--cache-mb` and set `STRATA_QWEN4_MMQ_GROUP_EXPERTS` to `"auto"` in `env` for automatic prefill staging.
+Use the executable and launcher from the same ZIP. Earlier native Qwen4 builds treated `-1` as cache off. Regenerate saved configurations after upgrading. For UD-IQ3_S, export a fresh config with `--write-config` so the launcher includes the quant-specific kernel and cache settings. Changing `--cache-mb` alone leaves the older kernel choices in place.
 
 To verify automatic sizing, find `Qwen4 expert cache: mode=auto` in `.local-data/qwen4-pascal-engine.log`. Look for the display status and headroom, for example `display=inactive` and `reserve=16 MiB`. A preload entry with `resident=10240/10240` means all routed experts are on the GPU for that phase.
 

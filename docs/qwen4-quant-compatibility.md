@@ -1,6 +1,6 @@
 # Qwen4 35B-A3B quantization compatibility on Pascal
 
-Tested on 2026-12-13 using a GTX 1050 Ti Mobile with 4 GB VRAM, an i7-8750H, 48 GB RAM, Windows and CUDA 12.9. Use the [v0.2.3 Windows package](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.3) or build from source. The v0.2.2 executable rejected the first UD-IQ2_XS request at `blk.0.hc_attn_up.weight` (Q6_K) after it had signalled readiness.
+The original compatibility tests ran on 2026-12-13 using a GTX 1050 Ti Mobile with 4 GB VRAM, an i7-8750H, 48 GB RAM, Windows and CUDA 12.9. The [v0.2.3 Windows package](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.3) supports the tested weight formats. Build from source for the [sixth-pass UD-IQ3_S results](qwen4-iq3s-round6.md) measured on 2026-12-14. The v0.2.2 executable rejected the first UD-IQ2_XS request at `blk.0.hc_attn_up.weight` (Q6_K) after it had signalled readiness.
 
 ## What ran
 
@@ -11,7 +11,7 @@ Single native Strata sessions used a 16,384-token context, INT8 KV, automatic ex
 | Unsloth | UD-IQ2_XXS | 2048 | 216.30 | 11.20 | 1197 | 51.69% | 8880 |
 | Unsloth | UD-IQ2_XS | 2048 | 183.58 | 11.50 | 1013 | 44.11% | 9712 |
 | Unsloth | UD-IQ3_XXS | 1280 | 177.59 | 10.32 | 753 | 33.26% | 13520 |
-| Unsloth | UD-IQ3_S | 2048 | 213.20 | 11.56 | 1073 | 37.15% | 14800 |
+| Unsloth | **UD-IQ3_S** | 2048 | **228.15** | **17.27** | 1325 | 44.85% | 14800 |
 | bartowski | IQ3_XS | 1408 | 186.50 | 10.89 | 755 | 34.53% | 13200 |
 | Unsloth | UD-Q4_K_S | 768 | 148.41 | 11.55 | 573 | 23.79% | 18432 |
 | Unsloth | UD-Q4_K_M | 512 | 114.10 | 11.02 | 455 | 19.78% | 19216 |
@@ -19,11 +19,13 @@ Single native Strata sessions used a 16,384-token context, INT8 KV, automatic ex
 
 Every listed run used GPU MMQ for all 40 trunk layers. All 10,240 experts were eligible for the cache. CPU workers computed decode misses, including most expert calls on the two largest models. Only the packed subset of the expert weights was GPU resident.
 
-These are single-run compatibility measurements. Do not rank close results by speed. The input is a 2K prompt in a 16K context. The initial decode budget is the limit after returning the prompt workspace. Actual resident bytes change with routing and Prompt Lookup. Hit rate is hits divided by lookups for the 200-token generation. The GPU reported an inactive display, so the automatic reserve was 16 MiB. The expert weights column includes all 10,240 routed experts across the 40 trunk layers.
+The UD-IQ3_S row averages the two optimized news runs in the [sixth-pass CSV](../bench/results/qwen4-ud-iq3-s-round6.csv), `r6FrequencyNewsB1` and `r6FrequencyNewsB2`. Each other row comes from one original compatibility run. The builds and run counts differ across quantizations. For speed gains measured against a matched control, see the [paired news and Python results](qwen4-iq3s-round6.md#results).
+
+The cache budget here is the limit at the first decode step, after releasing the prompt workspace. For UD-IQ3_S this was 1,325 MiB. The sixth-pass CSV records the earlier startup limit of 1,321 MiB. Actual resident bytes change with routing and Prompt Lookup. Hit rate is hits divided by lookups for the 200-token generation. The GPU reported an inactive display, so the automatic reserve was 16 MiB. The expert weights column includes all 10,240 routed experts across the 40 trunk layers.
 
 Each run checked a second turn with “What is 17 + 25? Reply only with the number.” The answer was 42. Summaries retained the main decision, January–June dates, 7–4 vote and $2.4 million budget. Free-form details were less reliable. For example, UD-Q4_K_M reported 1–23 missed trips in one run and 0–21 with packed HC down. The correct range is 0–23. In a separate 2,048-token task asking for all 20 values in route order, all three configurations reproduced all 20 numbers, wrapped in a Markdown code block. Bartowski IQ3_XS also reported totals of 48,097 boardings and 230 missed trips where the fixture sums to 48,030 and 214. The ggml-org Q4_K_M summary gave 21 as the maximum missed-trip count. The summary errors cannot be attributed to a specific kernel from this evidence. The output limit can cut a sentence short. Repeating even the unchanged IQ2_XXS setup produced different wording and timings. No quality equivalence or deterministic generation is claimed.
 
-The first UD-IQ2_XS run preceded the adaptive tile change, which did not need to shrink its full tile. The UD-IQ3 and UD-Q4_K_S runs preceded automatic group selection. Their 32-slot groups fit at least 512 rows. The IQ2_XXS control and UD-Q4_K_M auto run used the later build.
+The first UD-IQ2_XS run preceded the adaptive tile change, which did not need to shrink its full tile. The original UD-IQ3_XXS and UD-Q4_K_S runs preceded automatic group selection. Their 32-slot groups fit at least 512 rows. The IQ2_XXS control and UD-Q4_K_M auto run used the later build.
 
 ## Original GGUF downloads
 
