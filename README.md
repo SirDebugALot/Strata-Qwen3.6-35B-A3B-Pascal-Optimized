@@ -2,6 +2,8 @@
 
 This Strata source fork runs Qwen4 and Qwen3.6 35B-A3B on the **NVIDIA GeForce GTX 1050 Ti Mobile (4 GB, `sm61`)**. The native Qwen4 engine batches prefill and uses an adaptive GPU expert cache alongside AVX2 CPU expert execution. Both Pascal launchers use **one native executable**, `build-sm61-unified\strata-engine.exe`. It selects the implementation from the GGUF architecture. Each launcher supplies its own prefill, KV cache and decoding settings.
 
+**[Download v0.2.4 for Windows x64, Pascal SM 6.1](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/download/qwen4-v0.2.4/Strata-Qwen-Pascal-v0.2.4-windows-x64-sm61.zip)** · [SHA-256](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/download/qwen4-v0.2.4/Strata-Qwen-Pascal-v0.2.4-windows-x64-sm61.zip.sha256) · [Release notes](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.4) · [Setup instructions](BINARY-RELEASE.md)
+
 ## Qwen4 results on a 4 GB GTX 1050 Ti Mobile
 
 Strata reached **208.31–215.53 tok/s prefill** and **16.19–17.20 tok/s decode** on English news summaries and Python coding tasks from 4K to 16K context. Both engines ran the same two shards of [Unsloth Qwen4-35B-A3B UD-IQ3_S](#build-and-run-qwen4-on-windows), revision `3260a77`. The longest prompt contained **15,834 tokens**.
@@ -25,6 +27,8 @@ Rates are tokens per second. **Input** is the actual prompt length. Across six p
 
 ## Build and run Qwen4 on Windows
 
+The [v0.2.4 Windows ZIP](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.4) includes the [UD-IQ3_S decode improvements](#faster-ud-iq3_s-decoding) and the CUDA runtime libraries. Extract it to a writable directory, run `SETUP-RUNTIME.bat` once, then run the `RUN-QWEN4-PASCAL.bat` command below with your model path. You can skip the build step.
+
 Download both Unsloth GGUF shards from the benchmark revision and keep them in the same directory. Together they use 29.81 GB of disk space. The 4 GB figure refers to GPU memory. The benchmark machine has 48 GB of system RAM.
 
 - [`Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf)
@@ -32,9 +36,9 @@ Download both Unsloth GGUF shards from the benchmark revision and keep them in t
 
 The [Qwen4 benchmark](docs/qwen4-pascal-benchmark.md) lists the verified SHA-256 for each shard. Use the revision links above to reproduce the test.
 
-For **other Qwen4 quantizations**, see the [additional benchmarks and exact GGUF downloads](#additional-qwen4-benchmarks-by-quantization). The [v0.2.3 Windows package](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.3) supports these variants. **Build from source for the [UD-IQ3_S decode improvements](#faster-ud-iq3_s-decoding).** Pass the first shard or the single GGUF to the launcher. In a folder with several variants, the launcher prefers UD-IQ2_XXS. Specify a filename to select another quant.
+For **other Qwen4 quantizations**, see the [additional benchmarks and exact GGUF downloads](#additional-qwen4-benchmarks-by-quantization). Pass the first shard or the single GGUF to the launcher. In a folder with several variants, the launcher prefers UD-IQ2_XXS. Specify a filename to select another quant.
 
-Use Windows 10 or 11, an AVX2-capable CPU and Python 3.10 or newer. Open the Visual Studio 2022 x64 Native Tools Command Prompt with CUDA Toolkit 12.9, Git, CMake and Ninja on `PATH` and run these commands from the repository root.
+Use Windows 10 or 11, an AVX2-capable CPU and Python 3.10 or newer. **To build from source**, open the Visual Studio 2022 x64 Native Tools Command Prompt with CUDA Toolkit 12.9, Git, CMake and Ninja on `PATH` and run these commands from the repository root.
 
 ```bat
 BUILD-PASCAL-SM61.bat

@@ -1,6 +1,6 @@
 # Qwen4 35B-A3B quantization compatibility on Pascal
 
-The original compatibility tests ran on 2026-12-13 using a GTX 1050 Ti Mobile with 4 GB VRAM, an i7-8750H, 48 GB RAM, Windows and CUDA 12.9. The [v0.2.3 Windows package](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.3) supports the tested weight formats. Build from source for the [sixth-pass UD-IQ3_S results](qwen4-iq3s-round6.md) measured on 2026-12-14. The v0.2.2 executable rejected the first UD-IQ2_XS request at `blk.0.hc_attn_up.weight` (Q6_K) after it had signalled readiness.
+The original compatibility tests ran on 2026-12-13 using a GTX 1050 Ti Mobile with 4 GB VRAM, an i7-8750H, 48 GB RAM, Windows and CUDA 12.9. The [v0.2.3 Windows package](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.3) supports the tested weight formats. The [v0.2.4 Windows package](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.4) includes the [sixth-pass UD-IQ3_S optimizations](qwen4-iq3s-round6.md) measured on 2026-12-14. The v0.2.2 executable rejected the first UD-IQ2_XS request at `blk.0.hc_attn_up.weight` (Q6_K) after it had signalled readiness.
 
 ## What ran
 
