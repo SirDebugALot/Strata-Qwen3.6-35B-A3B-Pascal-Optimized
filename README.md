@@ -1,33 +1,60 @@
 # Strata Pascal Optimized — Qwen4 and Qwen3.6 35B-A3B
 
-This Strata source fork runs Qwen4 and Qwen3.6 35B-A3B on the **NVIDIA GeForce GTX 1050 Ti Mobile (4 GB, `sm61`)**. The native Qwen4 engine batches prefill and uses an adaptive GPU expert cache alongside AVX2 CPU expert execution. Both Pascal launchers use **one native executable**, `build-sm61-unified\strata-engine.exe`. It selects the implementation from the GGUF architecture. Each launcher supplies its own prefill, KV cache and decoding settings.
+On a **GTX 1050 Ti Mobile with 4 GB VRAM**, Unsloth Qwen4-35B-A3B **UD-IQ3_S** processed a **15,830-token news prompt at 266.63 tok/s** and generated the summary at **17.28 tok/s**. That is **23.8% faster prefill** and **4.7% faster decode** than [v0.2.4](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/blob/qwen4-v0.2.4/docs/qwen4-pascal-benchmark.md) on the same input. A separate long-context test processed **130,541 input tokens** on the same laptop.
 
-**[Download v0.2.4 for Windows x64, Pascal SM 6.1](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/download/qwen4-v0.2.4/Strata-Qwen-Pascal-v0.2.4-windows-x64-sm61.zip)** · [SHA-256](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/download/qwen4-v0.2.4/Strata-Qwen-Pascal-v0.2.4-windows-x64-sm61.zip.sha256) · [Release notes](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.4) · [Setup instructions](BINARY-RELEASE.md)
+**[Download v0.2.5 for Windows x64, Pascal SM 6.1](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/download/qwen4-v0.2.5/Strata-Qwen-Pascal-v0.2.5-windows-x64-sm61.zip)** · [SHA-256](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/download/qwen4-v0.2.5/Strata-Qwen-Pascal-v0.2.5-windows-x64-sm61.zip.sha256) · [Release notes](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.5) · [Setup instructions](BINARY-RELEASE.md)
+
+This fork runs **Qwen4 and Qwen3.6 35B-A3B** through one native `strata-engine.exe`. It selects the model family from the GGUF metadata. The Qwen4 engine chooses a prefill batch size that fits free VRAM and returns workspace to the GPU expert cache for generation. AVX2 CPU workers handle cache misses while the GPU runs resident experts.
+
+[Qwen4 benchmarks](#qwen4-results-on-a-4-gb-gtx-1050-ti-mobile) · [32K to 128K](#long-context-on-4-gb-of-vram) · [Model files and setup](#build-and-run-qwen4-on-windows) · [Other quants](#additional-qwen4-benchmarks-by-quantization) · [Qwen3.6](#qwen36-benchmark-and-setup)
 
 ## Qwen4 results on a 4 GB GTX 1050 Ti Mobile
 
-Strata reached **208.31–215.53 tok/s prefill** and **16.19–17.20 tok/s decode** on English news summaries and Python coding tasks from 4K to 16K context. Both engines ran the same two shards of [Unsloth Qwen4-35B-A3B UD-IQ3_S](#build-and-run-qwen4-on-windows), revision `3260a77`. The longest prompt contained **15,834 tokens**.
+**v0.2.5** reached **244.47–271.69 tok/s prefill** and **16.37–17.59 tok/s decode** across six English news and Python tasks. We used [Unsloth Qwen4-35B-A3B UD-IQ3_S](#build-and-run-qwen4-on-windows), both shards at revision `3260a77`, on an Intel Core i7-8750H with 48 GB of system RAM and Windows 11.
 
 ### 8-bit KV comparison with llama.cpp b13171
 
-We used the [optimized Strata launcher](tools/run_qwen4_pascal.py) with **automatic expert caching**, native INT8 KV and Prompt Lookup enabled. MTP was off. llama.cpp used Q8_0 keys and values, a 1,024 MiB expert-cache request and no speculative decoding. Each pair used identical input token IDs, 12 CPU threads, an empty prompt cache and greedy generation up to 512 tokens.
+**At 16K**, Strata processed the news and Python prompts **97.0–97.6% faster** than llama.cpp and generated the answers **87.5–90.2% faster**.
 
-| Context | Task | Input | Strata prefill | llama.cpp prefill | Strata decode | llama.cpp decode |
+Throughput is in tokens per second. Each gain compares Strata with llama.cpp on the same input. We reran Strata for v0.2.5 and matched the [previous llama.cpp results](bench/results/qwen4-pascal-2026-12-14.csv) by SHA-256 of the prompt token IDs.
+
+| Context | Task | Input | Strata prefill | llama.cpp | Prefill gain | Strata decode | llama.cpp | Decode gain |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4K | News summary | 3,517 | **257.62** | 154.59 | +66.6% | **17.21** | 10.08 | +70.8% |
+| 4K | Python coding | 3,565 | **244.47** | 150.31 | +62.6% | **16.37** | 10.39 | +57.5% |
+| 8K | News summary | 7,604 | **271.69** | 147.66 | +84.0% | **17.59** | 9.82 | +79.2% |
+| 8K | Python coding | 7,665 | **268.54** | 146.83 | +82.9% | **17.36** | 9.90 | +75.4% |
+| 16K | News summary | 15,830 | **266.63** | 134.96 | +97.6% | **17.28** | 9.22 | +87.5% |
+| 16K | Python coding | 15,834 | **264.14** | 134.09 | +97.0% | **17.54** | 9.22 | +90.2% |
+
+Both engines used 12 CPU threads, a single stream, an empty prompt cache, greedy decoding and up to 512 output tokens. Strata used native INT8 KV, automatic expert caching and Prompt Lookup with MTP off. llama.cpp used Q8_0 keys and values, a 1,024 MiB expert-cache request and no speculation. Each cell represents one run, and decode excludes the first token.
+
+[Benchmark report and changes since v0.2.4](docs/qwen4-pascal-benchmark.md) · [All 12 measurements](bench/results/qwen4-pascal-v0.2.5.csv) · [Output checks](docs/qwen4-pascal-benchmark.md#output-checks)
+
+### Long context on 4 GB of VRAM
+
+The long-context tests filled **more than 98%** of each window before generation. They used the same laptop, model and 512-token output limit. These are Strata-only results from development builds leading to v0.2.5. Each row is a fresh request. The rates cover the full prompt and the subsequent answer.
+
+| Context | Task | Input tokens | Output tokens | Prefill (tok/s) | Decode (tok/s) | KV layers in RAM |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 4K | News summary | 3,517 | **210.89** | 154.59 | **16.19** | 10.08 |
-| 4K | Python coding | 3,565 | **208.31** | 150.31 | **17.20** | 10.39 |
-| 8K | News summary | 7,604 | **211.92** | 147.66 | **16.39** | 9.82 |
-| 8K | Python coding | 7,665 | **211.72** | 146.83 | **16.76** | 9.90 |
-| 16K | News summary | 15,830 | **215.38** | 134.96 | **16.51** | 9.22 |
-| 16K | Python coding | 15,834 | **215.53** | 134.09 | **17.15** | 9.22 |
+| 32K | News summary | 32,182 | 249 | **234.61** | **16.00** | 0 of 10 |
+| 32K | Python coding | 32,238 | 512 | 233.60 | 15.87 | 0 of 10 |
+| 64K | News summary | 64,947 | 225 | **231.22** | **15.88** | 0 of 10 |
+| 64K | Python coding | 64,983 | 512 | 232.43 | 16.17 | 0 of 10 |
+| 128K | News summary | 130,541 | 250 | **228.30** | **12.47** | 6 of 10 |
+| 128K | Python coding | 130,508 | 512 | 227.42 | 12.89 | 6 of 10 |
 
-Rates are tokens per second. **Input** is the actual prompt length. Across six pairs, Strata ran at **1.36–1.61×** the llama.cpp prefill rate and **1.61–1.86×** its decode rate. Each cell represents one run on this laptop. The ratios reflect each engine's cache and speculation settings. Some Strata summaries contained [incorrect totals](docs/qwen4-pascal-benchmark.md#output-checks).
+**What changed at 64K?** The previous build fell back to token-by-token attention work after 16,896 tokens. The new path splits the score and selection work into smaller groups while keeping the projections batched. On the same 64K prompts, prefill rose **59.9% for news** and **60.6% for Python**. Decode fell from 15.96 to 15.88 and from 16.81 to 16.17 tok/s, respectively.
 
-[Benchmark report, output lengths and reproduction steps](docs/qwen4-pascal-benchmark.md) · [All 12 measurements (CSV)](bench/results/qwen4-pascal-2026-12-14.csv)
+**How did 128K fit?** The engine kept four KV layers on the GPU and six in system RAM. It staged those layers one at a time during prefill. During generation, reading selected entries over PCIe slowed decode. All six runs used 4,096-row tiles. The model and system memory still have to fit on the host.
+
+The 64K and 128K summaries confused the final route ID with the number of routes. All three Python functions passed the [documented tests](docs/qwen4-long-prefill.md#answer-checks), although generation stopped at the output limit. These figures describe throughput.
+
+[Long-context measurements and memory use](docs/qwen4-long-prefill.md) · [Raw results](bench/results/qwen4-iq3s-long-2026-12-14.csv) · [Later 32K run with 200 output tokens](docs/qwen4-iq3s-round8.md)
 
 ## Build and run Qwen4 on Windows
 
-The [v0.2.4 Windows ZIP](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.4) includes the [UD-IQ3_S decode improvements](#faster-ud-iq3_s-decoding) and the CUDA runtime libraries. Extract it to a writable directory, run `SETUP-RUNTIME.bat` once, then run the `RUN-QWEN4-PASCAL.bat` command below with your model path. You can skip the build step.
+The [v0.2.5 Windows ZIP](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.5) includes the updated engine, launchers and CUDA runtime libraries. Extract it to a writable directory, run `SETUP-RUNTIME.bat` once, then run the `RUN-QWEN4-PASCAL.bat` command below with your model path. You can skip the build step.
 
 Download both Unsloth GGUF shards from the benchmark revision and keep them in the same directory. Together they use 29.81 GB of disk space. The 4 GB figure refers to GPU memory. The benchmark machine has 48 GB of system RAM.
 
@@ -50,6 +77,8 @@ Build and set up once for both models. The build uses the pinned llama.cpp sourc
 
 The launcher applies [UD-IQ3_S settings](tools/run_qwen4_pascal.py) on top of the [base 16K preset](presets/qwen4-pascal-iq2-xxs.json) and opens [local chat](http://127.0.0.1:8005/). Press Ctrl+C to stop the server. For another CUDA toolkit location, pass `--cuda-bin "D:\CUDA\v12.9\bin"`. For benchmark reproduction, the [launcher](tools/run_qwen4_pascal.py) can also export a populated config with `--write-config`.
 
+To change the default 16K context, append `--max-context 32768`, `--max-context 65536` or `--max-context 131072` to the launcher command. Leave `--prompt-batch` unset for automatic sizing up to 16,384 rows on UD-IQ3_S. The context limit includes both input and output tokens.
+
 ### Qwen4 GPU expert cache
 
 Leave `--cache-mb` unset for automatic sizing (`-1`). Native Qwen4 checks free VRAM after allocating model and KV buffers and adjusts the budget as prefill workspaces come and go. When the full set of supported routed experts fits, the engine can preload it. Otherwise, it keeps frequently used experts on the GPU and runs misses on the CPU.
@@ -64,14 +93,14 @@ To share VRAM with another application, append a positive cap in MiB, such as `-
 
 ## Additional Qwen4 benchmarks by quantization
 
-Each run on the **GTX 1050 Ti Mobile 4 GB** used the same **2,048-token English news prompt** and generated **200 tokens** in a **16K context**. The native engine used INT8 KV, 12 CPU threads, automatic expert caching and Prompt Lookup. MTP was off. The [optimized UD-IQ3_S result](#faster-ud-iq3_s-decoding) is the average of two runs. Each other row shows one run from the original compatibility tests. This table spans multiple builds. The shorter test counts all 200 generated tokens in the decode rate. The longer comparison above excludes the first token.
+Each run on the **GTX 1050 Ti Mobile 4 GB** used the same **2,048-token English news prompt** and generated **200 tokens** in a **16K context**. The native engine used INT8 KV, 12 CPU threads, automatic expert caching and Prompt Lookup. MTP was off. The [v0.2.5 UD-IQ3_S result](#faster-ud-iq3_s-decoding) averages two new runs. Each other row shows one run from the original compatibility tests. This table spans multiple builds. The shorter test counts all 200 generated tokens in the decode rate. The longer comparison above excludes the first token.
 
 | Quant | Prefill (tok/s) | Decode (tok/s) | Cache budget | Hit rate | Exact GGUF files |
 | --- | ---: | ---: | ---: | ---: | --- |
 | UD-IQ2_XXS (baseline) | 216.30 | 11.20 | 1,197 MiB | 51.69% | Unsloth [1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/93903a4ac761af2b3f55e5f42e42a5264031f542/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf) · [2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/93903a4ac761af2b3f55e5f42e42a5264031f542/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf) |
 | UD-IQ2_XS | 183.58 | 11.50 | 1,013 MiB | 44.11% | Unsloth [1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf) · [2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf) |
 | UD-IQ3_XXS | 177.59 | 10.32 | 753 MiB | 33.26% | Unsloth [1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf) · [2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf) |
-| **UD-IQ3_S** | **228.15** | **17.27** | 1,325 MiB | 44.85% | Unsloth [1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf) · [2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf) |
+| **UD-IQ3_S** | **236.54** | **17.36** | 1,333 MiB | 45.08% | Unsloth [1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf) · [2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf) |
 | IQ3_XS | 186.50 | 10.89 | 755 MiB | 34.53% | bartowski [GGUF](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/resolve/beca70cfdea28322e3ed11e224848936fb0ccfc6/Qwen4-35B-A3B-IQ3_XS.gguf) |
 | UD-Q4_K_S | 148.41 | 11.55 | 573 MiB | 23.79% | Unsloth [1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf) · [2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf) |
 | UD-Q4_K_M | 114.10 | 11.02 | 455 MiB | 19.78% | Unsloth [1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf) · [2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf) |
@@ -79,22 +108,24 @@ Each run on the **GTX 1050 Ti Mobile 4 GB** used the same **2,048-token English 
 
 **Download every numbered file in one row** and keep the original filenames together. For a single-file model, use the GGUF link. All links point to the tested revisions. Unsloth's tested revision has UD-IQ3_S and UD-IQ3_XXS. The plain IQ3_XS row uses bartowski's weights. The two Q4_K_M rows also come from different publishers.
 
-The cache budget is the GPU expert limit at the start of decode. Hit rate is the fraction of expert lookups served by the GPU cache during generation. For **UD-IQ3_S**, the automatic limit rose from 1,321 MiB at startup to 1,325 MiB when Strata released the prompt workspace. The budget can change again during generation.
+The cache budget is the GPU expert limit at the start of decode. Hit rate is the fraction of expert lookups served by the GPU cache during generation. For **UD-IQ3_S**, the automatic limit rose from 1,321 MiB at startup to 1,333 MiB when Strata released the prompt workspace. The budget can change again during generation.
 
 For bartowski and ggml-org, we verified the full upstream SHA-256 hashes and tested the original tensor data in a temporary two-file layout. End-to-end inference with their original file layouts remains unverified. Some summaries contained numerical errors. See the [compatibility report and reproduction steps](docs/qwen4-quant-compatibility.md) for the quality checks, tile sizes and memory trade-offs.
 
 ### Faster UD-IQ3_S decoding
 
-The [sixth optimization pass](docs/qwen4-iq3s-round6.md) raised mean decode from **16.38 to 17.22 tok/s (+5.12%)** over the [fifth pass](docs/qwen4-iq3s-round5.md). Mean prefill changed by +0.24%, too little to draw a conclusion. We ran the two builds in A–B–B–A order for each task, with two runs per build and task. Each run used a 16K context, 2,048 input tokens and 200 output tokens.
+At 16K with 15,830 news tokens, v0.2.5 increased decode from **16.51 to 17.28 tok/s**. Improvements varied with the workload. The 4K coding run fell from 17.20 to 16.37 tok/s. See the [six comparisons with v0.2.4](docs/qwen4-pascal-benchmark.md#changes-since-v024).
 
-| Task | Previous prefill | Current prefill | Previous decode | Current decode | Decode gain |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| News summary | 228.62 | 228.15 | 16.25 | **17.27** | +6.31% |
-| Python coding | 220.40 | 221.96 | 16.51 | **17.16** | +3.95% |
+The shorter quantization benchmark above uses 2,048 prompt tokens, a 16K context and exactly 200 generated tokens. We repeated both tasks twice with v0.2.5. Each arrow compares the mean on [v0.2.4](docs/qwen4-iq3s-round6.md) with the new mean. Throughput is in tok/s.
 
-Strata now grows the INT8 KV cache in 4,096-token steps on UD-IQ3_S. Short prompts leave more room for experts. The cache ranks experts by usage frequency and can reassign space between layers with compatible weight formats. Optimized CUDA projections and hyper-connections reduce work per generated token.
+| Task | Prefill | Change | Decode | Change |
+| --- | ---: | ---: | ---: | ---: |
+| News summary | 228.15 → 236.54 | +3.7% | 17.27 → 17.36 | +0.5% |
+| Python coding | 221.96 → 232.12 | +4.6% | 17.16 → 17.58 | +2.4% |
 
-[All sixth-pass measurements](bench/results/qwen4-ud-iq3-s-round6.csv) · [Output checks](docs/qwen4-iq3s-round6.md#correctness-and-reproduction) · [First comparison with v0.2.3](docs/qwen4-iq3s-decode.md)
+The latest launcher combines [adaptive prefill sizing](docs/qwen4-iq3s-round7.md), [workspace reuse](docs/qwen4-iq3s-round8.md), [fewer prompt passes](docs/qwen4-iq3s-round9.md) and [paired GDN reads and batched QSA](docs/qwen4-iq3s-round10.md). The last Q8_0 read change alone averaged +0.32% decode across eight runs. That difference was within the observed variability.
+
+[Short v0.2.5 results](bench/results/qwen4-ud-iq3-s-v0.2.5-short.csv) · [Earlier runs](bench/results/qwen4-ud-iq3-s-round6.csv) · [First comparison with v0.2.3](docs/qwen4-iq3s-decode.md)
 
 ## Qwen3.6 benchmark and setup
 

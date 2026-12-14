@@ -71,6 +71,24 @@ foreach ($file in @(
     "bench/results/qwen4-ud-iq3-s-round5.csv",
     "docs/qwen4-iq3s-round6.md",
     "bench/results/qwen4-ud-iq3-s-round6.csv",
+    "docs/qwen4-long-prefill.md",
+    "bench/results/qwen4-iq3s-long-2026-12-14.csv",
+    "bench/results/qwen4-pascal-v0.2.5.csv",
+    "bench/results/qwen4-ud-iq3-s-v0.2.5-short.csv",
+    "docs/qwen4-iq3s-round7.md",
+    "bench/results/qwen4-ud-iq3-s-round7.csv",
+    "docs/qwen4-iq3s-round8.md",
+    "bench/results/qwen4-ud-iq3-s-round8-turns.csv",
+    "bench/results/qwen4-ud-iq3-s-round8.csv",
+    "docs/qwen4-iq3s-round9.md",
+    "bench/results/qwen4-ud-iq3-s-round9-decode-ms.csv",
+    "bench/results/qwen4-ud-iq3-s-round9-kernels.csv",
+    "bench/results/qwen4-ud-iq3-s-round9-prefill-ms.csv",
+    "bench/results/qwen4-ud-iq3-s-round9.csv",
+    "docs/qwen4-iq3s-round10.md",
+    "bench/results/qwen4-ud-iq3-s-round10-kernels.csv",
+    "bench/results/qwen4-ud-iq3-s-round10.csv",
+    "tools/test_qwen4_decode_loan.py",
     "tools/bench_qwen4_pascal.py",
     "tools/check_qwen4_quant.py",
     "tools/bench_qwen4_kv.py",
@@ -123,7 +141,7 @@ try {
         if ($file -like "docs/*.md") {
             # Keep links between packaged reports local and point source links to this revision.
             $text = [IO.File]::ReadAllText($source)
-            $generated[$file] = $text -replace '\]\(\.\./(src/|include/|engines/|README\.md)', ("]($sourceURL/" + '$1')
+            $generated[$file] = $text -replace '\]\(\.\./(src/|include/|engines/|bench/pascal_throughput\.cu|README\.md)', ("]($sourceURL/" + '$1')
             continue
         }
         [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $source, "$packageName/$file") | Out-Null
