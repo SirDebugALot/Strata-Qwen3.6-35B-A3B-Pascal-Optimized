@@ -74,6 +74,7 @@ foreach ($file in @(
     "docs/qwen4-long-prefill.md",
     "bench/results/qwen4-iq3s-long-2026-12-14.csv",
     "bench/results/qwen4-pascal-v0.2.5.csv",
+    "bench/results/qwen4-quants-v0.2.5.csv",
     "bench/results/qwen4-ud-iq3-s-v0.2.5-short.csv",
     "docs/qwen4-iq3s-round7.md",
     "bench/results/qwen4-ud-iq3-s-round7.csv",
