@@ -1,8 +1,44 @@
 #include "strata/runtime/qwen4_ple.hpp"
+#include "strata/runtime/cpu_executor.hpp"
 #include <array>
+#include <chrono>
+#include <cstdlib>
+#include <random>
+#include <vector>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
+
+// Each round starts with a different token stream so the first reader does
+// not automatically warm the next timed arm. The OS page cache is untouched.
+static void benchmark_gather(const strata::runtime::Qwen4Ple& ple) {
+    using Clock=std::chrono::steady_clock;
+    constexpr int n=256;
+    strata::runtime::CpuExecutor pool(12,true,0);
+    std::mt19937 rng(61300);
+    std::vector<float> rows(n*2048),check(n*2048);
+    std::array<int32_t,n+2> tokens;
+    for(int run=0;run<8;++run) {
+        for(auto& t:tokens) t=int32_t(rng()%248000);
+        const bool parallel=run%4==1 || run%4==2;
+        auto gather=[&](bool multi, float* out) {
+            auto row=[&](int t) {
+                const auto ids=ple.rows(tokens[t+2],{tokens[t],tokens[t+1]});
+                ple.gather(ids,out+size_t(t)*2048);
+            };
+            const auto start=Clock::now();
+            if(multi) pool.run(n,row);
+            else for(int t=0;t<n;++t) row(t);
+            return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+        };
+        const auto first=gather(parallel,rows.data());
+        gather(!parallel,check.data());
+        if(rows!=check) throw std::runtime_error("parallel PLE rows changed");
+        const auto warm=gather(parallel,rows.data());
+        std::cout<<"PLE gather rows="<<n<<" workers="<<(parallel?12:1)
+                 <<" first_ms="<<first<<" warm_ms="<<warm<<std::endl;
+    }
+}
 
 int main(int argc, char** argv) {
     try {
@@ -33,6 +69,7 @@ int main(int argc, char** argv) {
                     throw std::runtime_error("PLE gathered values disagree with GGUF bytes");
             }
         }
+        if(std::getenv("STRATA_QWEN4_PLE_GATHER_BENCH")) benchmark_gather(ple);
         auto invalid = ids; invalid[0] = static_cast<uint32_t>(ple.table_rows());
         bool rejected = false;
         try { ple.gather(invalid, output.data()); } catch (const std::out_of_range&) { rejected = true; }

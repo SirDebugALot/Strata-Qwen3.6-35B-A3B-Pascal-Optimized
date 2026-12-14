@@ -68,6 +68,8 @@ add_executable(test_qwen4_expert_transfer EXCLUDE_FROM_ALL "${STRATA_ROOT}/src/r
 target_link_libraries(test_qwen4_expert_transfer PRIVATE strata_runtime CUDA::cudart_static)
 add_executable(test_qwen4_hc EXCLUDE_FROM_ALL "${STRATA_ROOT}/src/runtime/test_qwen4_hc.cpp")
 target_link_libraries(test_qwen4_hc PRIVATE strata_runtime CUDA::cudart_static)
+add_executable(test_qwen4_kv_growth EXCLUDE_FROM_ALL "${STRATA_ROOT}/src/runtime/test_qwen4_kv_growth.cpp")
+target_link_libraries(test_qwen4_kv_growth PRIVATE strata_engine sg_native strata_prefill CUDA::cudart_static)
 add_executable(test_qwen4_decode_avx EXCLUDE_FROM_ALL "${STRATA_ROOT}/src/runtime/test_qwen4_decode_avx.cpp")
 target_link_libraries(test_qwen4_decode_avx PRIVATE sq_cpu strata_kernels_cpu strata_artifact)
 add_executable(test_qwen4_unified_gpu_expert EXCLUDE_FROM_ALL "${STRATA_ROOT}/src/runtime/test_qwen4_gpu_expert.cu")

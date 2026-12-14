@@ -17,6 +17,9 @@ void kq256_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_
 void kq256_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                 float* const* out, int r0, int r1);
 
+/// Single-token Q4_K x Q8_K decode, exactly 512 input columns.
+void qwen4_q4k_down_rows(const uint8_t* w, size_t row_bytes, const void* act, float* out, int r0, int r1);
+
 /// out[r] = w_r . x for BF16 rows (bits), fp32 x: the routing-aware prefetch's router (an estimate only).
 void bf16_rows_dot(const uint16_t* w, int rows, int cols, const float* x, float* out);
 /// The same for `nt` <= 8 tokens (x: nt rows of cols, cols % 8 == 0), out[t * rows + r].

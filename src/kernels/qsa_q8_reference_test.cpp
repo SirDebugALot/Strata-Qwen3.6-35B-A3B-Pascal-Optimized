@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <vector>
 
 using namespace strata::kernels;
 void check(cudaError_t e) {
@@ -81,16 +82,16 @@ static bool check_sparse_tile() {
     return ok;
 }
 static bool check_topk_widths() {
-    constexpr int nq=32, cap=2051, blocks=4097;
+    constexpr int nq=32, cap=2051, blocks=4353;
     auto s=qsa_real_shapes();
     auto* scores=buffer<float>(blocks*nq);
     auto* steps=buffer<int>(nq*kStepCount);
     auto* ref=buffer<int>(nq*cap);
     auto* got=buffer<int>(nq*cap);
     bool ok=true;
-    for(int nb : {514,1024,2048,2049,3073,4097}) {
+    for(int nb : {514,1024,2048,2049,3073,4097,4098,4352,4353}) {
         for(int i=0;i<nq;++i) {
-            const int n=std::min(16384,(nb-1)*4+i%4);
+            const int n=(nb-1)*4+i%4;
             qsa_step_fill(steps+i*kStepCount,n-1,s);
             for(int j=0;j<nb;++j)
                 scores[i*nb+j]=i%3==0 ? 0.f : float((j*3137+i*71)%(i%3==1?11:8191));
@@ -102,13 +103,88 @@ static bool check_topk_widths() {
             std::fprintf(stderr,"top-k mismatch at %d blocks\n",nb);
             ok=false;
         }
+        check(cudaMemset(got,0xff,nq*cap*sizeof(int)));
+        for(int i=0;i<nq;++i)
+            qsa_block_topk(scores+i*nb,steps+i*kStepCount,1,nb,cap,s,got+i*cap,nullptr);
+        check(cudaDeviceSynchronize());
+        if(std::memcmp(ref,got,sizeof(int)*nq*cap)) {
+            std::fprintf(stderr,"scalar top-k mismatch at %d blocks\n",nb);
+            ok=false;
+        }
     }
     for(void* ptr:std::initializer_list<void*>{scores,steps,ref,got}) check(cudaFree(ptr));
     return ok;
 }
+
+// Use the same allocation pitch as 16K decode. Exercise the 768-block
+// stride boundary and every incomplete tail. Passing active_blocks forces
+// the original one-warp-per-block scoring reference on the same inputs.
+static bool check_scalar_selection(bool bench) {
+    constexpr int blocks=16384/4+2, cap=2051, dim=128;
+    const auto s=qsa_real_shapes();
+    std::mt19937 gen(378);
+    std::uniform_real_distribution<float> val(-1.f,1.f);
+    std::vector<float> data((blocks+1+4)*dim),ref(blocks),got(blocks);
+    for(float& v:data) v=val(gen);
+    std::vector<int> ref_ids(cap),got_ids(cap);
+    float *pooled=nullptr,*scores=nullptr;
+    int *step=nullptr,*ids=nullptr;
+    check(cudaMalloc(&pooled,data.size()*sizeof(float)));
+    check(cudaMalloc(&scores,blocks*sizeof(float)));
+    check(cudaMalloc(&step,kStepCount*sizeof(int)));
+    check(cudaMalloc(&ids,cap*sizeof(int)));
+    check(cudaMemcpy(pooled,data.data(),data.size()*sizeof(float),cudaMemcpyHostToDevice));
+    const float* dead=pooled+blocks*dim;
+    const float* query=dead+dim;
+    const auto launch=[&] {
+        qsa_block_scores(pooled,dead,query,step,1,blocks,s,scores,nullptr);
+        qsa_block_topk(scores,step,1,blocks,cap,s,ids,nullptr);
+    };
+    bool ok=true;
+    for(int cells:{2052,2053,2054,2055,2167,3071,3072,3073,8192,16383,16384}) {
+        int host[kStepCount];
+        qsa_step_fill(host,cells-1,s);
+        check(cudaMemcpy(step,host,sizeof(host),cudaMemcpyHostToDevice));
+        const size_t bytes=(cells/4+1)*sizeof(float);
+        qsa_block_scores(pooled,dead,query,step,1,blocks,s,scores,nullptr,blocks);
+        qsa_block_topk_ref(scores,step,1,blocks,cap,s,ids,nullptr);
+        check(cudaMemcpy(ref.data(),scores,bytes,cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(ref_ids.data(),ids,cap*sizeof(int),cudaMemcpyDeviceToHost));
+        check(cudaMemset(scores,0xff,blocks*sizeof(float)));
+        check(cudaMemset(ids,0xff,cap*sizeof(int)));
+        launch();
+        check(cudaMemcpy(got.data(),scores,bytes,cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(got_ids.data(),ids,cap*sizeof(int),cudaMemcpyDeviceToHost));
+        if(std::memcmp(ref.data(),got.data(),bytes) || got_ids!=ref_ids) {
+            std::fprintf(stderr,"scalar scores or selection mismatch at %d cells\n",cells);
+            ok=false;
+            break;
+        }
+        if(bench && (cells==2167 || cells==8192 || cells==16384)) {
+            cudaEvent_t begin,end;
+            check(cudaEventCreate(&begin)); check(cudaEventCreate(&end));
+            for(int i=0;i<25;++i) launch();
+            for(int trial=0;trial<3;++trial) {
+                check(cudaEventRecord(begin));
+                for(int i=0;i<1000;++i) launch();
+                check(cudaEventRecord(end)); check(cudaEventSynchronize(end));
+                float ms=0.f;
+                check(cudaEventElapsedTime(&ms,begin,end));
+                std::printf("QSA scalar score + top-k cells=%d time=%.3f us\n",cells,ms);
+            }
+            check(cudaEventDestroy(begin)); check(cudaEventDestroy(end));
+        }
+    }
+    check(cudaFree(pooled)); check(cudaFree(scores)); check(cudaFree(step)); check(cudaFree(ids));
+    std::printf("QSA scalar scores and selected IDs %s\n",ok?"bit-exact":"FAILED");
+    return ok;
+}
 int main() {
     if(!check_topk_widths()) return 1;
+    const bool bench=std::getenv("STRATA_QWEN4_QSA_SELECT_BENCH")!=nullptr;
+    if(!check_scalar_selection(bench)) return 1;
     if(!check_sparse_tile()) return 1;
+    if(bench) return 0;
     constexpr int cells=2052, rows=8, heads=16, chunks=33, values=rows*heads*256;
     constexpr int stride=chunks*heads*258+64;
     auto* q=buffer<float>(values);
@@ -146,6 +222,63 @@ int main() {
         QsaGateTile tile{};
         tile.identity_q8_pair=!sparse && std::getenv("STRATA_QWEN4_QSA_PAIR_INT8")!=nullptr;
         qsa_decode_attn_batch(q,pools,ids,steps,2051,shapes,scratch,striped,rows,nullptr,cells,tile);
+        if (std::getenv("STRATA_QWEN4_QSA_BENCH")) {
+            // Managed memory in the CPU reference fixture can be host-backed
+            // on Windows. Time the same device-resident layout as the server.
+            auto copy=[]<class T>(T* src,size_t size) {
+                T* dst=nullptr;
+                check(cudaMalloc(&dst,size*sizeof(T)));
+                if(src) check(cudaMemcpy(dst,src,size*sizeof(T),cudaMemcpyDefault));
+                return dst;
+            };
+            QsaAttnPools gpu=pools;
+            auto* dk=copy(k,cells*512);
+            auto* dv=copy(v,cells*512);
+            auto* dks=copy(ks,cells*8);
+            auto* dvs=copy(vs,cells*8);
+            auto* dp=copy(table,cells/4);
+            gpu.k_q=dk; gpu.v_q=dv; gpu.k_scale=dks; gpu.v_scale=dvs; gpu.page_table=dp;
+            auto* dq=copy(q,values);
+            auto* dids=copy(ids,cells*rows);
+            auto* dsteps=copy(steps,rows*kStepCount);
+            auto* dscratch=copy((float*)nullptr,rows*stride);
+            auto* dout=copy((float*)nullptr,values);
+            cudaStream_t stream;
+            check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+            auto run=[&]{qsa_decode_attn_batch(dq,gpu,dids,dsteps,2051,shapes,dscratch,dout,rows,stream,cells,tile);};
+            for(int i=0;i<25;++i) run();
+            cudaEvent_t begin,end;
+            check(cudaEventCreate(&begin));
+            check(cudaEventCreate(&end));
+            check(cudaEventRecord(begin,stream));
+            for(int i=0;i<300;++i) run();
+            check(cudaEventRecord(end,stream));
+            check(cudaEventSynchronize(end));
+            float ms=0;
+            check(cudaEventElapsedTime(&ms,begin,end));
+            std::printf("batch_us=%.3f ",ms*1000/300);
+            check(cudaMemcpy(original,dout,values*sizeof(float),cudaMemcpyDefault));
+            if(std::memcmp(original,striped,values*sizeof(float))!=0) return 3;
+            auto single=[&] {
+                qsa_decode_attn_step(dq+(rows-1)*heads*256,gpu,dids+(rows-1)*cells,dsteps+(rows-1)*kStepCount,
+                                     2051,shapes,dscratch,dout,stream);
+            };
+            for(int i=0;i<25;++i) single();
+            check(cudaEventRecord(begin,stream));
+            for(int i=0;i<1000;++i) single();
+            check(cudaEventRecord(end,stream));
+            check(cudaEventSynchronize(end));
+            check(cudaEventElapsedTime(&ms,begin,end));
+            std::printf("single_us=%.3f ",ms);
+            check(cudaMemcpy(original,dout,heads*256*sizeof(float),cudaMemcpyDefault));
+            if(std::memcmp(original,striped+(rows-1)*heads*256,heads*256*sizeof(float))!=0) return 4;
+            check(cudaEventDestroy(begin));
+            check(cudaEventDestroy(end));
+            check(cudaStreamDestroy(stream));
+            check(cudaMemset(original,0xff,values*sizeof(float)));
+            for(void* ptr : std::initializer_list<void*>{dq,dk,dv,dks,dvs,dp,dids,dsteps,dscratch,dout})
+                check(cudaFree(ptr));
+        }
         // Poison the scratch before reusing it. An omitted write in one
         // dispatch must never borrow the other dispatch's partial sums.
         check(cudaMemset(scratch,0xff,rows*stride*sizeof(float)));
@@ -182,6 +315,33 @@ int main() {
         }
         std::printf("sparse=%d changed=%d/%d max_abs=%.9g relative_l2=%.9g\n",sparse,changed,values,max_error,std::sqrt(ss/norm));
         if(max_error>1e-5 || ref_error>1e-5) return 1;
+        const char* warp_merge=std::getenv("STRATA_QWEN4_QSA_WARP_MERGE");
+        if(warp_merge && std::strcmp(warp_merge,"1")==0) {
+            // Scalar decode retains the maximum grid even on the first
+            // token. Force every width through that grid. Include one
+            // entirely missing interior split and an all-masked row.
+            if(sparse) {
+                std::fill_n(ids+7*cells+64,64,42*4);
+                std::fill_n(ids+3*cells,widths[3],42*4);
+            }
+            for(int r=0;r<rows;++r) {
+                const auto* query=q+r*heads*256;
+                const auto* step=steps+r*kStepCount;
+                const auto* selected=ids+r*cells;
+                check(cudaMemset(scratch,0xff,stride*sizeof(float)));
+                qsa_decode_attn_batch(query,pools,selected,step,2051,shapes,
+                                      scratch,striped+r*heads*256,1,nullptr,cells);
+                check(cudaMemset(scratch,0xff,stride*sizeof(float)));
+                qsa_decode_attn_step(query,pools,selected,step,2051,shapes,
+                                     scratch,original+r*heads*256,nullptr);
+            }
+            check(cudaDeviceSynchronize());
+            if(std::memcmp(original,striped,values*sizeof(float))) {
+                std::fprintf(stderr,"scalar 33-split merge mismatch (sparse=%d)\n",sparse);
+                return 5;
+            }
+            std::printf("scalar 33-split merge sparse=%d bit-exact\n",sparse);
+        }
     }
     for(void* ptr : std::initializer_list<void*>{q,k,v,ks,vs,table,ids,steps,scratch,original,striped})
         check(cudaFree(ptr));

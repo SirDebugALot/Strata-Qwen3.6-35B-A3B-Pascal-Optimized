@@ -82,7 +82,7 @@ __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long lo
     } else load8_q4(p, value, row, d0, out);
 }
 
-template <int KV_MODE, int G, bool striped=false, int VBatch=4, bool Thin=false, int Cells=64, bool Page4=false>
+template <int KV_MODE, int G, bool striped=false, int VBatch=4, bool Thin=false, int Cells=64, bool Page4=false, int KeyBatch=1>
 __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                              const int32_t* __restrict__ ids,
                                                              const int32_t* __restrict__ step, int n_kv_heads,
@@ -148,21 +148,51 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     }
     __syncthreads();
     // scores: each warp takes cells warp, warp+8, ...; each lane holds 8 of the 256 dimensions.
-    for (int c = warp; c < Cells; c += WARPS) {
-        if (c >= n_here || srow[c] < 0) {
-            if (lane < G) sp[lane][c] = -FLT_MAX;
-            continue;
-        }
-        float k8[8];
-        load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+    if constexpr (KeyBatch > 1) {
+        // Reuse each pair of shared-memory query vectors for several keys.
+        // A warp still reduces a single score in the original FP32 lane order.
+        static_assert(striped && KV_MODE==1 && Cells % (WARPS*KeyBatch)==0);
+        for (int base = warp; base < Cells; base += WARPS*KeyBatch) {
+            float keys[KeyBatch][8] = {};
+            bool valid[KeyBatch];
 #pragma unroll
-        for (int h = 0; h < G; ++h) {
-            const float4 qa = *reinterpret_cast<const float4*>(&sq[h][striped ? lane*4 : lane*8]);
-            const float4 qb = *reinterpret_cast<const float4*>(&sq[h][striped ? (lane+32)*4 : lane*8+4]);
-            float s = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
-                      k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
-            s = warp_sum(s);
-            if (lane == 0) sp[h][c] = s * scale;
+            for (int j=0;j<KeyBatch;++j) {
+                const int c=base+j*WARPS;
+                const auto row=srow[c];
+                valid[j]=c<n_here && row>=0;
+                if (valid[j]) load8_q8(p,false,row,lane*8,keys[j]);
+            }
+#pragma unroll
+            for (int h=0;h<G;++h) {
+                const float4 qa=*reinterpret_cast<const float4*>(&sq[h][lane*4]);
+                const float4 qb=*reinterpret_cast<const float4*>(&sq[h][(lane+32)*4]);
+#pragma unroll
+                for (int j=0;j<KeyBatch;++j) {
+                    const auto& k=keys[j];
+                    float s=k[0]*qa.x+k[1]*qa.y+k[2]*qa.z+k[3]*qa.w+
+                            k[4]*qb.x+k[5]*qb.y+k[6]*qb.z+k[7]*qb.w;
+                    s=warp_sum(s);
+                    if(lane==0) sp[h][base+j*WARPS]=valid[j]?s*scale:-FLT_MAX;
+                }
+            }
+        }
+    } else {
+        for (int c = warp; c < Cells; c += WARPS) {
+            if (c >= n_here || srow[c] < 0) {
+                if (lane < G) sp[lane][c] = -FLT_MAX;
+                continue;
+            }
+            float k8[8];
+            load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                const float4 qa = *reinterpret_cast<const float4*>(&sq[h][striped ? lane*4 : lane*8]);
+                const float4 qb = *reinterpret_cast<const float4*>(&sq[h][striped ? (lane+32)*4 : lane*8+4]);
+                float s = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
+                          k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+                s = warp_sum(s);
+                if (lane == 0) sp[h][c] = s * scale;
+            }
         }
     }
     __syncthreads();
@@ -404,6 +434,50 @@ __global__ void __launch_bounds__(THREADS) attn_identity_pair_chunk_kernel(
     }
 }
 
+// One warp owns 32 output channels of one Qwen4 head. Load the first
+// 32 split statistics by lane and broadcast the last split directly.
+// The maximum is parallel but both FMA chains stay in ascending split
+// order. Fully populated lists allow unconditional, independent loads.
+__global__ void attn_merge_warp33(const float* __restrict__ part_acc,
+                                  const float* __restrict__ part_m,
+                                  const float* __restrict__ part_l,
+                                  float* __restrict__ attn) {
+    constexpr int G=8, splits=33;
+    constexpr unsigned mask=0xffffffffu;
+    const int h=blockIdx.y, lane=threadIdx.x&31;
+    const int d=blockIdx.x*blockDim.x+threadIdx.x;
+    const int base=(h/G)*splits*G+h%G;
+    const float m=part_m[base+lane*G], l=part_l[base+lane*G];
+    const float tail=part_m[base+32*G];
+    const float peak=warp_max(fmaxf(m,tail));
+    const float w=__expf(m-peak);
+    const unsigned valid=__ballot_sync(mask,m!=-FLT_MAX);
+    float sum=0.f, value=0.f;
+    if(valid==mask) {
+#pragma unroll
+        for(int j=0;j<32;++j) {
+            const float weight=__shfl_sync(mask,w,j);
+            sum=fmaf(__shfl_sync(mask,l,j),weight,sum);
+            value=fmaf(part_acc[(base+j*G)*HD+d],weight,value);
+        }
+    } else {
+        // Empty chunks do not initialize part_acc. Never consume their
+        // vectors, even multiplied by zero, on a short or masked row.
+        for(int j=0;j<32;++j) {
+            if(!(valid&(1u<<j))) continue;
+            const float weight=__shfl_sync(mask,w,j);
+            sum=fmaf(__shfl_sync(mask,l,j),weight,sum);
+            value=fmaf(part_acc[(base+j*G)*HD+d],weight,value);
+        }
+    }
+    if(tail!=-FLT_MAX) {
+        const float weight=__expf(tail-peak);
+        sum=fmaf(part_l[base+32*G],weight,sum);
+        value=fmaf(part_acc[(base+32*G)*HD+d],weight,value);
+    }
+    attn[h*HD+d]=sum>0.f?value/sum:0.f;
+}
+
 template <int G,bool Shared=false,bool Pack=false>
 __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict__ part_acc,
                                                         const float* __restrict__ part_m,
@@ -509,6 +583,17 @@ static void striped_batch(dim3 grid,cudaStream_t st,const float* q,QsaAttnPools 
         attn_chunk_kernel<1,G,true,N,Compact><<<grid,THREADS,0,st>>>(q,pools,ids,steps,heads,page,
             scale,acc,m,l,chunks,cap,stride,pitch);
     };
+    if constexpr (G==8) {
+        static const bool four_keys=[] {
+            const char* mode=std::getenv("STRATA_QWEN4_QSA_KEY_BATCH");
+            return mode && mode[0]=='4' && !mode[1];
+        }();
+        if (four_keys && page==4 && heads==2 && !wide && !thin) {
+            attn_chunk_kernel<1,G,true,4,false,64,false,4><<<grid,THREADS,0,st>>>(
+                q,pools,ids,steps,heads,page,scale,acc,m,l,chunks,cap,stride,pitch);
+            return;
+        }
+    }
     if(thin && page==4 && heads==2) {
         if(wide) launch.template operator()<8,true>();
         else launch.template operator()<4,true>();
@@ -691,16 +776,27 @@ static void qsa_decode_attn_step_impl(const float* q, const QsaAttnPools& pools,
     else if (kv_mode == 2)
         attn_chunk_kernel<2, G><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks);
-    else if (kv_mode == 1 && G==8 && striped_q8_enabled())
-        attn_chunk_kernel<1, G, true><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
-                                                        scale, part_acc, part_m, part_l, n_chunks);
+    else if (kv_mode == 1 && G==8 && striped_q8_enabled()) {
+        // A single query has no batch stride, and consumes the same 64-cell
+        // split and reduction as the batched path.
+        static const bool reuse_keys=qsa_opt("STRATA_QWEN4_QSA_DECODE_KEYS");
+        if(reuse_keys && s.page_size==4 && s.n_head_kv==2)
+            striped_batch<G>(grid,st,q,pools,ids,step,2,4,scale,part_acc,part_m,part_l,n_chunks,0,0,0);
+        else
+            attn_chunk_kernel<1, G, true><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+                                                            scale, part_acc, part_m, part_l, n_chunks);
+    }
     else if (kv_mode == 1)
         attn_chunk_kernel<1, G><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks);
     else
         attn_chunk_kernel<0, G><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks);
-    attn_merge_kernel<G><<<(unsigned) s.n_head, HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, attn);
+    static const bool warp_merge=qsa_opt("STRATA_QWEN4_QSA_WARP_MERGE");
+    if(warp_merge && kv_mode==1 && G==8 && s.n_head_kv==2 && s.page_size==4 && n_chunks==33)
+        attn_merge_warp33<<<dim3(HD/64,16),64,0,st>>>(part_acc,part_m,part_l,attn);
+    else
+        attn_merge_kernel<G><<<(unsigned) s.n_head, HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, attn);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "qsa_decode_attn: %s\n", cudaGetErrorString(e));

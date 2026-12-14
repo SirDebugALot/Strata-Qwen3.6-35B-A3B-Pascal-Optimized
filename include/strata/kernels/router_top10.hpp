@@ -17,4 +17,9 @@ namespace strata::kernels {
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
                   void* stream);
 
+// Single 2048-wide Qwen4 row, 256 experts, top 8. Mapped outputs become
+// host-readable after the caller's stream event. No sequence counter is rung.
+void qwen4_router_publish(const float* logits, int* ids, float* weights, const float* x,
+                          float* mapped_x, int32_t* mapped_ids, float* mapped_weights, void* stream);
+
 }  // namespace strata::kernels

@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <numeric>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -107,6 +108,66 @@ int run_case(const char* name, const std::vector<float>& logits, int n_tokens, i
     return (int) (id_bad + w_bad);
 }
 
+// Exercise the host handoff at the same synchronization point as decode.
+// Use the original single-row kernel as an exact reference for both routes.
+int check_qwen4() {
+    constexpr int rows=32, ne=256, k=8, width=2048;
+    struct alignas(16) Packet { float x[width]; int ids[k]; float w[k]; };
+    Packet *host=nullptr,*mapped=nullptr;
+    check(cudaHostAlloc(&host,sizeof(Packet),cudaHostAllocMapped),"allocate packet");
+    check(cudaHostGetDevicePointer(reinterpret_cast<void**>(&mapped),host,0),"map packet");
+    cudaStream_t stream{};
+    cudaEvent_t ready{};
+    check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking),"stream");
+    check(cudaEventCreateWithFlags(&ready,cudaEventDisableTiming),"route event");
+    std::vector<float> logits(rows*ne), x(width), weights(rows*k);
+    std::vector<int> ids(rows*k);
+    std::mt19937 rng(2027);
+    for(auto& v:logits) v=float(int(rng()%31)-15);
+    std::fill_n(logits.data(),ne,0.f);
+    std::fill_n(logits.data()+ne,ne,-1000.f);
+    logits[2*ne-1]=1000.f;
+    std::iota(x.begin(),x.end(),-1024.f);
+    float *dl=nullptr,*dx=nullptr,*dw=nullptr;
+    int* di=nullptr;
+    check(cudaMalloc(&dl,rows*ne*4),"logits");
+    check(cudaMalloc(&dx,width*4),"x");
+    check(cudaMalloc(&dw,rows*k*4),"weights");
+    check(cudaMalloc(&di,rows*k*4),"ids");
+    check(cudaMemcpyAsync(dl,logits.data(),rows*ne*4,cudaMemcpyHostToDevice,stream),"copy logits");
+    check(cudaMemcpyAsync(dx,x.data(),width*4,cudaMemcpyHostToDevice,stream),"copy x");
+    using namespace strata::kernels;
+    for(int t=0;t<rows;++t)
+        router_top10(dl+t*ne,1,ne,k,di+t*k,dw+t*k,stream);
+    check(cudaMemcpyAsync(ids.data(),di,rows*k*4,cudaMemcpyDeviceToHost,stream),"reference ids");
+    check(cudaMemcpyAsync(weights.data(),dw,rows*k*4,cudaMemcpyDeviceToHost,stream),"reference weights");
+    check(cudaStreamSynchronize(stream),"reference ready");
+    int errors=0;
+    auto compare=[&] {
+        std::vector<int> got_ids(rows*k);
+        std::vector<float> got_w(rows*k);
+        check(cudaMemcpyAsync(got_ids.data(),di,rows*k*4,cudaMemcpyDeviceToHost,stream),"ids");
+        check(cudaMemcpyAsync(got_w.data(),dw,rows*k*4,cudaMemcpyDeviceToHost,stream),"weights");
+        check(cudaStreamSynchronize(stream),"compare");
+        if(ids!=got_ids || weights!=got_w) ++errors;
+    };
+    router_top10(dl,rows,ne,k,di,dw,stream);
+    compare();
+    for(int t=0;t<rows;++t) {
+        std::memset(host,0xff,sizeof(Packet));
+        qwen4_router_publish(dl+t*ne,di+t*k,dw+t*k,dx,mapped->x,mapped->ids,mapped->w,stream);
+        check(cudaEventRecord(ready,stream),"record route");
+        check(cudaEventSynchronize(ready),"wait route");
+        if(std::memcmp(x.data(),host->x,width*4) || std::memcmp(ids.data()+t*k,host->ids,k*4)
+           || std::memcmp(weights.data()+t*k,host->w,k*4)) ++errors;
+    }
+    compare();
+    cudaEventDestroy(ready); cudaStreamDestroy(stream);
+    cudaFree(dl); cudaFree(dx); cudaFree(di); cudaFree(dw); cudaFreeHost(host);
+    std::printf("  Qwen4 256x8 batched and mapped outputs: %d mismatches\n",errors);
+    return errors;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -121,7 +182,7 @@ int main(int argc, char** argv) {
     const int NT = 64;
     std::mt19937 rng(2024);
     std::normal_distribution<float> gauss(0.0f, 1.0f);
-    int bad = 0;
+    int bad = check_qwen4();
 
     // ---- random logits
     std::vector<float> a((size_t) NT * NE);

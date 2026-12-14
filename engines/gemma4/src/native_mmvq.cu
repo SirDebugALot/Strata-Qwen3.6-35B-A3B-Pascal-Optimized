@@ -217,10 +217,11 @@ __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gat
 }
 
 // Exact pinned vec_dot_q5_K_q8_1_impl_vmmq expression and integer dot order.
+template<bool StagedSum = false>
 __device__ __forceinline__ float q5_q8_dot_impl(
     const int* __restrict__ vl, const int* __restrict__ vh, const int* __restrict__ u,
     const uint8_t* __restrict__ sc, const uint8_t* __restrict__ m, const half2& dm5,
-    const float* __restrict__ d8) {
+    const float* __restrict__ d8, const int* __restrict__ sums = nullptr) {
     float sumf_d = 0.0f;
     float sumf_m = 0.0f;
 #pragma unroll
@@ -232,7 +233,8 @@ __device__ __forceinline__ float q5_q8_dot_impl(
         const int v0i = vl0i | vh0i;
         const int v1i = vl1i | vh1i;
         const int dot1 = STRATA_DP4A(v0i, u[2 * i], STRATA_DP4A(v1i, u[2 * i + 1], 0));
-        const int dot2 = STRATA_DP4A(0x01010101, u[2 * i], STRATA_DP4A(0x01010101, u[2 * i + 1], 0));
+        const int dot2 = StagedSum ? sums[i] :
+            STRATA_DP4A(0x01010101, u[2 * i], STRATA_DP4A(0x01010101, u[2 * i + 1], 0));
         sumf_d += d8[i] * (dot1 * sc[i]);
         sumf_m += d8[i] * (dot2 * m[i]);
     }
@@ -240,8 +242,10 @@ __device__ __forceinline__ float q5_q8_dot_impl(
     return dm5f.x * sumf_d - dm5f.y * sumf_m;
 }
 
+template<int SumStride = 0, bool VectorHeader = false>
 __device__ __forceinline__ float q5_q8_dot(const Q5KBlock* __restrict__ bq5,
-                                          const Q81Block* __restrict__ bq8, int iqs) {
+                                          const Q81Block* __restrict__ bq8, int iqs,
+                                          const int4* staged = nullptr) {
     int vl[2];
     int vh[2];
     int u[4];
@@ -253,6 +257,31 @@ __device__ __forceinline__ float q5_q8_dot(const Q5KBlock* __restrict__ bq5,
     vl[1] = ql[4];
     vh[0] = qh[0] >> bq8_offset;
     vh[1] = qh[4] >> bq8_offset;
+
+    if constexpr (VectorHeader) {
+        // The Q5_K block stride is 176 bytes. At an aligned base the
+        // whole header (d, dmin and 12 scale bytes) is one vector load.
+        // Each selector gathers two scale bytes and two minimum bytes.
+        static_assert(SumStride != 0 && sizeof(Q5KBlock) == 176);
+        const uint4 header = *reinterpret_cast<const uint4*>(bq5);
+        const unsigned selector = (bq8_offset & 2) ? 0x7632u : 0x5410u;
+        const unsigned base = __byte_perm(header.y, header.z, selector);
+        const unsigned low = __byte_perm(header.w, header.w >> 4, selector);
+        const unsigned sm = bq8_offset < 4 ? (base & 0x3f3f3f3fu) :
+            ((base >> 2) & 0x30303030u) | (low & 0x0f0f0f0fu);
+        int sums[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int4 v = staged[i * SumStride];
+            u[2*i] = v.x;
+            u[2*i + 1] = v.y;
+            sums[i] = v.z;
+            d8[i] = __int_as_float(v.w);
+        }
+        const auto* scale = reinterpret_cast<const uint8_t*>(&sm);
+        return q5_q8_dot_impl<true>(vl, vh, u, scale, scale + 2,
+            *reinterpret_cast<const half2*>(&header.x), d8, sums);
+    }
 
     const uint16_t* scales = reinterpret_cast<const uint16_t*>(bq5->scales);
     const int j = bq8_offset / 2;
@@ -268,6 +297,18 @@ __device__ __forceinline__ float q5_q8_dot(const Q5KBlock* __restrict__ bq5,
                      ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
     const uint8_t* sc = reinterpret_cast<const uint8_t*>(aux);
     const uint8_t* m = sc + 2;
+    if constexpr (SumStride != 0) {
+        int sums[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int4 v = staged[i * SumStride];
+            u[2*i] = v.x;
+            u[2*i + 1] = v.y;
+            sums[i] = v.z;
+            d8[i] = __int_as_float(v.w);
+        }
+        return q5_q8_dot_impl<true>(vl, vh, u, sc, m, bq5->dm, d8, sums);
+    }
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const Q81Block* bq8i = bq8 + bq8_offset + i;
@@ -744,7 +785,7 @@ __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
 // per output. Broadcast one Q8_1 input across the rows of this CTA and
 // keep the four original partial sums in registers instead of exchanging
 // them between warps. Preserve the reference order for both widths.
-template<int Rows, int Width>
+template<int Rows, int Width, bool StageSum = false, bool VectorHeader = false>
 __launch_bounds__(Rows * WARP, 1)
 __global__ void qwen4_q5_rows(const Q5KBlock* __restrict__ weights,
                               const Q81Block* __restrict__ input,
@@ -752,11 +793,26 @@ __global__ void qwen4_q5_rows(const Q5KBlock* __restrict__ weights,
     static_assert(Width == 2048 || Width == 4096);
     constexpr int blocks = Width / QK;
     constexpr int vectors = Width / Q8K * sizeof(Q81Block) / sizeof(uint4);
-    __shared__ uint4 tile[vectors];
+    __shared__ uint4 tile[StageSum ? Width / 8 : vectors];
     const int lane = int(threadIdx.x);
     const int warp = int(threadIdx.y);
-    const auto* src = reinterpret_cast<const uint4*>(input);
-    for (int i = warp * WARP + lane; i < vectors; i += Rows * WARP) tile[i] = src[i];
+    if constexpr (StageSum) {
+        // The Q5 minimum correction needs a sum of the eight quantized
+        // bytes at offsets j and j+16. Compute it once for the entire CTA,
+        // not once per output. Separate even and odd Q8 blocks so each
+        // lane can fetch its pair of words, correction and scale together.
+        for (int i = warp * WARP + lane; i < Width / 8; i += Rows * WARP) {
+            const int p = i % (Width / 16);
+            const auto& block = input[(p / 4) * 2 + i / (Width / 16)];
+            const auto* q = reinterpret_cast<const int*>(block.qs) + p % 4;
+            const int a = q[0], b = q[4];
+            const int sum = STRATA_DP4A(0x01010101, a, STRATA_DP4A(0x01010101, b, 0));
+            reinterpret_cast<int4*>(tile)[i] = make_int4(a,b,sum,__float_as_int(__low2float(block.ds)));
+        }
+    } else {
+        const auto* src = reinterpret_cast<const uint4*>(input);
+        for (int i = warp * WARP + lane; i < vectors; i += Rows * WARP) tile[i] = src[i];
+    }
     __syncthreads();
     const int row = int(blockIdx.x) * Rows + warp;
     if (row >= n_out) return;
@@ -767,9 +823,17 @@ __global__ void qwen4_q5_rows(const Q5KBlock* __restrict__ weights,
 #pragma unroll
     for (int group = 0; group < WARPS; ++group) {
         const int k = group * 2 + lane / (QI / VDR);
-        float partial = q5_q8_dot(w + k, x + k * 8, qs);
-        if constexpr (Width == 4096)
-            partial += q5_q8_dot(w + k + 8, x + (k + 8) * 8, qs);
+        float partial;
+        if constexpr (StageSum) {
+            const auto* p = reinterpret_cast<const int4*>(tile) + group * WARP + lane;
+            partial = q5_q8_dot<Width/16,VectorHeader>(w + k, nullptr, qs, p);
+            if constexpr (Width == 4096)
+                partial += q5_q8_dot<Width/16,VectorHeader>(w + k + 8, nullptr, qs, p + 8 * 16);
+        } else {
+            partial = q5_q8_dot(w + k, x + k * 8, qs);
+            if constexpr (Width == 4096)
+                partial += q5_q8_dot(w + k + 8, x + (k + 8) * 8, qs);
+        }
         sum += partial;
     }
     sum = warp_sum(sum);
@@ -815,6 +879,7 @@ __global__ void native_q4_k_rows_mmvq_kernel(const Q4KBlock* __restrict__ w,
 
 // Exact pinned vec_dot_q6_K_q8_1: keep signed per-16-element scales,
 // signed-byte subtraction, DP4A order, and the float accumulation sequence.
+template<bool FastBias = false>
 __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __restrict__ u,
                                               const int8_t* __restrict__ scales,
                                               float d, const float* __restrict__ d8) {
@@ -824,19 +889,24 @@ __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __res
         const int sc = scales[4 * i];
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-        const int vi = __vsubss4(vil | vih, 0x20202020);
+        // Each decoded byte is in [0,63]. Adding 96 cannot carry into the
+        // next byte. Flipping its sign bit yields exactly the signed byte v-32.
+        const int vi = FastBias ? int((unsigned(vil | vih) + 0x60606060u) ^ 0x80808080u)
+                                : __vsubss4(vil | vih, 0x20202020);
         sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
     }
     return d * sumf;
 }
 
+template<bool FastBias = false, bool Aligned = false>
 __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
                                           const Q81Block* __restrict__ x, int iqs) {
     const int bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
     const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
     const int vh_shift = 2 * ((iqs % 16) / 8);
-    const int vl = load_int_b2(w->ql, iqs);
-    const int vh = load_int_b2(w->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
+    const int hi = 8 * (iqs / 16) + iqs % 8;
+    const int vl = Aligned ? reinterpret_cast<const int*>(w->ql)[iqs] : load_int_b2(w->ql, iqs);
+    const int vh = (Aligned ? reinterpret_cast<const int*>(w->qh)[hi] : load_int_b2(w->qh, hi)) >> vh_shift;
     int u[2];
     float d8[2];
 #pragma unroll
@@ -844,12 +914,53 @@ __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
         u[i] = reinterpret_cast<const int*>(x[bq8_offset + 2 * i].qs)[iqs % 8];
         d8[i] = __low2float(x[bq8_offset + 2 * i].ds);
     }
-    return q6_q8_dot_impl(vl, vh, u, w->scales + scale_offset, w->d, d8);
+    return q6_q8_dot_impl<FastBias>(vl, vh, u, w->scales + scale_offset, w->d, d8);
 }
+
+#if !defined(__HIPCC__)
+// Qwen4 Q6_K, 2048 inputs per row. A warp reads each 210-byte block in
+// two aligned transactions at the instruction level (32 and 21 dwords).
+// An odd block starts two bytes before its nominal base. Each even block
+// reads two bytes from the paired odd block, so neither edge crosses a
+// row boundary. Preserve the original lane's codes, scale pair and Q8_1.
+template<bool Odd>
+__device__ __forceinline__ float q6_q8_packet(const uint32_t* __restrict__ row, int k,
+                                               const Q81Block* __restrict__ x, int lane) {
+    constexpr unsigned mask = 0xffffffffu;
+    const uint32_t* src = row + k * sizeof(Q6KBlock) / sizeof(uint32_t);
+    const uint32_t first = src[lane];
+    const uint32_t tail = lane < 21 ? src[32 + lane] : 0;
+    const int hi = 8 * (lane / 16) + lane % 8;
+    uint32_t vl = first, vh = __shfl_sync(mask, tail, hi);
+    if constexpr (Odd) {
+        // The last low-code word gets its top half from tail lane 0.
+        const auto next = __shfl_sync(mask, lane == 0 ? tail : first, (lane + 1) & 31);
+        vl = __byte_perm(first, next, 0x5432);
+        vh = __byte_perm(vh, __shfl_sync(mask, tail, hi + 1), 0x5432);
+    }
+    vh >>= 2 * ((lane % 16) / 8);
+    const int offset = 8 * (lane / 16) + (lane % 16) / 4 + (Odd ? 2 : 0);
+    const int shift = 8 * (offset % 4);
+    int8_t scales[5];
+    scales[0] = int8_t(__shfl_sync(mask, tail, 16 + offset / 4) >> shift);
+    scales[4] = int8_t(__shfl_sync(mask, tail, 17 + offset / 4) >> shift);
+    const uint32_t last = __shfl_sync(mask, tail, 20);
+    const float d = __half2float(__ushort_as_half(uint16_t(last >> (Odd ? 16 : 0))));
+    const int bq8_offset = 4 * (lane / 16) + (lane % 16) / 8;
+    int u[2];
+    float d8[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        u[i] = reinterpret_cast<const int*>(x[bq8_offset + 2 * i].qs)[lane % 8];
+        d8[i] = __low2float(x[bq8_offset + 2 * i].ds);
+    }
+    return q6_q8_dot_impl<true>(int(vl), int(vh), u, scales, d, d8);
+}
+#endif
 
 // One output per warp. Preserve the generic Q6_K kernel's four ordered
 // partial sums, including the k, k+4 pairs in the 2048-wide LM head.
-template<int Rows, int Width>
+template<int Rows, int Width, bool AlignedPairs = false, bool Packet = false>
 __launch_bounds__(Rows * WARP, 1)
 __global__ void qwen4_q6_rows(const Q6KBlock* __restrict__ weights,
                               const Q81Block* __restrict__ input,
@@ -872,8 +983,26 @@ __global__ void qwen4_q6_rows(const Q6KBlock* __restrict__ weights,
     for (int group = 0; group < WARPS; ++group) {
         float partial = 0.0f;
 #pragma unroll
-        for (int k = group; k < blocks; k += WARPS)
-            partial += q6_q8_dot(w + k, x + k * 8, lane);
+        for (int k = group; k < blocks; k += WARPS) {
+            // Each row contains an even number of 210-byte blocks. A group
+            // keeps the same alignment for all of its partial sums.
+#if !defined(__HIPCC__)
+            if constexpr (Packet) {
+                static_assert(AlignedPairs && Width == 2048);
+                const auto* row_words = reinterpret_cast<const uint32_t*>(w);
+                if ((group & 1) == 0)
+                    partial += q6_q8_packet<false>(row_words, k, x + k * 8, lane);
+                else
+                    partial += q6_q8_packet<true>(row_words, k, x + k * 8, lane);
+            } else
+#endif
+            if constexpr (AlignedPairs) {
+                if ((group & 1) == 0)
+                    partial += q6_q8_dot<true,true>(w + k, x + k * 8, lane);
+                else
+                    partial += q6_q8_dot<true,false>(w + k, x + k * 8, lane);
+            } else partial += q6_q8_dot(w + k, x + k * 8, lane);
+        }
         sum += partial;
     }
     sum = warp_sum(sum);
@@ -2610,7 +2739,29 @@ void native_q5_k_mmvq_rows(const void* weights, const void* x_q8_1, float* y,
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, rows_per_block);
     const unsigned blocks = (unsigned(n_out) + rows_per_block - 1) / rows_per_block;
-    if (n_in == 2048) {
+    static const bool stage_sum = [] {
+        const char* v = std::getenv("STRATA_QWEN4_Q5K_STAGE_SUM");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    static const bool vector_header = [] {
+        const char* v = std::getenv("STRATA_QWEN4_Q5K_HEADER");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (vector_header && stage_sum && !(reinterpret_cast<std::uintptr_t>(weights) & 15)) {
+        if (n_in == 2048) {
+            if (rows_per_block == 8) qwen4_q5_rows<8,2048,true,true><<<blocks,threads,0,s>>>(w,x,y,n_out);
+            else qwen4_q5_rows<4,2048,true,true><<<blocks,threads,0,s>>>(w,x,y,n_out);
+        } else {
+            if (rows_per_block == 8) qwen4_q5_rows<8,4096,true,true><<<blocks,threads,0,s>>>(w,x,y,n_out);
+            else qwen4_q5_rows<4,4096,true,true><<<blocks,threads,0,s>>>(w,x,y,n_out);
+        }
+    } else if (stage_sum && n_in == 2048) {
+        if (rows_per_block == 8) qwen4_q5_rows<8,2048,true><<<blocks,threads,0,s>>>(w,x,y,n_out);
+        else qwen4_q5_rows<4,2048,true><<<blocks,threads,0,s>>>(w,x,y,n_out);
+    } else if (stage_sum) {
+        if (rows_per_block == 8) qwen4_q5_rows<8,4096,true><<<blocks,threads,0,s>>>(w,x,y,n_out);
+        else qwen4_q5_rows<4,4096,true><<<blocks,threads,0,s>>>(w,x,y,n_out);
+    } else if (n_in == 2048) {
         if (rows_per_block == 8) qwen4_q5_rows<8,2048><<<blocks,threads,0,s>>>(w,x,y,n_out);
         else qwen4_q5_rows<4,2048><<<blocks,threads,0,s>>>(w,x,y,n_out);
     } else {
@@ -2949,7 +3100,29 @@ void native_q6_k_mmvq_rows(const void* weights, const void* x_q8_1, float* y,
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, rows_per_block);
     const unsigned blocks = (unsigned(n_out) + rows_per_block - 1) / rows_per_block;
-    if (n_in == 2048) {
+    static const bool aligned = [] {
+        const char* v = std::getenv("STRATA_QWEN4_Q6K_ALIGNED");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    const bool pairs = aligned && !(reinterpret_cast<std::uintptr_t>(weights) & 3);
+#if !defined(__HIPCC__)
+    static const int packet = [] {
+        const char* v = std::getenv("STRATA_QWEN4_Q6K_PACKET");
+        return v && v[0] >= '1' && v[0] <= '3' && v[1] == 0 ? v[0] - '0' : 0;
+    }();
+    const bool head = n_out == 248320;
+    if (pairs && n_in == 2048 && (packet == 2 || packet == (head ? 1 : 3))) {
+        if (rows_per_block == 8) qwen4_q6_rows<8,2048,true,true><<<blocks,threads,0,s>>>(w,x,y,n_out);
+        else qwen4_q6_rows<4,2048,true,true><<<blocks,threads,0,s>>>(w,x,y,n_out);
+    } else
+#endif
+    if (pairs && n_in == 2048) {
+        if (rows_per_block == 8) qwen4_q6_rows<8,2048,true><<<blocks,threads,0,s>>>(w,x,y,n_out);
+        else qwen4_q6_rows<4,2048,true><<<blocks,threads,0,s>>>(w,x,y,n_out);
+    } else if (pairs) {
+        if (rows_per_block == 8) qwen4_q6_rows<8,4096,true><<<blocks,threads,0,s>>>(w,x,y,n_out);
+        else qwen4_q6_rows<4,4096,true><<<blocks,threads,0,s>>>(w,x,y,n_out);
+    } else if (n_in == 2048) {
         if (rows_per_block == 8) qwen4_q6_rows<8,2048><<<blocks,threads,0,s>>>(w,x,y,n_out);
         else qwen4_q6_rows<4,2048><<<blocks,threads,0,s>>>(w,x,y,n_out);
     } else {

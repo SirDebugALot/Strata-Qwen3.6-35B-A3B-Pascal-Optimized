@@ -144,6 +144,50 @@ void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float*
     }
 }
 
+// Qwen4's 512-wide Q4_K down projection always has two blocks.
+// Compute the Q8 correction sums once per row range. Keep ggml's two FMA
+// chains and horizontal reduction order, including the separate minimum.
+static void q4k_down_512(const uint8_t* weights, size_t stride, const block_q8_K* y,
+                         float* out, int r0, int r1) {
+    __m128i sums[2];
+    for(int i=0;i<2;++i) {
+        const auto q=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(y[i].bsums));
+        sums[i]=_mm_hadd_epi16(_mm256_castsi256_si128(q),_mm256_extracti128_si256(q,1));
+    }
+    const auto mask=_mm256_set1_epi8(15);
+    for(int r=r0;r<r1;++r) {
+        const auto* x=reinterpret_cast<const block_q4_K*>(weights+size_t(r)*stride);
+        auto acc=_mm256_setzero_ps();
+        auto correction=_mm_setzero_ps();
+        for(int i=0;i<2;++i) {
+            uint32_t u[3];
+            std::memcpy(u,x[i].scales,12);
+            const auto expanded=_mm_set_epi32(
+                ((u[2]>>4)&0x0f0f0f0fu)|((u[1]>>2)&0x30303030u),u[1]&0x3f3f3f3fu,
+                (u[2]&0x0f0f0f0fu)|((u[0]>>2)&0x30303030u),u[0]&0x3f3f3f3fu);
+            const auto both=_mm256_cvtepu8_epi16(expanded);
+            const auto sc=_mm256_broadcastsi128_si256(_mm256_castsi256_si128(both));
+            const auto prod=_mm_madd_epi16(_mm256_extracti128_si256(both,1),sums[i]);
+            const float dm=-y[i].d*half_at(&x[i],1);
+            correction=_mm_fmadd_ps(_mm_set1_ps(dm),_mm_cvtepi32_ps(prod),correction);
+            auto dot=_mm256_setzero_si256();
+            for(int j=0;j<4;++j) {
+                const auto w=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x[i].qs+32*j));
+                const auto* a=reinterpret_cast<const __m256i*>(y[i].qs+64*j);
+                const auto lo=_mm256_maddubs_epi16(_mm256_and_si256(w,mask),_mm256_loadu_si256(a));
+                const auto hi=_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(w,4),mask),_mm256_loadu_si256(a+1));
+                const auto dl=_mm256_madd_epi16(lo,_mm256_shuffle_epi8(sc,get_scale_shuffle_k4(2*j)));
+                const auto dh=_mm256_madd_epi16(hi,_mm256_shuffle_epi8(sc,get_scale_shuffle_k4(2*j+1)));
+                dot=_mm256_add_epi32(dot,_mm256_add_epi32(dl,dh));
+            }
+            acc=_mm256_fmadd_ps(_mm256_set1_ps(y[i].d*half_at(&x[i],0)),_mm256_cvtepi32_ps(dot),acc);
+        }
+        correction=_mm_add_ps(correction,_mm_movehl_ps(correction,correction));
+        correction=_mm_add_ss(correction,_mm_movehdup_ps(correction));
+        out[r]=hsum_float_8(acc)+_mm_cvtss_f32(correction);
+    }
+}
+
 // ---- Q5_1 x Q8_1 (ggml_vec_dot_q5_1_q8_1, __AVX2__)
 void q5_1_dot(const block_q5_1* x, int nb, const void* const* act, int nt, float* res) {
     __m256 acc[MAXT];
@@ -248,6 +292,10 @@ void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
             for (int t = 0; t < m; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
         }
     }
+}
+
+void qwen4_q4k_down_rows(const uint8_t* w, size_t row_bytes, const void* act, float* out, int r0, int r1) {
+    q4k_down_512(w,row_bytes,static_cast<const block_q8_K*>(act),out,r0,r1);
 }
 
 void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,

@@ -6,6 +6,7 @@
 #include "strata/core/qwen4_layer_weights.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/cpu/kq_avx2.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/runtime/qwen4_ple.hpp"
 #include "strata/kernels/qwen4_ple_prefill.hpp"
@@ -21,12 +22,14 @@
 #include "strata/kernels/gdn.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
+#include "strata/core/qsa_elastic.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/router_top10.hpp"
 #include "strata/prefill/moe_mmq.hpp"
+#include "strata/prefill/mmq_scatter.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "../../engines/gemma4/src/sampling.hpp"
 #include "../../engines/qwen35moe/src/cpu_moe.hpp"
@@ -36,6 +39,7 @@
 #include <array>
 #include <fstream>
 #include <atomic>
+#include <immintrin.h>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -222,6 +226,8 @@ class Qwen4Model final : public ModelExecutor {
     cudaStream_t stream_{};
     std::vector<void*> memory_;
     std::array<strata::core::QsaState,10> qsa_{};
+    std::array<void*,10> qsa_pools_{};
+    int kv_increment_=0, kv_capacity_=0;
     strata::core::GdnBuffers gdn_{};
     strata::core::QsaBuffers qb_{};
     strata::core::MoEBuffers moe_{};
@@ -241,6 +247,7 @@ class Qwen4Model final : public ModelExecutor {
     bool decode_graph_requested_=false,decode_graph_enabled_=false,capturing_decode_graph_=false;
     std::array<cudaGraphExec_t,40> gdn_route_graphs_{};
     bool gdn_route_graph_enabled_=false,in_decode_phase_=false;
+    bool adapt_during_head_=false;
     cudaStream_t cache_stream_{};
     cudaEvent_t cache_branch_ready_{};
     static constexpr int kCacheStageSlots=4;
@@ -360,7 +367,7 @@ class Qwen4Model final : public ModelExecutor {
     float cache_adapt_decay_=0.92f,cache_adapt_gain_=1.5f;
     bool cache_adapt_absolute_=false;
     bool cache_cross_layer_=false;
-    bool cache_cost_=false;
+    bool cache_cost_=false,overlap_admission_=false,kick_hit_fence_=false;
     std::array<float,40> miss_cost_us_{};
     bool pipeline_cpu_experts_=false;
     bool async_miss_=false;
@@ -375,6 +382,8 @@ class Qwen4Model final : public ModelExecutor {
         return reuse_qsa_tile_?std::min(capacity,qsa_prefill_tile_):capacity;
     }
     int mmq_pack_workers_=4,decode_expert_min_chunks_=1;
+    struct QueueStats { double us=0.; unsigned long long n=0; };
+    std::array<std::array<QueueStats,9>,40> queue_format_{};
     uint64_t cache_adapt_rounds_=0,cache_adapt_swaps_total_=0;
     bool cache_overcommit_=false;
     size_t cache_staging_bytes_=0;
@@ -801,6 +810,7 @@ class Qwen4Model final : public ModelExecutor {
     }
     std::array<cudaEvent_t,2> mmq_ready_{},mmq_consumed_{},mmq_gu_consumed_{};
     bool split_mmq_transfer_=false,early_mmq_gu_bank_=false,pack_ahead_=false;
+    bool overlap_down_pack_=false,gate_first_=false,q4k_down_rows_=false;
     uint64_t packs_ahead_=0,head_fused_=0,submitted_early_=0,grid_joins_=0,saved_replays_=0;
     bool fused_swiglu_quant_=false;
     bool shared_scale_tile_=false,shared_scale_logged_=false;
@@ -815,6 +825,7 @@ class Qwen4Model final : public ModelExecutor {
     void *mmq_gu_weights_=nullptr,*mmq_down_weights_=nullptr,*mmq_gu_q_=nullptr,*mmq_down_q_=nullptr;
     void* mmq_token_gu_q_=nullptr;
     bool reuse_mmq_gu_quant_=false;
+    bool scatter_mmq_gu_=false, routed_swiglu_=false;
     void *shared_q8_1_=nullptr;
     uint16_t* shared_x_bf16_=nullptr;
     float *shared_gate_=nullptr,*shared_up_=nullptr,*shared_gate_scalar_=nullptr,*shared_out_=nullptr;
@@ -897,7 +908,7 @@ class Qwen4Model final : public ModelExecutor {
     std::vector<strata::core::MoEBuffers> wmoe_;
     std::vector<float*> wemb_,wparts_,wemb_host_;
     float* wemb_host_bulk_=nullptr;
-    bool bulk_ple_upload_=false;
+    bool bulk_ple_upload_=false, parallel_prompt_gather_=false;
     bool batch_ple_key_=false;
     bool batch_ple_value_=false;
     bool ple_sgemm_=false, ple_post_batch_=false;
@@ -1206,6 +1217,43 @@ class Qwen4Model final : public ModelExecutor {
         rebuild_cache_index();
         cache_full_=false;
         cache_stop_reason_="none"; cache_stop_free_bytes_=0; cache_stop_cuda_error_=0;
+    }
+    // Only the identity-mapped INT8 pools change address. All checkpoint,
+    // indexer and RoPE pointers have full logical context lifetime.
+    void ensure_qsa_capacity(int needed) {
+        if(!kv_increment_ || needed<=kv_capacity_) return;
+        if(needed>context_) throw std::runtime_error("Qwen4 context exhausted");
+        const int target=int(std::min<int64_t>(context_,
+            ((int64_t(needed)+kv_increment_-1)/kv_increment_)*kv_increment_));
+        const size_t bytes=strata::core::qsa_elastic_pool_bytes(g_,target);
+        const size_t prior=strata::core::qsa_elastic_pool_bytes(g_,kv_capacity_);
+        // A single layer's old and new allocation coexist during the copy.
+        // Retire all readers before dropping cache entries or switching pointers.
+        ck(cudaDeviceSynchronize());
+        update_prefill_cache_budget((bytes-prior)*qsa_.size()+prior,true);
+        trim_prefill_cache_to_budget();
+        for(size_t i=0;i<qsa_.size();++i) {
+            auto next=qsa_[i];
+            void* pool=alloc(bytes);
+            if(!strata::core::qsa_elastic_bind(g_,next,pool,target))
+                throw std::logic_error("Qwen4 INT8 KV pool bind failed");
+            ck(cudaMemsetAsync(pool,0,bytes,stream_));
+            if(!strata::core::qsa_elastic_copy(g_,qsa_[i],next,stream_))
+                throw std::runtime_error("Qwen4 INT8 KV pool copy failed");
+            ck(cudaStreamSynchronize(stream_));
+            auto it=std::find(memory_.begin(),memory_.end(),qsa_pools_[i]);
+            if(it==memory_.end()) throw std::logic_error("Qwen4 KV pool ownership lost");
+            ck(cudaFree(*it));
+            memory_.erase(it);
+            qsa_pools_[i]=pool;
+            qsa_[i]=next;
+        }
+        if(vram_trace_) std::fprintf(stderr,"Qwen4 INT8 KV growth: %d -> %d cells, %.2f MiB for 10 layers\n",
+            kv_capacity_,target,bytes*qsa_.size()/1048576.);
+        kv_capacity_=target;
+        update_prefill_cache_budget(0);
+        if(cache_prefill_limit_>cache_limit_) cache_full_=false;
+        cache_limit_=cache_prefill_limit_;
     }
     void release_prompt_window() {
         if(window_allocations_.empty()) return;
@@ -2214,7 +2262,9 @@ class Qwen4Model final : public ModelExecutor {
         for(int t=0;t<T;++t) for(int slot=0;slot<8;++slot) {
             const int e=route(t,slot);
             const size_t row=static_cast<size_t>(cursor[static_cast<size_t>(e)]++);
-            mmq_route_tokens_host_[row]=t;
+            // The scatter kernel traverses tokens instead of compact rows.
+            if(scatter_mmq_gu_) mmq_route_tokens_host_[t*8+slot]=static_cast<int32_t>(row);
+            else mmq_route_tokens_host_[row]=t;
             mmq_route_dst_host_[row]=(first+t)*8+slot;
         }
         struct Group { int first_expert=0,n=0,first_route=0,rows=0,max_rows=0; };
@@ -2274,9 +2324,14 @@ class Qwen4Model final : public ModelExecutor {
         constexpr int gu_blocks=gu_width/mmq_block_width;
         const int block_bytes=mmq_token_gu_q_?static_cast<int>((
             strata::prefill::mmq::q8_bytes(2,gu_width)-strata::prefill::mmq::q8_bytes(1,gu_width))/gu_blocks):0;
+        // The shared expert has finished using the activation arena in stream order.
+        // Each token is quantized once and written directly into all eight routes.
+        const size_t scatter_stride=scatter_mmq_gu_?strata::prefill::mmq::quantize_scatter(
+            mmq_x_,mmq_route_tokens_,mmq_gu_q_,gu_type,gu_width,T,8,stream_):0;
         if(mmq_token_gu_q_)
             strata::prefill::mmq::quantize(mmq_x_,nullptr,mmq_token_gu_q_,gu_type,gu_width,gu_width,T,stream_);
         const auto quantize_group=[&](const Group& group) {
+            if(scatter_mmq_gu_) return;
             const int32_t* ids=mmq_route_tokens_+group.first_route;
             if(mmq_token_gu_q_)
                 strata::kernels::qwen4_gather_mmq_activation(mmq_token_gu_q_,mmq_gu_q_,ids,
@@ -2326,6 +2381,12 @@ class Qwen4Model final : public ModelExecutor {
                 host_upload_bytes+=gu_stride+down_stride;
                 misses[miss_count++]=q;
             }
+            const bool defer_down=overlap_down_pack_ && split_mmq_transfer_ && parallel_pack &&
+                !pack_by_matrix_ && g!=prepared && miss_count>=4 && cpu_->threads()>1;
+            const auto pack_down=[&](int q) {
+                const int e=active[static_cast<size_t>(group.first_expert+q)];
+                std::memcpy(host_down+size_t(q)*down_stride,views.down.expert_data(e),down_stride);
+            };
             const auto pack_one=[&](int q) {
                 const int e=active[static_cast<size_t>(group.first_expert+q)];
                 if(packed_host_gu_[layer]) {
@@ -2334,7 +2395,7 @@ class Qwen4Model final : public ModelExecutor {
                     std::memcpy(host_gu+static_cast<size_t>(q)*gu_stride,views.gate.expert_data(e),gu_half);
                     std::memcpy(host_gu+static_cast<size_t>(q)*gu_stride+gu_half,views.up.expert_data(e),gu_half);
                 }
-                std::memcpy(host_down+static_cast<size_t>(q)*down_stride,views.down.expert_data(e),down_stride);
+                if(!defer_down) pack_down(q);
             };
             if(g==prepared) {
                 // The preceding submission joined the entire pack. The
@@ -2396,6 +2457,20 @@ class Qwen4Model final : public ModelExecutor {
             }
             upload_group(true,!split_mmq_transfer_);
             ck(cudaEventRecord(mmq_ready_[bank],mmq_copy_stream_));
+            if(defer_down) {
+                // Submit gate/up DMA before the pool reads the independent down
+                // tensor. The host-bank fence still follows both uploads.
+                const cudaError_t submitted=cudaStreamQuery(mmq_copy_stream_);
+                if(submitted!=cudaSuccess && submitted!=cudaErrorNotReady) ck(submitted);
+                const auto started=detail?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+                const int workers=std::min({mmq_pack_workers_,cpu_->threads(),miss_count});
+                cpu_->run(workers,[&](int worker) {
+                    for(int i=miss_count*worker/workers;i<miss_count*(worker+1)/workers;++i)
+                        pack_down(misses[i]);
+                });
+                if(detail) host_pack_ms+=std::chrono::duration<double,std::milli>(
+                    std::chrono::steady_clock::now()-started).count();
+            }
             if(split_mmq_transfer_) {
                 if(early_mmq_gu_bank_ && g>=2) ck(cudaStreamWaitEvent(mmq_copy_stream_,mmq_consumed_[bank],0));
                 upload_group(false,true);
@@ -2453,11 +2528,20 @@ class Qwen4Model final : public ModelExecutor {
                 gu.w=bank_gu; gu.type=gu_type; gu.w_rows=1024; gu.w_cols=2048;
                 gu.expert_bytes=gu_stride; gu.n=group.n; gu.xq=mmq_gu_q_; gu.bounds=bounds;
                 gu.ids=mmq_identity_; gu.total_rows=group.rows; gu.max_rows=group.max_rows;
+                if(scatter_mmq_gu_) {
+                    // Bounds, identity IDs and gate/up output stay group-local.
+                    // Only the activation K stride spans the complete route slab.
+                    gu.xq=static_cast<const uint8_t*>(mmq_gu_q_)+size_t(group.first_route)*scatter_stride;
+                    gu.total_rows=route_count;
+                    gu.destination_rows=group.rows;
+                }
                 gu.dst=mmq_gu_out_; gu.ld_dst=1024;
                 launch_product(gu);
                 if(early_mmq_gu_bank_) ck(cudaEventRecord(mmq_gu_consumed_[bank],stream_));
-                const bool fused_quant=fused_swiglu_quant_ && MmqBackend::quantize_swiglu_512(
-                    mmq_gu_out_,mmq_down_q_,down_type,group.rows,stream_);
+                const bool fused_quant=(routed_swiglu_ && inplace_mmq_swiglu_ &&
+                    strata::prefill::mmq::swiglu_routed(mmq_gu_out_,mmq_down_q_,down_type,group.rows,stream_)) ||
+                    (fused_swiglu_quant_ && MmqBackend::quantize_swiglu_512(
+                    mmq_gu_out_,mmq_down_q_,down_type,group.rows,stream_));
                 if(!fused_quant && inplace_mmq_swiglu_) {
                     strata::kernels::qwen4_swiglu_split_inplace(mmq_gu_out_,group.rows,stream_);
                     strata::prefill::mmq::quantize(mmq_gu_out_,nullptr,mmq_down_q_,down_type,512,1024,group.rows,stream_);
@@ -2689,6 +2773,7 @@ class Qwen4Model final : public ModelExecutor {
         if((choose_keep || keep<T || logits_mode==2) && T>win_)
             throw std::logic_error("Qwen4 verify window exceeds its configured bound");
         if(pos_+T>context_) throw std::runtime_error("Qwen4 context exhausted");
+        ensure_qsa_capacity(pos_+T);
         if(choose_keep) logits_mode=2;
         if(logits_mode<0 || logits_mode>2) throw std::logic_error("Qwen4 window logits mode is outside 0..2");
         if(!choose_keep) { if(keep<0) keep=0; if(keep>T) keep=T; }
@@ -2707,6 +2792,8 @@ class Qwen4Model final : public ModelExecutor {
         if(choose_keep && cache_requested_>0)
             verify_route_ids.resize(static_cast<size_t>(T)*40);
         // ---- the window's PLE rows and residual-stack initial values
+        const bool parallel_gather=parallel_prompt_gather_ && T>=64 && cpu_ && cpu_->threads()>1 &&
+            pr_.qwen4_table && bulk_ple_upload_ && compact_residual_upload_;
         for(int t=0;t<T;++t) {
             wtok_[t]=toks[t];
             const int32_t last = history_.empty() ? -1 : history_.back();
@@ -2719,6 +2806,7 @@ class Qwen4Model final : public ModelExecutor {
             wple_[t].token=&wtok_[t];
             wple_[t].prev=wprev_[t].data();
             wple_[t].qwen4_pending=false;
+            if(parallel_gather) continue;
             std::chrono::steady_clock::time_point host_phase;
             if(profile_prefill_detail) host_phase=std::chrono::steady_clock::now();
             if(bulk_ple_upload_) {
@@ -2749,6 +2837,26 @@ class Qwen4Model final : public ModelExecutor {
                 ck(cudaMemcpyAsync(wbb_[t].R,wres_host_[t],8192*4,cudaMemcpyHostToDevice,stream_));
             if(profile_prefill_detail)
                 host_residual_h2d_submit_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-host_phase).count();
+        }
+        if(parallel_gather) {
+            // All histories are frozen and each token owns both output rows.
+            // Overlap page faults in the sparse n-gram table. Only the calling
+            // thread submits uploads, after the pool has finished both passes.
+            using Clock=std::chrono::steady_clock;
+            const auto begin=profile_prefill_detail?Clock::now():Clock::time_point{};
+            cpu_->run(T,[&](int t) {
+                std::string local_error;
+                if(!strata::core::ple_issue_token(wple_[t],local_error)) throw std::runtime_error(local_error);
+                wple_[t].qwen4_pending=false;
+            });
+            const auto middle=profile_prefill_detail?Clock::now():Clock::time_point{};
+            cpu_->run(T,[&](int t) {
+                strata::core::Qwen4Globals::embedding(model_,wtok_[t],wres_compact_host_+size_t(t)*2048);
+            });
+            if(profile_prefill_detail) {
+                host_ple_stage_ms=std::chrono::duration<double,std::milli>(middle-begin).count();
+                host_embedding_ms=std::chrono::duration<double,std::milli>(Clock::now()-middle).count();
+            }
         }
         if(compact_residual_upload_) {
             // The expert output arena is unused until the first routed FFN.
@@ -3240,6 +3348,14 @@ class Qwen4Model final : public ModelExecutor {
             std::fprintf(stderr,"Q4 queue misses=%d samples=%zu active=%.2f p95_us=%.2f\n",i,times.size(),
                          double(queue_live_[i])/queue_samples_[i],times[times.size()*95/100]);
         }
+        if(trace_queue_) for(int l=0;l<40;++l) {
+            const auto& f=expert_formats_[l];
+            for(int m=1;m<=8;++m) {
+                const auto& s=queue_format_[l][m];
+                if(s.n) std::fprintf(stderr,"Q4 format layer=%d gu=%d down=%d misses=%d us=%.3f n=%llu\n",
+                    l,int(f.gu_type),int(f.d_type),m,s.us,s.n);
+            }
+        }
         if (stream_) cudaStreamSynchronize(stream_);
         if(checkpoint_stream_) {
             cudaStreamSynchronize(checkpoint_stream_);
@@ -3594,12 +3710,13 @@ class Qwen4Model final : public ModelExecutor {
         if(cache_uploads_pending_) ck(cudaEventSynchronize(cache_upload_done_));
         for(auto& frequency:expert_frequency_) frequency*=cache_adapt_decay_;
         ++cache_adapt_rounds_;
+        const float floor=float(cache_min_hits_);
         const auto hottest_miss=[&](int layer) {
             const size_t offset=static_cast<size_t>(layer)*256;
             int best=-1;
             for(int expert=0;expert<256;++expert) {
                 const auto key=offset+static_cast<size_t>(expert);
-                if(cache_index_[key]>=0 || expert_frequency_[key]<static_cast<float>(cache_min_hits_)) continue;
+                if(cache_index_[key]>=0 || expert_frequency_[key]<floor) continue;
                 if(best<0 || expert_frequency_[key]>expert_frequency_[offset+static_cast<size_t>(best)])
                     best=expert;
             }
@@ -3643,7 +3760,7 @@ class Qwen4Model final : public ModelExecutor {
                 for(int expert=first;expert<last;++expert) {
                     if(cache_index_[layer_offset+static_cast<size_t>(expert)]>=0) continue;
                     const float candidate_heat=expert_frequency_[layer_offset+static_cast<size_t>(expert)];
-                    if(candidate_heat<static_cast<float>(cache_min_hits_)) continue;
+                    if(candidate_heat<floor) continue;
                     const float ratio=(candidate_heat*pressure(layer))/std::max(victim_heat*pressure(victim.layer),0.25f);
                     if(ratio<=cache_adapt_gain_) continue;
                     float score=cache_adapt_absolute_?candidate_heat-victim_heat:ratio;
@@ -3770,6 +3887,9 @@ class Qwen4Model final : public ModelExecutor {
         // On WDDM, submit this small branch before the host starts waiting on
         // the CPU pool. This is a nonblocking query, matching Qwen3.6's measured
         // event-MoE flush point and allowing the cached experts to run in parallel.
+        // If the host already observed the route, include the completion
+        // fence in the same driver submission as the cached expert work.
+        if(kick_hit_fence_ && stream==cache_stream_) ck(cudaEventRecord(cache_branch_ready_,stream));
         const cudaError_t submitted=cudaStreamQuery(stream);
         if(submitted!=cudaSuccess && submitted!=cudaErrorNotReady) ck(submitted);
         return j;
@@ -4059,6 +4179,9 @@ class Qwen4Model final : public ModelExecutor {
                 const auto* down=views.down.expert_data(ids[i]);
                 for(int r=r0;r<r1;++r)
                     cpu_parts[i*2048+r]=dot(down+size_t(r)*views.down.row_bytes,down_q8k_[i].data(),2);
+            } else if(q4k_down_rows_ && fmt.d_type==12 && fmt.d_act==15 && fmt.n_ff==512) {
+                strata::kernels::cpu::qwen4_q4k_down_rows(views.down.expert_data(ids[i]),fmt.d_row,
+                    hq_bufs_[i].data(),cpu_parts+i*2048,r0,r1);
             } else if(avx_down) {
                 const void* activation=down_q8k_[i].data();
                 float* output=cpu_parts+i*2048;
@@ -4079,6 +4202,16 @@ class Qwen4Model final : public ModelExecutor {
                 bool helper=false;
                 int retries=0;
                 int start=worker%cpu_miss_count;
+                // Issue every gate chunk before draining ready down work. This is
+                // a claim order, not a barrier. Faster workers can immediately
+                // consume the earliest complete expert while the last gate runs.
+                if(gate_first_) {
+                    for(;;) {
+                        const int t=next_gate.fetch_add(1,std::memory_order_relaxed);
+                        if(t>=tasks) break;
+                        gate_task(t);
+                    }
+                }
                 for(;;) {
                     bool found=false;
                     for(int k=0;k<cpu_miss_count;++k) {
@@ -4093,8 +4226,10 @@ class Qwen4Model final : public ModelExecutor {
                     }
                     if(found) continue;
                     if(!helper) {
-                        const int t=next_gate.fetch_add(1,std::memory_order_relaxed);
-                        if(t<tasks) { gate_task(t); continue; }
+                        if(!gate_first_) {
+                            const int t=next_gate.fetch_add(1,std::memory_order_relaxed);
+                            if(t<tasks) { gate_task(t); continue; }
+                        }
                         if(!queue_help_ || publishers.load(std::memory_order_acquire)==0 ||
                            helping.fetch_add(1,std::memory_order_relaxed)>=2) break;
                         helper=true;
@@ -4110,7 +4245,13 @@ class Qwen4Model final : public ModelExecutor {
             else cpu_->run(pool,work);
             if(trace) {
                 auto& times=queue_us_[cpu_miss_count];
-                if(times.size()<100000) times.push_back(ms(qstart,Clock::now())*1000.);
+                const double us=ms(qstart,Clock::now())*1000.;
+                if(times.size()<100000) times.push_back(us);
+                if(layer>=0 && layer<40) {
+                    auto& stat=queue_format_[layer][cpu_miss_count];
+                    stat.us+=us;
+                    ++stat.n;
+                }
                 queue_live_[cpu_miss_count]+=last_live;
                 ++queue_samples_[cpu_miss_count];
             }
@@ -4170,6 +4311,7 @@ class Qwen4Model final : public ModelExecutor {
         double t_ple=0,t_pre=0,t_gpu_pre_route=0,t_sync=0,t_hit=0,t_post=0,t_cache=0,t_head=0,t_mixer=0,t_ffn=0,t_cpu_gu=0,t_cpu_down=0,t_cpu_hq_work=0,t_h2d_submit=0;
         const auto lap=[&](double& slot){ auto n=Clock::now(); slot+=ms(tp,n); tp=n; };
         if(pos_>=context_) throw std::runtime_error("Qwen4 context exhausted");
+        ensure_qsa_capacity(pos_+1);
         token_=token;
         // Keep the previous token's residual stack for the MTP row this token will feed.
         if(mtp_enabled_ && pos_>0)
@@ -4190,6 +4332,13 @@ class Qwen4Model final : public ModelExecutor {
             }
             ck(cudaGraphLaunch(decode_graph_,stream_));
         } else {
+        // New cache entries from layer L cannot be hits for L+1. Defer their
+        // staging until the next pre-router kernels are queued. Flush L39
+        // inline, before cache rotation and any subsequent token/rollback.
+        const bool defer_admission=overlap_admission_ && in_decode_phase_ && decode_event_moe_ &&
+            layers_resident_ && !in_probe_ && !mtp_enabled_ && !profile_ && !split_profile_ && !stage_profile_;
+        std::array<int,8> pending{};
+        int pending_count=0;
         for(int layer=0;layer<40;++layer) {
             const bool event_moe=decode_event_moe_ && !split_profile_;
             const strata::core::Doorbell* doorbell=event_moe?&decode_doorbell_:nullptr;
@@ -4230,6 +4379,12 @@ class Qwen4Model final : public ModelExecutor {
                 if(layer==1) trace_ple(layer,"sca",token,pr_,block_.R,"after");
                 lap(t_pre);
             }
+            if(pending_count) {
+                for(int n=0;n<pending_count;++n)
+                    cache_expert(expert_views_[layer-1],layer-1,pending[n]);
+                pending_count=0;
+                lap(t_cache);
+            }
             std::array<int32_t,8> ids{};
             const float* cpu_input=mixed_.data();
             if(event_moe) {
@@ -4269,11 +4424,13 @@ class Qwen4Model final : public ModelExecutor {
             int cached_groups=0;
             const auto submit_hits=[&] {
                 if(!cache_requested_) return;
-                if(event_moe) ck(cudaStreamWaitEvent(cache_stream_,decode_route_ready_,0));
+                // cudaEventSynchronize(decode_route_ready_) has returned
+                // on this thread, before IDs and hit addresses were read.
+                if(event_moe && !kick_hit_fence_) ck(cudaStreamWaitEvent(cache_stream_,decode_route_ready_,0));
                 cached_groups=launch_cached_experts(layer,ids,hits,block_.mixed,
                     decode_direct_expert_parts_?parts_dev_:cache_parts_dev_,
                     event_moe?cache_stream_:stream_,transient_groups>0);
-                if(event_moe && cached_groups>0) ck(cudaEventRecord(cache_branch_ready_,cache_stream_));
+                if(event_moe && !kick_hit_fence_ && cached_groups>0) ck(cudaEventRecord(cache_branch_ready_,cache_stream_));
             };
             const auto compute_misses=[&] {
                 if(cpu_miss_count>0)
@@ -4342,11 +4499,28 @@ class Qwen4Model final : public ModelExecutor {
             // pre and this layer's cache uploads; all run on the same stream, so
             // the old per-layer synchronize here only added latency.
             lap(t_post);
-            if(cache_limit_) for(int i=0;i<8;++i) if(!hits[i]) cache_expert(views,layer,ids[i]);
+            if(cache_limit_ && (!cache_full_ || page_slack_)) {
+                for(int i=0;i<8;++i) if(!hits[i]) {
+                    if(defer_admission && layer<39) pending[pending_count++]=ids[i];
+                    else cache_expert(views,layer,ids[i]);
+                }
+            }
             lap(t_cache);
         }
         }
         if(stage_profile_ && stage_tokens_++==2) strata::core::stage_timing_report(40);
+        // The route barrier before the last layer protects earlier slots.
+        // The last layer has joined its hit stream before its epilogue.
+        // Delay replacement DMA until that epilogue, but let the host
+        // plan and pack swaps while the vocabulary projection runs.
+        const bool early_adapt=adapt_during_head_ && decode_event_moe_ && decode_route_ready_ && compute_logits && !in_probe_ &&
+            !graph_decode && !mtp_enabled_ && cache_adapt_ && cache_requested_ && cache_full_ &&
+            !cache_.empty() && cache_.size()!=cache_plan_.count &&
+            (cache_adapt_steps_+1)%cache_adapt_every_==0;
+        if(early_adapt) {
+            ck(cudaEventRecord(decode_route_ready_,stream_));
+            ck(cudaStreamWaitEvent(cache_upload_stream_,decode_route_ready_,0));
+        }
         if(compute_logits || mtp_diag_) {
             const auto* head=greedy_head_ && compact_k==1 && in_decode_phase_ && !mtp_enabled_ && !in_probe_ ?
                 globals_->table().find("output.weight") : nullptr;
@@ -4360,6 +4534,11 @@ class Qwen4Model final : public ModelExecutor {
                                                        topk_device_,vocabulary(),stream_);
             } else if(!strata::core::lm_head(globals_->table(),g_,block_,logits_dev_,stream_,error))
                 throw std::runtime_error(error);
+            if(early_adapt) {
+                const auto submitted=cudaStreamQuery(stream_);
+                if(submitted!=cudaErrorNotReady) ck(submitted);
+                adapt_expert_cache();
+            }
             if(compact_k) {
                 if(!direct) strata::kernels::qwen4_top_k(logits_dev_,vocabulary(),compact_k,topk_scratch_,topk_device_,stream_);
                 ck(cudaGetLastError());
@@ -4391,7 +4570,13 @@ class Qwen4Model final : public ModelExecutor {
                 std::fprintf(stderr,"MTP row=%d draft=%d target=%d %s\n",pos_-1,draft,target,
                              draft==target?"hit":"miss");
         }
-        if(compute_logits && !in_probe_) adapt_expert_cache();
+        if(compute_logits && !in_probe_ && !early_adapt) adapt_expert_cache();
+        if(early_adapt && cache_uploads_pending_) {
+            // A completed rotation needs no further per-layer stream waits.
+            const auto status=cudaEventQuery(cache_upload_done_);
+            if(status==cudaSuccess) cache_uploads_pending_=false;
+            else if(status!=cudaErrorNotReady) ck(status);
+        }
         if(lookup_cost_ && !in_probe_ && in_decode_phase_ && compute_logits) {
             const double time=ms(t_start,Clock::now());
             ordinary_ms_=ordinary_ms_>0 ? .95*ordinary_ms_+.05*time : time;
@@ -4435,11 +4620,14 @@ public:
             profile_=std::getenv("STRATA_QWEN4_PROFILE")!=nullptr;
             wall_profile_=flag("STRATA_QWEN4_DECODE_WALL");
             gdn_route_graph_enabled_=flag("STRATA_QWEN4_GDN_ROUTE_GRAPHS");
+            adapt_during_head_=flag("STRATA_QWEN4_ADAPT_DURING_HEAD");
             lazy_verify_snapshots_=flag("STRATA_QWEN4_LAZY_VERIFY_SNAPSHOT");
             if(auto s=std::getenv("STRATA_QWEN4_SCALAR_TAIL")) scalar_tail_=std::clamp(std::atoi(s),0,8);
             keep_first_=flag("STRATA_QWEN4_KEEP_FIRST");
             submit_early_=flag("STRATA_QWEN4_SUBMIT_EARLY");
             greedy_head_=flag("STRATA_QWEN4_GREEDY_HEAD");
+            kick_hit_fence_=flag("STRATA_QWEN4_KICK_HIT_FENCE");
+            overlap_admission_=flag("STRATA_QWEN4_OVERLAP_ADMISSION");
             cost_ema_=flag("STRATA_QWEN4_COST_EMA");
             lookup_cost_=flag("STRATA_QWEN4_LOOKUP_COST");
             join_pair_=flag("STRATA_QWEN4_GDN_JOIN_PAIR");
@@ -4455,10 +4643,15 @@ public:
             vram_trace_=flag("STRATA_QWEN4_VRAM_TRACE");
             inplace_mmq_swiglu_=flag("STRATA_QWEN4_MMQ_INPLACE_SWIGLU");
             pack_ahead_=flag("STRATA_QWEN4_PACK_AHEAD");
+            overlap_down_pack_=flag("STRATA_QWEN4_OVERLAP_DOWN_PACK");
+            gate_first_=flag("STRATA_QWEN4_GATE_FIRST");
+            q4k_down_rows_=flag("STRATA_QWEN4_Q4K_DOWN_ROWS");
             split_mmq_transfer_=flag("STRATA_QWEN4_SPLIT_MMQ_TRANSFER");
             early_mmq_gu_bank_=split_mmq_transfer_ && flag("STRATA_QWEN4_EARLY_MMQ_GU_BANK");
             fused_swiglu_quant_=flag("STRATA_QWEN4_FUSED_SWIGLU_QUANT");
-            reuse_mmq_gu_quant_=flag("STRATA_QWEN4_MMQ_REUSE_GU_QUANT");
+            scatter_mmq_gu_=flag("STRATA_QWEN4_MMQ_SCATTER_GU");
+            routed_swiglu_=flag("STRATA_QWEN4_ROUTED_SWIGLU");
+            reuse_mmq_gu_quant_=!scatter_mmq_gu_ && flag("STRATA_QWEN4_MMQ_REUSE_GU_QUANT");
             if(flag("STRATA_QWEN4_QSA_TILE_256")) qsa_prefill_tile_=strata::core::kQsaPrefillTileMax;
             if(flag("STRATA_QWEN4_GDN_TILE_1024")) gdn_prefill_tile_=strata::core::kGdnPrefillTileMax;
             sparse_qsa_prefill_tiles_=flag("STRATA_QWEN4_SPARSE_QSA_PREFILL_TILES");
@@ -4606,7 +4799,24 @@ public:
                     topk_device_=static_cast<strata::kernels::RankedToken*>(alloc(sizeof(topk_host_)));
                 }
             }
+            int cache_mib=o.cache_mib;
+            if(const char* env=std::getenv("STRATA_QWEN4_CACHE_MB")) cache_mib=parse_cache_mib(env);
+            if(o.kv_q8 && cache_mib==-1 && !mtp_enabled_ && !decode_graph_requested_ &&
+               !probe_mode_ && !strata::core::qsa_kv_resident()) {
+                if(const char* env=std::getenv("STRATA_QWEN4_KV_GROW")) {
+                    const int step=std::clamp(std::atoi(env),0,65536);
+                    if(step>=512 && step<context_ && step%strata::core::qsa_elastic_page_cells(g_)==0)
+                        kv_increment_=kv_capacity_=step;
+                }
+            }
             for(int i=0;i<10;++i) {
+                if(kv_increment_) {
+                    void* p=alloc(strata::core::qsa_elastic_bytes(g_,context_,i==0));
+                    qsa_pools_[i]=alloc(strata::core::qsa_elastic_pool_bytes(g_,kv_capacity_));
+                    if(!strata::core::qsa_elastic_init(g_,context_,p,qsa_[i],i?&qsa_[0]:nullptr,qsa_pools_[i],kv_capacity_))
+                        throw std::runtime_error("Qwen4 elastic QSA state init failed");
+                    continue;
+                }
                 void* p=alloc(strata::core::qsa_state_bytes(g_,context_,i==0));
                 if(!strata::core::qsa_state_init(g_,context_,p,qsa_[i],i?&qsa_[0]:nullptr)) throw std::runtime_error("Qwen4 QSA state init failed");
             }
@@ -4618,6 +4828,7 @@ public:
             start_overlap_worker();
             prefill_profile_=flag("STRATA_QWEN4_PREFILL_PROFILE");
             bulk_ple_upload_=flag("STRATA_QWEN4_PLE_BULK_UPLOAD");
+            parallel_prompt_gather_=flag("STRATA_QWEN4_PARALLEL_PROMPT_GATHER");
             batch_ple_key_=flag("STRATA_QWEN4_PLE_BATCH_KEY");
             batch_ple_value_=flag("STRATA_QWEN4_PLE_BATCH_VALUE");
             ple_sgemm_=flag("STRATA_QWEN4_PLE_SGEMM");
@@ -4916,8 +5127,6 @@ public:
             // Prompt/window scratch is allocated after begin_prompt knows the
             // unread token count. The cache budget is then recomputed around
             // the actual request-sized workspace rather than a max-sized tile.
-            int cache_mib=o.cache_mib;
-            if(const char* env=std::getenv("STRATA_QWEN4_CACHE_MB")) cache_mib=parse_cache_mib(env);
             const bool automatic=cache_mib==-1;
             // The explicit experimental overcommit switch never applies to auto.
             cache_overcommit_=cache_mib>0 && flag("STRATA_QWEN4_CACHE_OVERCOMMIT");
@@ -5138,6 +5347,7 @@ public:
         prompt_checkpoint_pos_=pos_;
     }
     void begin_prompt(int unread) override {
+        if(unread>0 && unread<=context_-pos_) ensure_qsa_capacity(pos_+unread);
         const auto start=std::chrono::steady_clock::now();
         lookup_stats_={}; ordinary_ms_=0; avoided_=0;
         prior_valid_.fill(false);

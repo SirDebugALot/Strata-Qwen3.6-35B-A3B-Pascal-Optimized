@@ -1,4 +1,6 @@
 #include "strata/kernels/gdn.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/elementwise.hpp"
 
 #include <cuda_runtime.h>
 
@@ -88,6 +90,21 @@ std::vector<float> make_values(size_t n,float scale,float phase) {
     return x;
 }
 
+// Launch options are cached on first use. Emit the bits of both tensors
+// as a stable fingerprint for comparison between test processes.
+uint64_t fingerprint(const std::vector<float>& output,const std::vector<float>& state) {
+    uint64_t hash=14695981039346656037ull;
+    for(const auto* values:{&output,&state}) {
+        for(float value:*values) {
+            if(!std::isfinite(value)) throw std::runtime_error("nonfinite GDN result");
+            uint32_t bits;
+            std::memcpy(&bits,&value,sizeof(bits));
+            hash=(hash^bits)*1099511628211ull;
+        }
+    }
+    return hash;
+}
+
 void parity_case(int tokens) {
     constexpr int S=128,hk=16,hv=32,C=(2*hk+hv)*S;
     const size_t state_n=(size_t)S*hv*S;
@@ -127,8 +144,66 @@ void parity_case(int tokens) {
         };
         const float so=error(old_out,new_out),ss=error(old_state,new_state);
         std::printf("scalar vs sequence T=%d max_abs output=%.8g state=%.8g\n",tokens,so,ss);
+        std::printf("scalar T=%d fingerprint=%016llx\n",tokens,
+                    static_cast<unsigned long long>(fingerprint(new_out,new_state)));
         if(so>1e-5f || ss>1e-5f) throw std::runtime_error("scalar GDN disagrees with sequence");
     }
+}
+
+void scalar_ab_case() {
+    using namespace strata::kernels;
+    constexpr int heads=32, cols=2048;
+    Buffers b;
+    auto x=make_values(cols,0.12f,0.35f);
+    auto params=make_values(heads*2,0.8f,0.9f);
+    params[0]=45.f;
+    params[1]=-45.f;
+    auto source=make_values(2*heads*cols,0.03f,1.1f);
+    std::vector<uint16_t> weights(source.size());
+    for(size_t i=0;i<weights.size();++i) {
+        uint32_t bits;
+        std::memcpy(&bits,&source[i],sizeof(bits));
+        weights[i]=uint16_t(bits>>16);
+    }
+    cudaStream_t stream{};
+    check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+    check(cudaMalloc(&b.qkv,x.size()*sizeof(float)));
+    check(cudaMalloc(&b.gate,params.size()*sizeof(float)));
+    check(cudaMalloc(&b.out,5*heads*sizeof(float)));
+    check(cudaMalloc(&b.a,weights.size()*sizeof(uint16_t)));
+    check(cudaMemcpyAsync(b.qkv,x.data(),x.size()*sizeof(float),cudaMemcpyHostToDevice,stream));
+    check(cudaMemcpyAsync(b.gate,params.data(),params.size()*sizeof(float),cudaMemcpyHostToDevice,stream));
+    check(cudaMemcpyAsync(b.a,weights.data(),weights.size()*sizeof(uint16_t),cudaMemcpyHostToDevice,stream));
+    const auto* alpha=reinterpret_cast<const uint16_t*>(b.a);
+    const auto* beta=alpha+heads*cols;
+    auto run=[&](bool fuse) {
+        if(fuse) {
+            bf16_gemv_qwen4_gate_pair(b.qkv,alpha,beta,b.out+2*heads,b.out+3*heads,1,stream);
+            gdn_gate_beta_sequence(b.out+2*heads,b.out+3*heads,b.gate,b.gate+heads,1,heads,stream);
+        } else {
+            bf16_gemv_fp32_mmvf(b.qkv,alpha,b.out+4*heads,cols,heads,stream);
+            bf16_gemv_fp32_mmvf(b.qkv,beta,b.out+heads,cols,heads,stream);
+            gdn_beta_gate(b.out+heads,heads,stream);
+            gdn_gate(b.out+4*heads,b.gate,b.gate+heads,b.out,1,heads,stream);
+        }
+    };
+    for(bool fuse:{false,true}) {
+        run(fuse);
+        cudaEvent_t begin,end;
+        check(cudaEventCreate(&begin)); check(cudaEventCreate(&end));
+        check(cudaEventRecord(begin,stream));
+        for(int rep=0;rep<500;++rep) run(fuse);
+        check(cudaEventRecord(end,stream)); check(cudaEventSynchronize(end));
+        float elapsed=0.f;
+        check(cudaEventElapsedTime(&elapsed,begin,end));
+        std::printf("GDN alpha/beta fused=%d %.3f us\n",int(fuse),elapsed*2.f);
+        check(cudaEventDestroy(begin)); check(cudaEventDestroy(end));
+    }
+    float result[4*heads];
+    check(cudaMemcpy(result,b.out,sizeof(result),cudaMemcpyDeviceToHost));
+    check(cudaStreamDestroy(stream));
+    if(std::memcmp(result,result+2*heads,2*heads*sizeof(float))!=0)
+        throw std::runtime_error("fused alpha/beta differs from scalar MMVF");
 }
 
 void chunk_boundary_case() {
@@ -147,21 +222,10 @@ void chunk_boundary_case() {
             throw std::runtime_error("GDN chunk32 output or state differs across a shared chunk boundary");
     }
     std::puts("parity chunk32 T=128: output/state bit-exact against four individual chunks");
-    // The launch options are cached on the first call. Emit a stable
-    // fingerprint for comparison between separate test processes.
-    uint64_t hash=14695981039346656037ull;
-    for(const auto* values:{&output,&state}) {
-        for(float value:*values) {
-            if(!std::isfinite(value)) throw std::runtime_error("nonfinite chunk32 output");
-            uint32_t bits;
-            std::memcpy(&bits,&value,sizeof(bits));
-            hash=(hash^bits)*1099511628211ull;
-        }
-    }
-    std::printf("chunk32 fingerprint=%016llx\n",static_cast<unsigned long long>(hash));
+    std::printf("chunk32 fingerprint=%016llx\n",static_cast<unsigned long long>(fingerprint(output,state)));
 }
 
-double timed_ms(int tokens,bool keep_state,int repeats) {
+double timed_ms(int tokens,bool keep_state,int repeats,bool chunk32=false,bool scalar=false) {
     constexpr int S=128,hk=16,hv=32,C=(2*hk+hv)*S;
     const size_t state_n=(size_t)S*hv*S;
     auto state_h=make_values(state_n,0.08f,0.4f);
@@ -179,10 +243,22 @@ double timed_ms(int tokens,bool keep_state,int repeats) {
     check(cudaMemcpyAsync(b.gate,gate_h.data(),gate_h.size()*sizeof(float),cudaMemcpyHostToDevice,stream));
     check(cudaMemcpyAsync(b.beta,beta_h.data(),beta_h.size()*sizeof(float),cudaMemcpyHostToDevice,stream));
     set_state_tile(keep_state);
-    for(int i=0;i<3;++i) strata::kernels::gdn_step_sequence(b.state,b.qkv,b.gate,b.beta,b.out,tokens,{S,hk,hv},stream);
+    if(chunk32) {
+        check(cudaMalloc(&b.cumulative,size_t(tokens)*hv*sizeof(float)));
+        check(cudaMalloc(&b.a,size_t(tokens)*hv*32*sizeof(float)));
+        check(cudaMalloc(&b.p,size_t(tokens)*hv*32*sizeof(float)));
+    }
+    const auto launch=[&] {
+        if(scalar) strata::kernels::gdn_step(b.state,b.qkv,b.qkv+hk*S,b.qkv+2*hk*S,
+            b.gate,b.beta,b.out,{S,hk,hv},stream);
+        else if(chunk32) strata::kernels::gdn_step_sequence_chunk32(b.state,b.qkv,b.gate,b.beta,b.out,
+            tokens,{S,hk,hv},b.cumulative,b.a,b.p,stream);
+        else strata::kernels::gdn_step_sequence(b.state,b.qkv,b.gate,b.beta,b.out,tokens,{S,hk,hv},stream);
+    };
+    for(int i=0;i<3;++i) launch();
     cudaEvent_t start{},stop{}; check(cudaEventCreate(&start)); check(cudaEventCreate(&stop));
     check(cudaEventRecord(start,stream));
-    for(int i=0;i<repeats;++i) strata::kernels::gdn_step_sequence(b.state,b.qkv,b.gate,b.beta,b.out,tokens,{S,hk,hv},stream);
+    for(int i=0;i<repeats;++i) launch();
     check(cudaEventRecord(stop,stream)); check(cudaEventSynchronize(stop));
     float ms=0.f; check(cudaEventElapsedTime(&ms,start,stop));
     cudaEventDestroy(stop); cudaEventDestroy(start); cudaStreamDestroy(stream);
@@ -192,8 +268,20 @@ double timed_ms(int tokens,bool keep_state,int repeats) {
 
 int main() {
     try {
+        if(std::getenv("STRATA_QWEN4_GDN_STEP_BENCH")) {
+            parity_case(1);
+            parity_case(32);
+            for(int i=0;i<5;++i)
+                std::printf("scalar GDN T=1 time=%.3f us\n",1000.*timed_ms(1,false,500,false,true));
+            return 0;
+        }
         for(int tokens:{1,2,31,32,33,127,128,256,512}) parity_case(tokens);
+        scalar_ab_case();
         chunk_boundary_case();
+        if(std::getenv("STRATA_QWEN4_CHUNK_BENCH")) {
+            std::printf("chunk32 T=512 time=%.4f ms\n",timed_ms(512,false,40,true));
+            return 0;
+        }
         for(int tokens:{128,512}) {
             constexpr int repeats=20;
             const double old_ms=timed_ms(tokens,false,repeats);

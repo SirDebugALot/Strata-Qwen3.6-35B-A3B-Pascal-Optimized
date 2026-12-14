@@ -132,6 +132,44 @@ __global__ void gdn_decode_registers(float* __restrict__ state,const float* __re
     output[index]=result;
 }
 
+// Qwen4 scalar decode. Each warp owns 32 contiguous state columns. Each
+// lane supplies four entries of Q and K to the entire warp, so retaining
+// the decayed state doesn't compete with 128 scalar K loads for registers.
+// Keep both dot products serial in i, including the rounded decay before
+// the rank-one update. No block barrier or second global state load.
+__global__ void gdn_decode_warp_state(float* __restrict__ state,const float* __restrict__ q,
+                                      const float* __restrict__ k,const float* __restrict__ v,
+                                      const float* __restrict__ gate,const float* __restrict__ beta,
+                                      float* __restrict__ output) {
+    constexpr int width=128, heads=32, key_heads=16, stride=heads*width;
+    constexpr unsigned mask=0xffffffffu;
+    const int lane=threadIdx.x;
+    const int index=blockIdx.x*32+lane, h=index/width;
+    const int key=(h%key_heads)*width+lane;
+    const float decay=expf(gate[h]);
+    float keys[4],queries[4],values[width];
+#pragma unroll
+    for(int group=0;group<4;++group) {
+        keys[group]=k[key+32*group];
+        queries[group]=q[key+32*group];
+    }
+    float dot=0.f;
+#pragma unroll
+    for(int i=0;i<width;++i) {
+        values[i]=__fmul_rn(state[i*stride+index],decay);
+        dot+=values[i]*__shfl_sync(mask,keys[i/32],i%32);
+    }
+    const float delta=(v[index]-dot)*beta[h];
+    float result=0.f;
+#pragma unroll
+    for(int i=0;i<width;++i) {
+        const float updated=values[i]+__shfl_sync(mask,keys[i/32],i%32)*delta;
+        state[i*stride+index]=updated;
+        result+=updated*__shfl_sync(mask,queries[i/32],i%32);
+    }
+    output[index]=result;
+}
+
 /// `ggml_ssm_conv`: out[c] = sum_i inp[i][c] * kW[c*d_conv + i], inp = [conv_state | x], and the state slides.
 /// One thread per channel; d_conv is 4, so the serial work per thread is a 4-tap dot and an unrolled shift.
 __global__ void gdn_conv_kernel(float* __restrict__ cs, const float* __restrict__ x,
@@ -509,7 +547,8 @@ __global__ void gdn_chunk32_kkt_kernel(float* __restrict__ A, float* __restrict_
     }
 }
 
-template<bool PipelineOutput, bool StageKeys=false, int SolveUnroll=1>
+template<bool PipelineOutput, bool StageKeys=false, int SolveUnroll=1,
+         bool StageValues=false, bool ShuffleQuery=false>
 __global__ void gdn_chunk32_fwd_kernel(float* __restrict__ state, float* __restrict__ output,
                                        const float* __restrict__ qkv,
                                        const float* __restrict__ beta,
@@ -528,6 +567,7 @@ __global__ void gdn_chunk32_fwd_kernel(float* __restrict__ state, float* __restr
     __shared__ float Ps[GDN_CHUNK32][GDN_CHUNK32];
     __shared__ float ex[GDN_CHUNK32][2];
     __shared__ float keys[StageKeys?GDN_CHUNK32*128:1];
+    __shared__ float staged_beta[StageValues?GDN_CHUNK32:1];
     float W[GDN_CHUNK32_COLS];
 #pragma unroll
     for (int r = 0; r < GDN_CHUNK32_COLS; ++r)
@@ -541,6 +581,13 @@ __global__ void gdn_chunk32_fwd_kernel(float* __restrict__ state, float* __restr
             for(int t=0;t<32;++t)
                 keys[t*128+threadIdx.x]=qkv[(base+t)*C+(h_k+qh)*128+threadIdx.x];
         }
+        if constexpr(StageValues) {
+            // The solve reads only earlier deltas. Keep V in each unused
+            // delta row until warp 0 consumes it and publishes that delta.
+#pragma unroll
+            for (int t = w; t < GDN_CHUNK32; t += 4)
+                dlt[t][c] = qkv[(base+t)*C + (2*h_k+h)*128 + col];
+        }
         const float* Pp = P + ((size_t)chunk * h_v + h) * GDN_CHUNK32 * GDN_CHUNK32;
         for (int i = threadIdx.x; i < GDN_CHUNK32 * GDN_CHUNK32; i += blockDim.x) {
             As[i / GDN_CHUNK32][i % GDN_CHUNK32] = Ap[i];
@@ -548,6 +595,7 @@ __global__ void gdn_chunk32_fwd_kernel(float* __restrict__ state, float* __restr
         }
         if (threadIdx.x < GDN_CHUNK32) {
             const float gc = gcum[(base + threadIdx.x) * h_v + h];
+            if constexpr(StageValues) staged_beta[threadIdx.x] = beta[(base + threadIdx.x) * h_v + h];
             ex[threadIdx.x][0] = expf(gc);
             ex[threadIdx.x][1] = expf(sigma - gc);
         }
@@ -571,13 +619,17 @@ __global__ void gdn_chunk32_fwd_kernel(float* __restrict__ state, float* __restr
             const float* kt = StageKeys ? keys+t*128+w*32 :
                 row + (size_t)h_k * 128 + (size_t)qh * 128 + w * GDN_CHUNK32_COLS;
             const float* qt = row + (size_t)qh * 128 + w * GDN_CHUNK32_COLS;
+            // A warp needs the same 32 query values in the same FMA order.
+            const float qlane = ShuffleQuery ? qt[c] : 0.0f;
             float up0 = 0.0f, up1 = 0.0f, qp0 = 0.0f, qp1 = 0.0f;
 #pragma unroll
             for (int r = 0; r < GDN_CHUNK32_COLS; r += 2) {
                 up0 = fmaf(kt[r], W[r], up0);
                 up1 = fmaf(kt[r + 1], W[r + 1], up1);
-                qp0 = fmaf(qt[r], W[r], qp0);
-                qp1 = fmaf(qt[r + 1], W[r + 1], qp1);
+                const float q0 = ShuffleQuery ? __shfl_sync(0xffffffffu, qlane, r) : qt[r];
+                const float q1 = ShuffleQuery ? __shfl_sync(0xffffffffu, qlane, r+1) : qt[r+1];
+                qp0 = fmaf(q0, W[r], qp0);
+                qp1 = fmaf(q1, W[r + 1], qp1);
             }
             red[t & 1][0][w][c] = up0 + up1;
             red[t & 1][1][w][c] = qp0 + qp1;
@@ -585,8 +637,8 @@ __global__ void gdn_chunk32_fwd_kernel(float* __restrict__ state, float* __restr
             if (w == 0) {
                 const float u = red[t & 1][0][0][c] + red[t & 1][0][1][c] +
                                 red[t & 1][0][2][c] + red[t & 1][0][3][c];
-                const float v = row[(size_t)2 * h_k * 128 + (size_t)h * 128 + col];
-                const float b = beta[(base + t) * h_v + h];
+                const float v = StageValues ? dlt[t][c] : row[(size_t)2 * h_k * 128 + (size_t)h * 128 + col];
+                const float b = StageValues ? staged_beta[t] : beta[(base + t) * h_v + h];
                 float d = b * (v - ex[t][0] * u), d1 = 0.0f;
 #pragma unroll SolveUnroll
                 for (int s = 0; s < t; s += 2) {
@@ -749,7 +801,13 @@ void gdn_step(float* state, const float* q, const float* k, const float* v, cons
         const char* v=std::getenv("STRATA_QWEN4_GDN_TWO_WARPS");
         return v && std::strcmp(v,"1")==0;
     }();
-    if(registers && s.S==128 && s.h_v==32 && s.h_k==16)
+    static const bool warp_state=[] {
+        const char* flag=std::getenv("STRATA_QWEN4_GDN_WARP_STATE");
+        return flag && std::strcmp(flag,"1")==0;
+    }();
+    if(warp_state && s.S==128 && s.h_v==32 && s.h_k==16)
+        gdn_decode_warp_state<<<128,32,0,(cudaStream_t)stream>>>(state,q,k,v,gate,beta,o);
+    else if(registers && s.S==128 && s.h_v==32 && s.h_k==16)
         gdn_decode_registers<<<dim3(4,32),32,0,(cudaStream_t)stream>>>(state,q,k,v,gate,beta,o);
     else if(pair && s.S==128 && s.h_v==32 && s.h_k==16) {
         if(recompute)
@@ -953,7 +1011,18 @@ void gdn_step_sequence_chunk32(float* state, const float* qkv, const float* gate
         const char* v=std::getenv("STRATA_QWEN4_GDN_SOLVE_UNROLL");
         return v && std::strcmp(v,"1")==0;
     }();
-    if(pipeline && stage_keys && unroll)
+    static const int stage_qv=[] {
+        const char* v=std::getenv("STRATA_QWEN4_GDN_STAGE_QV");
+        // "v" isolates the value and beta preload without the query shuffle.
+        return v && std::strcmp(v,"1")==0 ? 1 : v && std::strcmp(v,"v")==0 ? 2 : 0;
+    }();
+    if(pipeline && stage_keys && unroll && stage_qv==1)
+        gdn_chunk32_fwd_kernel<true,true,4,true,true><<<dim3(4,(unsigned)h_v),128,0,cs>>>(
+            state,output,qkv,beta,gcum,A,P,chunks,h_k,h_v,channels);
+    else if(pipeline && stage_keys && unroll && stage_qv==2)
+        gdn_chunk32_fwd_kernel<true,true,4,true><<<dim3(4,(unsigned)h_v),128,0,cs>>>(
+            state,output,qkv,beta,gcum,A,P,chunks,h_k,h_v,channels);
+    else if(pipeline && stage_keys && unroll)
         gdn_chunk32_fwd_kernel<true,true,4><<<dim3(4,(unsigned)h_v),128,0,cs>>>(
             state,output,qkv,beta,gcum,A,P,chunks,h_k,h_v,channels);
     else if(pipeline && unroll)

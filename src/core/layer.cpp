@@ -1,6 +1,7 @@
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
+#include "strata/core/qsa_elastic.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/runtime/qwen4_ple.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -394,7 +395,15 @@ st_end(layer, 11, stream);
 //         alone.  Measured 0.1072 ms each, against 0.0277 for the split - and there are two of them, in all
 //         36 GDN layers.
 st_begin(layer, 12, stream);
-if (fused_pre) {
+const bool decode_ab = native_bf16_projections && !native_gdn_enabled() && !pre_alpha && !pre_beta &&
+    g.n_embd==2048 && g.ssm_v_heads==32 && qwen4_env_enabled("STRATA_QWEN4_DECODE_AB");
+if (decode_ab) {
+    // Keep the MMVF dot order, then use the standard-math GDN kernel
+    // for sigmoid and softplus. The BF16 CUDA file uses fast math.
+    bf16_gemv_qwen4_gate_pair(mixed, static_cast<const uint16_t*>(w_alpha->data),
+        static_cast<const uint16_t*>(w_beta->data), b.gate, b.beta, 1, stream);
+    gdn_gate_beta_sequence(b.gate,b.beta,dt,ssm_a,1,32,stream);
+} else if (fused_pre) {
         fused_gdn_ab(mixed, (const uint16_t*) w_alpha->data, (const uint16_t*) w_beta->data, dt, ssm_a, b.gate, b.beta,
                      (int) g.n_embd, (int) g.ssm_v_heads, stream);
     } else {
@@ -404,7 +413,7 @@ if (fused_pre) {
         project_bf16(mixed, b.x_bf16, (const uint16_t*) w_beta->data, b.beta, g.n_embd, g.ssm_v_heads, true, stream);
     }
     }
-    if (!fused_pre) try {
+    if (!fused_pre && !decode_ab) try {
         if (native_gdn_enabled()) {
             native_gdn_beta_gate(beta_values, g.ssm_v_heads, stream);
             native_gdn_gate(alpha_values, dt, ssm_a, b.gate, g.ssm_v_heads, stream);
@@ -767,7 +776,15 @@ if (!native_bf16_projections) f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
 project_bf16(x, b.x_bf16, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, true, stream);
 // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
 // the native fused router is canonical-512x10 only; anything else takes the generic top-k kernel
-if (native_router_enabled() && g.n_expert == 512 && k == 10) {
+// The event-based Qwen4 executor never polls the sequence counter. Captured
+// graphs clear ready_event and must retain the ordinary doorbell protocol.
+static const bool publish_route = qwen4_env_enabled("STRATA_QWEN4_ROUTE_PUBLISH");
+const bool event_only = publish_route && db && db->ready_event && g_publish_kernel &&
+    g.n_expert == 256 && k == 8 && g.n_embd == 2048 &&
+    (reinterpret_cast<std::uintptr_t>(x) & 15u) == 0;
+if (event_only) {
+    qwen4_router_publish(b.logits, b.ids, b.weights, x, db->d_x_f, db->d_ids, db->d_weights, stream);
+} else if (native_router_enabled() && g.n_expert == 512 && k == 10) {
     try { native_router_top10(b.logits, b.ids, b.weights, stream); }
     catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
 } else router_top10(b.logits, 1, (int) g.n_expert, (int) k, b.ids, b.weights, stream);
@@ -776,10 +793,10 @@ if (native_router_enabled() && g.n_expert == 512 && k == 10) {
 //      so a CPU pool can start on them while the GPU keeps working.  Both the copy and the ring are
 //      captured into `G[l]` like anything else - a kernel writing mapped pinned memory, which round 209
 //      measured the host seeing 0.050 ms into a 39.8 ms graph.
-if (db != nullptr && g_publish_kernel) {
+if (db != nullptr && g_publish_kernel && !event_only) {
     strata::kernels::doorbell_publish(x, b.ids, b.weights, g.n_embd, k, db->d_x_f, db->d_ids, db->d_weights, db->d_seq,
                                       stream);
-} else if (db != nullptr) {        if (cudaMemcpyAsync(db->d_x_f, x, (size_t) g.n_embd * 4, cudaMemcpyDeviceToDevice,                            (cudaStream_t) stream) != cudaSuccess ||            cudaMemcpyAsync(db->d_ids, b.ids, (size_t) k * 4, cudaMemcpyDeviceToDevice,                            (cudaStream_t) stream) != cudaSuccess ||            cudaMemcpyAsync(db->d_weights, b.weights, (size_t) k * 4, cudaMemcpyDeviceToDevice,                            (cudaStream_t) stream) != cudaSuccess) {            err = "moe_route: the doorbell handoff copy failed";            return false;        }
+} else if (db != nullptr && !event_only) {        if (cudaMemcpyAsync(db->d_x_f, x, (size_t) g.n_embd * 4, cudaMemcpyDeviceToDevice,                            (cudaStream_t) stream) != cudaSuccess ||            cudaMemcpyAsync(db->d_ids, b.ids, (size_t) k * 4, cudaMemcpyDeviceToDevice,                            (cudaStream_t) stream) != cudaSuccess ||            cudaMemcpyAsync(db->d_weights, b.weights, (size_t) k * 4, cudaMemcpyDeviceToDevice,                            (cudaStream_t) stream) != cudaSuccess) {            err = "moe_route: the doorbell handoff copy failed";            return false;        }
 // THE RING IS LAST, so a host that sees it knows every byte above is in place.  Ordering within a
 // stream is what makes that true; it is not a timing assumption.
 // THE RING LIVES IN A .cu: this file is compiled by the HOST compiler, where `__global__` and `<<<>>>` do
@@ -940,20 +957,77 @@ int64_t qsa_kv_resident() { return g_kv_resident; }
 int64_t qsa_kv_resident_min() { return 20480; }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
+namespace {
+void take_q8_pools(Cursor& c, QsaState& st, const QsaShapes& s, uint64_t rows) {
+    st.k_q = c.take<int8_t>(rows * s.head_dim);
+    st.v_q = c.take<int8_t>(rows * s.head_dim);
+    st.k_scale = c.take<uint16_t>(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+    st.v_scale = c.take<uint16_t>(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+}
+
+bool qsa_pool_fits(const QsaState& st, const QsaShapes& s, int64_t end) {
+    return st.kv_mode != 0 || st.n_slots == st.n_pages || end <= st.n_slots * s.page_size;
+}
+}  // namespace
+
+uint64_t qsa_elastic_page_cells(const ModelGeometry& g) { return qsa_shapes(g).page_size; }
+
+uint64_t qsa_elastic_pool_bytes(const ModelGeometry& g, int64_t physical_cells) {
+    if (physical_cells <= 0) return 0;
+    const auto s = qsa_shapes(g);
+    const uint64_t pages = 1 + (physical_cells - 1) / s.page_size;
+    const uint64_t rows = pages * s.page_size * s.n_head_kv;
+    return 2 * align_up16(rows * s.head_dim) +
+           2 * align_up16(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * sizeof(uint16_t));
+}
+
+bool qsa_elastic_bind(const ModelGeometry& g, QsaState& st, void* pool, int64_t physical_cells) {
+    if (!pool || physical_cells <= 0 || physical_cells > st.max_cells ||
+        st.kv_mode != 0 || !st.kv_int8 || st.kv_q4 || st.kv_hybrid) return false;
+    const auto s = qsa_shapes(g);
+    const int64_t slots = 1 + (physical_cells - 1) / s.page_size;
+    if (slots > st.n_pages) return false;
+    Cursor c{static_cast<uint8_t*>(pool)};
+    take_q8_pools(c, st, s, uint64_t(slots) * s.page_size * s.n_head_kv);
+    st.n_slots = st.map.n_slots = slots;
+    return true;
+}
+
+bool qsa_elastic_copy(const ModelGeometry& g, const QsaState& from, QsaState& to, cudaStream_t stream) {
+    auto valid = [](const QsaState& st) {
+        return st.kv_mode == 0 && st.kv_int8 && !st.kv_q4 && !st.kv_hybrid &&
+               st.n_slots > 0 && st.n_slots <= st.n_pages && st.k_q && st.v_q && st.k_scale && st.v_scale;
+    };
+    if (!valid(from) || !valid(to) || from.n_slots > to.n_slots || from.k_q == to.k_q) return false;
+    const auto s = qsa_shapes(g);
+    const size_t codes = size_t(from.n_slots) * s.page_size * s.n_head_kv * s.head_dim;
+    const size_t scales = (codes / strata::kernels::KV_Q8_GROUP) * sizeof(uint16_t);
+    // The offsets of V and the two scale arrays change as the pool grows.
+    auto copy = [stream](void* dst, const void* src, size_t bytes) {
+        return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
+    };
+    return copy(to.k_q, from.k_q, codes) && copy(to.v_q, from.v_q, codes) &&
+           copy(to.k_scale, from.k_scale, scales) && copy(to.v_scale, from.v_scale, scales);
+}
+
 void qsa_state_prepare_step(QsaState& st,const ModelGeometry& g,int64_t pos,int32_t pos_base) {
-    if(!st.host_step || !st.host_pos || pos<0 || pos_base<0 || pos_base+pos>=st.max_cells)
+    const auto s = qsa_shapes(g);
+    if(!st.host_step || !st.host_pos || pos<0 || pos_base<0 || pos_base+pos>=st.max_cells ||
+       !qsa_pool_fits(st,s,pos+1))
         throw std::invalid_argument("qsa_state_prepare_step: invalid state or position");
-    qsa_step_fill(st.host_step,pos,qsa_shapes(g));
+    qsa_step_fill(st.host_step,pos,s);
     st.host_step[strata::kernels::kStepCount]=0;
     std::fill_n(st.host_pos,g.n_head,static_cast<int32_t>(pos_base+pos));
 }
 
-uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
+static uint64_t qsa_state_bytes_impl(const ModelGeometry& g, int64_t max_cells, bool with_rope,
+                                     int64_t ring_cells, bool external_q8) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     uint64_t n = 0;
-    n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
-                       g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
+    if (!external_q8)
+        n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
+                           g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
     n += (uint64_t) p.pages * 4;                                               // page_table
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
@@ -966,10 +1040,20 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     return align_up16(n) + 256;
 }
 
-uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope, int64_t ring_cells) {
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
+    return qsa_state_bytes_impl(g, max_cells, with_rope, ring_cells, false);
+}
+
+uint64_t qsa_elastic_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope) {
+    return qsa_state_bytes_impl(g, max_cells, with_rope, 0, true);
+}
+
+static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+                                    const QsaState* share_rope, int64_t ring_cells,
+                                    void* pool, int64_t physical_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    if (pool && (p.mode != 0 || !g_kv_int8 || g_kv_q4 || g_kv_hybrid)) return 0;
     const int64_t pages = p.pages;
     Cursor c{(uint8_t*) base};
     st.kv_int8 = g_kv_int8 && !g_kv_q4;
@@ -997,10 +1081,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.k_q4 = c.take<uint8_t>(rows * q4_row);
         st.v_q4 = c.take<uint8_t>(rows * q4_row);
     } else if (st.kv_int8) {   // st, not the global: the drafter's ring is INT8 under --kv k8v4 too
-        st.k_q = c.take<int8_t>(rows * s.head_dim);
-        st.v_q = c.take<int8_t>(rows * s.head_dim);
-        st.k_scale = c.take<uint16_t>(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
-        st.v_scale = c.take<uint16_t>(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+        if (!pool) take_q8_pools(c, st, s, rows);
     } else {
         st.k_pool = c.take<uint16_t>(rows * s.head_dim);
         st.v_pool = c.take<uint16_t>(rows * s.head_dim);
@@ -1012,6 +1093,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.map.page_table = st.page_table;
     st.map.n_blocks = pages;
     st.map.n_slots = p.slots;
+    if (pool && !qsa_elastic_bind(g, st, pool, physical_cells)) return 0;
     if (p.mode == 1) {
         st.map.slot_block = c.take<int32_t>((uint64_t) p.slots);
         st.map.slot_stamp = c.take<int32_t>((uint64_t) p.slots);
@@ -1098,6 +1180,17 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     }
     cudaDeviceSynchronize();
     return c.used;
+}
+
+uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+                        const QsaState* share_rope, int64_t ring_cells) {
+    return qsa_state_init_impl(g, max_cells, base, st, share_rope, ring_cells, nullptr, 0);
+}
+
+uint64_t qsa_elastic_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+                          const QsaState* share_rope, void* pool, int64_t physical_cells) {
+    if (!base || !pool || physical_cells <= 0 || physical_cells > max_cells) return 0;
+    return qsa_state_init_impl(g, max_cells, base, st, share_rope, 0, pool, physical_cells);
 }
 
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
@@ -1468,6 +1561,7 @@ void qsa_prefill_buffers_free(QsaPrefillBuffers& b) noexcept {
 static void dump_slot(float* dump, const ModelGeometry& g, int64_t layer, const float* src, uint64_t off,
                       uint64_t n, void* stream);
 static bool qsa_layer_impl(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base, const QsaState& st, const QsaBuffers& b, const float* x, float* out, void* stream, std::string& err, float* dump, const float* pre_k, const float* pre_v, const float* pre_qfull, bool prefill_dynamic_attn_capacity = false, float* deferred_output_projection = nullptr) {    using namespace strata::kernels;    const QsaShapes s = qsa_shapes(g);    const LayerView v(tables, layer);    const int64_t n_kv = pos + 1;    /* P7 audit: RoPE reads cos/sin row pos_base + pos, and the table holds max_cells rows. */    if ((int64_t) pos_base + pos >= st.max_cells || pos_base < 0) {        err = "qsa_layer: position " + std::to_string((long long) pos_base + pos) + " is outside the RoPE table (" + std::to_string((long long) st.max_cells) + " rows)";        return false;    }    const int64_t width = qsa_selection_width(n_kv, s);    const int64_t cap = qsa_selection_width(kTopkMaxCells, s);
+    if (!qsa_pool_fits(st, s, n_kv)) { err = "qsa_layer: KV pool too small"; return false; }
     const bool identity_selection = width == n_kv;
     // A shared scratch buffer can revisit a shorter prefix in the next
     // layer of a boundary-crossing tile, after rollback, or on a new turn.
@@ -1574,10 +1668,22 @@ if (st.kv_hybrid) {
 // S4 code plane with a Q8_0 activation.  Both are "a quantized activation", both produce a plausible
 // vector, and the difference is 0.6-1.4%.
 if (!pre_qfull && !gemv_quantized(*w_attnq, p_q, f_q, b.x_q8_0, b.x_q8k, b.q_full, g.n_embd, g.n_head * 2 * g.head_dim,                        v.name("attn_q.weight"), stream, err, x, w_attnv->native_data && w_attnq->native_data)) return false;
-// `per_head[:, :head_dim]` - the FIRST half of each head's 2*head_dim block, copied out contiguously so
-// the norm and the rotation see whole rows.  A 2-D copy is a memcpy node, which captures (`pinned_capture`
-// case A) and needs no kernel.
-if (cudaMemcpy2DAsync(b.qcur, (size_t) g.head_dim * 4, b.q_full, (size_t) g.head_dim * 2 * 4,                          (size_t) g.head_dim * 4, (size_t) g.n_head, cudaMemcpyDeviceToDevice,                          (cudaStream_t) stream) != cudaSuccess) {        err = "qsa_layer: the q/gate split failed";        return false;    }    if (!normalize_rotate(b.qcur, w_qn, (int) g.n_head, (int) g.head_dim)) return false;
+// The same 256-wide Qwen4 kernel used by prompt processing can handle
+// the current token's heads using the positions uploaded earlier in this step.
+static const bool fused_decode_q=qwen4_env_enabled("STRATA_QWEN4_DECODE_QUERY_FUSE");
+if (fused_decode_q && g.head_dim==256 && s.n_rot==64 &&
+    !native_qsa_enabled() && !native_rope_enabled()) {
+    qsa_prepare_query(b.q_full,b.qcur,(const float*)w_qn->data,(int)g.n_head,
+                      st.cos_tab,st.sin_tab,st.pos_dev,stream);
+} else {
+    if (cudaMemcpy2DAsync(b.qcur, (size_t) g.head_dim * 4, b.q_full, (size_t) g.head_dim * 2 * 4,
+                          (size_t) g.head_dim * 4, (size_t) g.n_head, cudaMemcpyDeviceToDevice,
+                          (cudaStream_t) stream) != cudaSuccess) {
+        err = "qsa_layer: the q/gate split failed";
+        return false;
+    }
+    if (!normalize_rotate(b.qcur, w_qn, (int) g.n_head, (int) g.head_dim)) return false;
+}
 // ---- 7. the indexer's query: BF16, then norm and rotate
 if (!identity_selection) {
     project_bf16(x, b.x_bf16, (const uint16_t*) w_idxq->data, b.q_idx, g.n_embd, g.idx_q_heads * g.idx_key_dim, false, stream);
@@ -1691,6 +1797,9 @@ bool qsa_layer_prefill(const WeightTable& tables,const ModelGeometry& g,int64_t 
     if(!qsa_layer_prefill_eligible(tables,layer,tokens) || !mixed || !out || scratch.capacity<tokens ||
        !scratch.qfull || !scratch.k || !scratch.v || !scratch.host_step || !scratch.host_pos) {
         err="qsa_layer_prefill: unsupported projection layout or insufficient tile scratch"; return false;
+    }
+    if (!qsa_pool_fits(st, qsa_shapes(g), pos + tokens)) {
+        err = "qsa_layer_prefill: KV pool too small"; return false;
     }
     if(qwen4_env_enabled("STRATA_QWEN4_QSA_ENTRY_SYNC") &&
        cudaStreamSynchronize((cudaStream_t)stream)!=cudaSuccess) {

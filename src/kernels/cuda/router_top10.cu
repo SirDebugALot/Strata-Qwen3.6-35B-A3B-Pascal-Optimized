@@ -58,6 +58,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace strata::kernels {
 namespace {
@@ -186,7 +187,109 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
     }
 }
 
+// Nonnegative float probabilities are ordered by their bit patterns. Use
+// the low byte for ascending expert ID ties. Zero is reserved for a slot
+// already taken, including when a real probability underflows to zero.
+using RouteKey = unsigned long long;
+__device__ __forceinline__ RouteKey warp_best(RouteKey v) {
+#pragma unroll
+    for (int offset = 16; offset; offset >>= 1) {
+        const RouteKey other = __shfl_down_sync(0xffffffffu, v, offset);
+        v = v > other ? v : other;
+    }
+    return v;
+}
+
+template<bool Publish>
+__global__ void qwen4_router_kernel(const float* logits, int* ids, float* weights,
+                                    const float4* x, float4* mapped_x,
+                                    int32_t* mapped_ids, float* mapped_weights) {
+    const int e = threadIdx.x, lane = e & 31, warp = e >> 5;
+    const int base = blockIdx.x * 8;
+    const float value = logits[blockIdx.x * 256 + e];
+    if constexpr (Publish) {
+        // Each thread publishes eight activation elements while the CTA
+        // prepares the route. The consumer waits for cudaEventSynchronize.
+        mapped_x[e] = x[e];
+        mapped_x[e + 256] = x[e + 256];
+    }
+    __shared__ float maxima[8], maximum;
+    __shared__ double terms[256], normalizer;
+    __shared__ float inv, selected[8];
+    __shared__ int winners[8];
+    __shared__ RouteKey best[8];
+    float m = value;
+#pragma unroll
+    for (int off = 16; off; off >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, off));
+    if (!lane) maxima[warp] = m;
+    __syncthreads();
+    if (!warp) {
+        m = lane < 8 ? maxima[lane] : -INFINITY;
+#pragma unroll
+        for (int off = 4; off; off >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, off));
+        if (!lane) maximum = m;
+    }
+    __syncthreads();
+    const double term = exp(double(value) - double(maximum));
+    terms[e] = term;
+    __syncthreads();
+    if (!e) {
+        // Keep the original FP64 addition order and FP32 reciprocal.
+        double sum = 0.0;
+#pragma unroll 8
+        for (int i = 0; i < 256; ++i) sum += terms[i];
+        inv = float(1.0 / sum);
+    }
+    __syncthreads();
+    const float p = float(term * inv);
+    RouteKey key = (RouteKey(__float_as_uint(p) + 1u) << 8) | (255 - e);
+#pragma unroll 1
+    for (int i = 0; i < 8; ++i) {
+        const RouteKey w = warp_best(key);
+        if (!lane) best[warp] = w;
+        __syncthreads();
+        if (!warp) {
+            const RouteKey top = warp_best(lane < 8 ? best[lane] : 0);
+            if (!lane) {
+                winners[i] = 255 - int(top & 255u);
+                selected[i] = __uint_as_float(unsigned(top >> 8) - 1u);
+            }
+        }
+        __syncthreads();
+        if (e == winners[i]) key = 0;
+    }
+    if (!e) {
+        double sum = 0.0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sum += double(selected[i]);
+        normalizer = fmax(sum, 6.103515625e-05);
+    }
+    __syncthreads();
+    if (e < 8) {
+        const int id = winners[e];
+        const float scale = float(double(selected[e]) / normalizer);
+        ids[base + e] = id;
+        weights[base + e] = scale;
+        if constexpr (Publish) {
+            mapped_ids[e] = id;
+            mapped_weights[e] = scale;
+        }
+    }
+}
+
 }  // namespace
+
+void qwen4_router_publish(const float* logits, int* ids, float* weights, const float* x,
+                          float* mapped_x, int32_t* mapped_ids, float* mapped_weights, void* stream) {
+    qwen4_router_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(
+        logits, ids, weights, reinterpret_cast<const float4*>(x), reinterpret_cast<float4*>(mapped_x),
+        mapped_ids, mapped_weights);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) {
+        std::fprintf(stderr, "qwen4_router_publish launch: %s\n", cudaGetErrorString(error));
+        std::exit(1);
+    }
+}
 
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
                   void* stream) {
@@ -207,8 +310,16 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
     const size_t taken_bytes = ((size_t) n_expert + 15u) & ~(size_t) 15u;
     const size_t smem =
         taken_bytes + (size_t) n_expert * sizeof(double) + (size_t) n_expert * sizeof(float);
-    router_top10_kernel<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
-        logits, n_tokens, n_expert, k, ids, weights);
+    static const bool batch256 = [] {
+        const char* v = std::getenv("STRATA_QWEN4_ROUTE_256");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (batch256 && n_tokens > 1 && n_expert == 256 && k == 8)
+        qwen4_router_kernel<false><<<n_tokens, 256, 0, (cudaStream_t) stream>>>(
+            logits, ids, weights, nullptr, nullptr, nullptr, nullptr);
+    else
+        router_top10_kernel<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
+            logits, n_tokens, n_expert, k, ids, weights);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "router_top10 launch: %s\n", cudaGetErrorString(e));

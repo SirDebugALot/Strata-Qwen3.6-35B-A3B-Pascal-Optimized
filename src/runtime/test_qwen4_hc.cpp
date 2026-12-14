@@ -1,7 +1,10 @@
 // Compare direct packed HC up against the shared BF16 expansion used for
 // prefill. Pass a Qwen4 GGUF for each desired format, together or separately.
+// STRATA_QWEN4_DIRECT_PACKED_HC_DOWN=1 additionally tests Q8_0 down against
+// the independent, CPU-expanded BF16 weights.
 #include "strata/core/qwen4_layer_weights.hpp"
 #include "strata/kernels/gr.hpp"
+#include "strata/runtime/qwen4_tensor_views.hpp"
 #include <cuda_runtime.h>
 #include <array>
 #include <cmath>
@@ -57,6 +60,11 @@ int test(const char* path) {
     const auto model=strata::GgufModel::open(path);
     Buffer<uint16_t> up_scratch(2*Qwen4LayerWeights::kHcMatrixElements);
     auto layer=Qwen4LayerWeights::load_gdn(model,0,up_scratch.p);
+    const auto views=strata::runtime::qwen4_layer_views(model,0,true);
+    const auto* flag=std::getenv("STRATA_QWEN4_DIRECT_PACKED_HC_DOWN");
+    const bool test_down=flag && std::strcmp(flag,"1")==0;
+    constexpr size_t q8_bytes=Qwen4LayerWeights::kHcMatrixElements/32*34;
+    Buffer<uint8_t> down_q8(test_down?q8_bytes:1);
     Buffer<float> input(8192),out(Result{}.size());
     Buffer<uint8_t> scratch(gr_workspace_bytes(shape));
     GrWorkspace ws;
@@ -74,6 +82,12 @@ int test(const char* path) {
         };
         const auto* norm=static_cast<const float*>(get("norm").data);
         const auto* down=static_cast<const uint16_t*>(get("down").data);
+        if(test_down) {
+            const auto& view=prefix=="blk.0.hc_attn_" ? views.attn_down : views.ffn_down;
+            if(view.type!=8 || view.row_bytes*view.output_rows!=q8_bytes)
+                throw std::runtime_error(prefix+"down requires Q8_0 to test packed down");
+            check(cudaMemcpy(down_q8.p,view.data,q8_bytes,cudaMemcpyHostToDevice));
+        }
         const auto* inject=static_cast<const uint16_t*>(get("inject").data);
         const auto& up=get("up");
         const auto* source=model.find(prefix+"up.weight");
@@ -89,7 +103,8 @@ int test(const char* path) {
         check(cudaMemcpy(input.p,residual.data(),sizeof(residual),cudaMemcpyHostToDevice));
         auto launch=[&](bool packed) {
             gr_read(input.p,norm,down,static_cast<const uint16_t*>(up.data),inject,1e-6f,
-                    shape,ws,out.p,out.p+2048,nullptr,packed?up.native_data:nullptr,nullptr,up.native_type);
+                    shape,ws,out.p,out.p+2048,nullptr,packed?up.native_data:nullptr,
+                    packed && test_down?down_q8.p:nullptr,up.native_type);
         };
         auto run=[&](bool packed) {
             Result values;
@@ -103,9 +118,17 @@ int test(const char* path) {
             std::cout<<prefix<<"up "<<strata::ggml_type_name(source->type)<<" act="<<(fp32?"FP32":"BF16");
             layer->materialize_hc(nullptr);
             const auto ref=run(false);
+            std::array<uint16_t,256> expected{},actual{};
+            if(test_down && !fp32)
+                check(cudaMemcpy(expected.data(),ws.lq,sizeof(expected),cudaMemcpyDeviceToHost));
             // During decode the cache can own the expansion buffer.
             layer->bind_hc_up_scratch(nullptr);
             const auto direct=run(true);
+            if(test_down && !fp32) {
+                check(cudaMemcpy(actual.data(),ws.lq,sizeof(actual),cudaMemcpyDeviceToHost));
+                if(expected!=actual) throw std::runtime_error(prefix+"down BF16 intermediate differs");
+                std::cout<<" down=Q8_0 exact_lq=256";
+            }
             if(std::getenv("STRATA_QWEN4_HC_BENCH")) {
                 cudaEvent_t start,end;
                 check(cudaEventCreate(&start));

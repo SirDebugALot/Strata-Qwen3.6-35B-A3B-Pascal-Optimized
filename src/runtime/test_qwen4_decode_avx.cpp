@@ -1,10 +1,12 @@
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/cpu/kq_avx2.hpp"
 #include "strata/runtime/qwen4_tensor_views.hpp"
 #include "cpu_moe.hpp"
 #include "native_iq/iq_avx2.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +14,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace cpu = strata::kernels::cpu;
 
@@ -28,13 +31,15 @@ int main(int argc,char** argv) {
         // The flag is read once on first dispatch. Exercise the specialized kernel
         // and compare it against the ordinary AVX path in this same process.
 #ifdef _WIN32
-        if(_putenv_s("STRATA_QWEN4_IQ3S_AVX","1")!=0)
+        if(_putenv_s("STRATA_QWEN4_IQ3S_AVX","1")!=0 || _putenv_s("STRATA_QWEN4_IQ4_VECTOR_SCALES","1")!=0)
 #else
-        if(setenv("STRATA_QWEN4_IQ3S_AVX","1",1)!=0)
+        if(setenv("STRATA_QWEN4_IQ3S_AVX","1",1)!=0 || setenv("STRATA_QWEN4_IQ4_VECTOR_SCALES","1",1)!=0)
 #endif
             throw std::runtime_error("cannot enable Qwen4 single-token IQ kernel");
         const auto model=strata::GgufModel::open(argv[1]);
         std::map<int,float> max_error;
+        std::map<int,std::vector<double>> timings;
+        const bool bench=std::getenv("STRATA_QWEN4_IQ_ROWS_BENCH")!=nullptr;
         for(int layer=0;layer<40;++layer) {
             const auto views=strata::runtime::qwen4_expert_views(model,layer);
             cpu::NativeFmt fmt{};
@@ -46,7 +51,8 @@ int main(int argc,char** argv) {
                 const int64_t width=down?fmt.n_ff:fmt.n_embd;
                 const size_t row_bytes=down?fmt.d_row:fmt.gu_row;
                 const auto* weights=down?views.down.expert_data(id):views.gate.expert_data(id);
-                if((down?fmt.d_act:fmt.gu_act)!=15 || !cpu::iq256_supported(type)) continue;
+                const bool q4=down && type==12 && width==512;
+                if((down?fmt.d_act:fmt.gu_act)!=15 || (!q4 && !cpu::iq256_supported(type))) continue;
                 auto dot=fmt;
                 dot.d_type=type;
                 dot.d_act=15;
@@ -74,6 +80,23 @@ int main(int argc,char** argv) {
                 }
                 std::array<float,64> expected{},actual{};
                 cpu::native_down_rows_mapped(dot,weights,ggml.data(),expected.data(),0,64);
+                if(q4) {
+                    cpu::qwen4_q4k_down_rows(weights,row_bytes,ggml.data(),actual.data(),0,31);
+                    cpu::qwen4_q4k_down_rows(weights,row_bytes,ggml.data(),actual.data(),31,64);
+                    if(std::memcmp(expected.data(),actual.data(),sizeof(float)*64)!=0)
+                        throw std::runtime_error("Q4_K down rows disagree with ggml");
+                    max_error[type]=0;
+                    if(bench) for(int mode=0;mode<2;++mode) {
+                        const auto start=std::chrono::steady_clock::now();
+                        for(int i=0;i<256;++i) {
+                            if(mode) cpu::qwen4_q4k_down_rows(weights,row_bytes,ggml.data(),actual.data(),0,64);
+                            else cpu::native_down_rows_mapped(dot,weights,ggml.data(),actual.data(),0,64);
+                        }
+                        timings[-1-mode].push_back(std::chrono::duration<double,std::micro>(
+                            std::chrono::steady_clock::now()-start).count()/256.);
+                    }
+                    continue;
+                }
                 const void* input=avx.data();
                 float* output=actual.data();
                 cpu::iq256_rows(type,weights,row_bytes,static_cast<int>(width),&input,1,&output,0,64);
@@ -86,6 +109,13 @@ int main(int argc,char** argv) {
                 if(std::memcmp(actual.data(),single.data(),sizeof(float)*single.size())!=0)
                     throw std::runtime_error("single-token AVX2 output differs at layer "+
                                              std::to_string(layer)+" type "+std::to_string(type));
+                if(bench && type==21) {
+                    const auto start=std::chrono::steady_clock::now();
+                    for(int i=0;i<128;++i)
+                        cpu::iq256_qwen4_rows(type,weights,row_bytes,int(width),&input,1,&candidate,0,64);
+                    timings[int(width)].push_back(std::chrono::duration<double,std::micro>(
+                        std::chrono::steady_clock::now()-start).count()/128.);
+                }
                 for(size_t i=0;i<actual.size();++i) {
                     if(!std::isfinite(actual[i])) throw std::runtime_error("nonfinite expert projection");
                     max_error[type]=std::max(max_error[type],std::abs(actual[i]-expected[i]));
@@ -102,6 +132,10 @@ int main(int argc,char** argv) {
                     }
                 }
             }
+        }
+        for(auto& [width,times]:timings) {
+            std::sort(times.begin(),times.end());
+            std::cout<<(width<0?(width==-1?"Q4_K reference":"Q4_K rows"):"IQ3_S width="+std::to_string(width))<<" median_64_rows_us="<<times[times.size()/2]<<'\n';
         }
         bool passed=!max_error.empty();
         for(const auto& [type,error]:max_error) {

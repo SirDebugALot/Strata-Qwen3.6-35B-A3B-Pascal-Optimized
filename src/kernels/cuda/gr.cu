@@ -28,6 +28,7 @@
 #include "strata/kernels/native_gr_norm.hpp"
 #include "strata/kernels/native_gr_postops.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <climits>
@@ -296,6 +297,149 @@ __global__ void gr_down_kernel(const Activation* __restrict__ xq, const void* __
     }
 }
 
+// Each thread owns V adjacent lanes of the scalar BF16 down projection.
+// Keep 256 logical lanes and their 256-element stride. Reducing across the
+// smaller physical subwarps first and then the registers reproduces the
+// scalar shuffle tree, including its order of FP32 roundings.
+template<int V>
+__device__ __forceinline__ void gr_down_vec_finish(float (&sums)[V],int hc,uint16_t* lq) {
+    constexpr int group=32/V;
+    const int tid=threadIdx.x;
+#pragma unroll
+    for(int off=group/2;off;off>>=1) {
+#pragma unroll
+        for(int p=0;p<V;++p)
+            sums[p]+=__shfl_down_sync(0xffffffffu,sums[p],off,group);
+    }
+    __shared__ float partial[WARPS];
+    if(tid%group==0) {
+        if constexpr(V==4) { sums[0]+=sums[2]; sums[1]+=sums[3]; }
+        partial[tid/group]=sums[0]+sums[1];
+    }
+    __syncthreads();
+    if(tid<32) {
+        const float dot=warp_sumf(tid<WARPS ? partial[tid] : 0.f);
+        if(tid==0) store_activation(lq,blockIdx.x,silu_f(dot/(float)hc));
+    }
+}
+
+template<int V>
+__global__ void gr_down_bf16_vec(const uint16_t* __restrict__ xq,
+                                 const uint16_t* __restrict__ down,
+                                 int hc, uint16_t* __restrict__ lq) {
+    static_assert(V==2 || V==4);
+    using Pack=std::conditional_t<V==2,uint32_t,uint2>;
+    const int tid=threadIdx.x;
+    const auto* x=reinterpret_cast<const Pack*>(xq);
+    const auto* row=reinterpret_cast<const Pack*>(down)+blockIdx.x*(8192/V);
+    float sums[V]={};
+#pragma unroll 4
+    for(int j=0;j<8192/THREADS;++j) {
+        const int i=tid+j*(THREADS/V);
+        const Pack a=x[i], b=row[i];
+#pragma unroll
+        for(int p=0;p<V/2;++p) {
+            uint32_t ax,bx;
+            if constexpr(V==2) { ax=a; bx=b; }
+            else { ax=p?a.y:a.x; bx=p?b.y:b.x; }
+            sums[2*p]   += __uint_as_float(ax<<16)*__uint_as_float(bx<<16);
+            sums[2*p+1] += __uint_as_float(ax&0xffff0000u)*__uint_as_float(bx&0xffff0000u);
+        }
+    }
+    gr_down_vec_finish(sums,hc,lq);
+}
+
+// Q8_0 has a binary16 scale and 16 aligned int8 pairs per block. Convert
+// the scale to FP32 exactly as dequant_bf16 does. The BF16 weight rounding
+// must happen BEFORE the FMA to match the resident, expanded projection.
+template<bool Shuffle>
+__global__ void gr_down_q8_vec(const uint16_t* __restrict__ xq,const void* __restrict__ down,
+                               int hc,uint16_t* __restrict__ lq) {
+    const int tid=threadIdx.x;
+    const int lane=tid%16;
+    const auto* x=reinterpret_cast<const uint32_t*>(xq);
+    const auto* row=static_cast<const uint16_t*>(down)+blockIdx.x*(8192/32*17);
+    const auto* blocks=row+(tid/16)*17;
+    float sums[2]={};
+#pragma unroll
+    for(int base=0;base<8192/THREADS;base+=16) {
+        // Each half-warp traverses one of the eight logical warp streams.
+        // In shuffle mode each lane owns one of its next 16 scales.
+        float local;
+        if constexpr(Shuffle)
+            local=__half2float(__ushort_as_half(blocks[(base+lane)*WARPS*17]));
+#pragma unroll 4
+        for(int j=0;j<16;++j) {
+            const auto* block=blocks+(base+j)*WARPS*17;
+            const char2 pair=reinterpret_cast<const char2*>(block+1)[lane];
+            const unsigned a=x[tid+(base+j)*(THREADS/2)];
+            float d;
+            if constexpr(Shuffle) d=__shfl_sync(0xffffffffu,local,j,16);
+            else d=__half2float(__ushort_as_half(*block));
+            sums[0]+=__uint_as_float(a<<16)*bf16_bits_to_f32(bf16_from_f32(d*pair.x));
+            sums[1]+=__uint_as_float(a&0xffff0000u)*bf16_bits_to_f32(bf16_from_f32(d*pair.y));
+        }
+    }
+    gr_down_vec_finish(sums,hc,lq);
+}
+
+// Finite binary16 times a signed byte (and a second bounded integer in
+// Q6_K) cannot overflow FP32. For those products use bf16_from_f32's
+// ties-to-even adjustment directly in the high word. Dispatch exceptional
+// scales through the regular conversion, which also quiets NaNs.
+template<bool Finite>
+__device__ __forceinline__ float hc_weight(float weight) {
+    if constexpr(!Finite) return bf16_bits_to_f32(bf16_from_f32(weight));
+    const unsigned u=__float_as_uint(weight);
+    return __uint_as_float((u+0x7fffu+((u>>16)&1u))&0xffff0000u);
+}
+
+// Four original lanes per thread. Code pairs stay 16-bit aligned even
+// on Q8_0 rows whose 34-byte blocks cannot use a 32-bit load.
+template<bool Fast=false>
+__global__ void gr_down_q8_vec4(const uint16_t* __restrict__ xq,const void* __restrict__ down,
+                                int hc,uint16_t* __restrict__ lq) {
+    const int tid=threadIdx.x,lane=tid%8;
+    const auto* x=reinterpret_cast<const uint2*>(xq);
+    const auto* row=static_cast<const uint16_t*>(down)+blockIdx.x*(8192/32*17);
+    const auto* blocks=row+(tid/8)*17;
+    float sums[4]={};
+    unsigned peak=0;
+#pragma unroll 4
+    for(int j=0;j<8192/THREADS;++j) {
+        const auto* block=blocks+j*WARPS*17;
+        const unsigned raw=*block;
+        if constexpr(Fast) peak=max(peak,raw&0x7fffu);
+        const float d=__half2float(__ushort_as_half(raw));
+        const uint2 a=x[tid+j*(THREADS/4)];
+#pragma unroll
+        for(int k=0;k<2;++k) {
+            const char2 pair=reinterpret_cast<const char2*>(block+1)[2*lane+k];
+            const uint32_t ax=k?a.y:a.x;
+            sums[2*k]  +=__uint_as_float(ax<<16)*hc_weight<Fast>(d*pair.x);
+            sums[2*k+1]+=__uint_as_float(ax&0xffff0000u)*hc_weight<Fast>(d*pair.y);
+        }
+    }
+    // Inspect one exponent per four products. Redo only the affected
+    // lanes before the first shuffle if a scale was infinite or NaN.
+    if constexpr(Fast) {
+        if(peak>=0x7c00u) {
+            for(float& s:sums) s=0.f;
+#pragma unroll 1
+            for(int j=0;j<8192/THREADS;++j) {
+                const auto* block=blocks+j*WARPS*17;
+                const float d=__half2float(__ushort_as_half(*block));
+#pragma unroll
+                for(int k=0;k<4;++k) {
+                    const auto code=reinterpret_cast<const int8_t*>(block+1)[4*lane+k];
+                    sums[k]+=activation_f32(xq[tid*4+j*THREADS+k])*hc_weight<false>(d*code);
+                }
+            }
+        }
+    }
+    gr_down_vec_finish(sums,hc,lq);
+}
+
 /// `gated[i] = xn[i] * sigmoid(bf16(lo) @ w_up.T)`, one warp per output row, lanes striding hc_lr.
 template <typename Activation, int UpType>
 __device__ __forceinline__ float gr_gate_dot(const Activation* lq,const void* w_up,int i,int hc_lr) {
@@ -354,34 +498,123 @@ __global__ void gr_gate_kernel(const Activation* __restrict__ lq, const void* __
     if (lane == 0) gated[i] = xn[i] * sigmoid_f(acc);
 }
 
-// Qwen4 scalar HC up has one Q6_K block per row. Gather all 16 signed
-// scales in a single warp load and broadcast the scaled values in registers.
-// Keep the original BF16 weight rounding, group order and warp reduction.
-template <typename Activation>
-__global__ void gr_gate_q6_row(const Activation* __restrict__ lo,const void* __restrict__ up,
-                              const float* __restrict__ xn,int rows,float* __restrict__ gated) {
-    const int i=blockIdx.x*WARPS+(threadIdx.x>>5);
-    if(i>=rows) return;
-    const int lane=threadIdx.x&31;
-    const auto* row=static_cast<const uint8_t*>(up)+size_t(i)*210;
-    const float d=f32_from_f16(reinterpret_cast<const uint16_t*>(row)[104]);
-    const float scaled=d*reinterpret_cast<const int8_t*>(row+192)[lane&15];
-    float acc=0.0f;
+// Process one Q6_K row per half-warp. The 210-byte stride preserves
+// 16-bit alignment. Adjacent logical lanes always use the same scale,
+// so a single broadcast serves both codes. Accumulate the even and odd
+// terms separately to preserve the original reduction tree.
+template<bool Finite=false>
+__device__ __forceinline__ float gr_q6_dot_vec(const uint16_t* lo,const uint8_t* bytes,
+                                              int lane,float scaled) {
+    const auto* row=reinterpret_cast<const uint16_t*>(bytes);
+    const auto* x=reinterpret_cast<const uint32_t*>(lo);
+    float even=0.f, odd=0.f;
 #pragma unroll
     for(int half_block=0;half_block<2;++half_block) {
-        const int low=half_block*64+lane;
-        const uint8_t lo0=row[low],lo1=row[low+32],hi=row[128+half_block*32+lane];
+        const int low=half_block*32+lane;
+        const unsigned lo0=row[low],lo1=row[low+16],hi=row[64+half_block*16+lane];
 #pragma unroll
         for(int quarter=0;quarter<4;++quarter) {
             const int group=half_block*4+quarter;
-            const int packed=(quarter&1)?lo1:lo0;
-            const int code=((quarter<2?packed&15:packed>>4)|(((hi>>(2*quarter))&3)<<4))-32;
-            const float w=__shfl_sync(0xFFFFFFFFu,scaled,2*group+(lane>>4))*code;
-            acc+=activation_f32(lo[group*32+lane])*bf16_bits_to_f32(bf16_from_f32(w));
+            const unsigned packed=(quarter&1)?lo1:lo0;
+            const unsigned codes=((packed>>(quarter<2?0:4))&0x0f0fu) |
+                                 (((hi>>(2*quarter))&0x0303u)<<4);
+            const float scale=__shfl_sync(0xffffffffu,scaled,2*group+(lane>>3),16);
+            const float w0=scale*(int(codes&63u)-32);
+            const float w1=scale*(int(codes>>8)-32);
+            const unsigned pair=x[group*16+lane];
+            even+=__uint_as_float(pair<<16)*hc_weight<Finite>(w0);
+            odd+=__uint_as_float(pair&0xffff0000u)*hc_weight<Finite>(w1);
         }
     }
-    const float dot=warp_sumf(acc);
-    if(lane==0) gated[i]=xn[i]*sigmoid_f(dot);
+#pragma unroll
+    for(int off=8;off;off>>=1) {
+        even+=__shfl_down_sync(0xffffffffu,even,off,16);
+        odd+=__shfl_down_sync(0xffffffffu,odd,off,16);
+    }
+    return even+odd;
+}
+
+// Qwen4 scalar HC up has one Q6_K block per row. Gather all 16 signed
+// scales in a single warp load and broadcast the scaled values in registers.
+// Keep the original BF16 weight rounding, group order and warp reduction.
+template <typename Activation, bool JoinInject=false, bool Mean=false, bool Vec=false, bool Consecutive=false,
+          bool Fast=false>
+__global__ void gr_gate_q6_row(const Activation* __restrict__ lo,const void* __restrict__ up,
+                              const float* __restrict__ xn,int rows,float* __restrict__ gated,
+                              const uint16_t* xq=nullptr,const uint16_t* inject_w=nullptr,float* inject=nullptr) {
+    // Run the four independent injection dots beside the Q6 gate blocks.
+    // The first block needs the normalized input but none of the gate outputs.
+    if constexpr (JoinInject) {
+        if(blockIdx.x==0) {
+            const int stream=threadIdx.x>>5;
+            const int lane=threadIdx.x&31;
+            if(stream<4) {
+                const uint16_t* w=inject_w+stream*8192;
+                float acc=0.f;
+#pragma unroll 8
+                for(int k=lane;k<8192;k+=32)
+                    acc+=activation_f32(xq[k])*bf16_bits_to_f32(w[k]);
+                acc=warp_sumf(acc);
+                if(lane==0) inject[stream]=acc;
+            }
+            return;
+        }
+    }
+    constexpr int lanes=Vec?16:32;
+    constexpr int rows_per_cta=THREADS/lanes;
+    const int r=threadIdx.x/lanes;
+    const int block=blockIdx.x-int(JoinInject);
+    // Qwen4 stores the four streams 2048 elements apart. Group those
+    // rows within a CTA for a single ordered mean and a direct output.
+    // Adjacent half-warps can fetch consecutive Q6_K rows. Reindex
+    // only the shared partials so the four-stream sum stays ordered.
+    constexpr int width=rows_per_cta/4;
+    const int slot=Consecutive ? (r%width)*4+r/width : r;
+    const int i=Mean ? block*width+slot/4+(slot%4)*2048 : block*rows_per_cta+r;
+    if constexpr(!Mean) { if(i>=rows) return; }
+    const int lane=threadIdx.x%lanes;
+    const auto* row=static_cast<const uint8_t*>(up)+size_t(i)*210;
+    const auto d16=reinterpret_cast<const uint16_t*>(row)[104];
+    const float d=Consecutive ? __half2float(__ushort_as_half(d16)) : f32_from_f16(d16);
+    const float scaled=d*reinterpret_cast<const int8_t*>(row+192)[lane&15];
+    float dot;
+    if constexpr(Vec) {
+        // The two rows in this warp use at most two binary16 scales.
+        // Vote once so every full-mask shuffle has all 32 lanes active.
+#if !defined(__HIPCC__)
+        if(Fast && __all_sync(0xffffffffu,(d16&0x7c00u)!=0x7c00u))
+            dot=gr_q6_dot_vec<true>(lo,row,lane,scaled);
+        else
+#endif
+            dot=gr_q6_dot_vec<false>(lo,row,lane,scaled);
+    } else {
+        float acc=0.0f;
+#pragma unroll
+        for(int half_block=0;half_block<2;++half_block) {
+            const int low=half_block*64+lane;
+            const uint8_t lo0=row[low],lo1=row[low+32],hi=row[128+half_block*32+lane];
+#pragma unroll
+            for(int quarter=0;quarter<4;++quarter) {
+                const int group=half_block*4+quarter;
+                const int packed=(quarter&1)?lo1:lo0;
+                const int code=((quarter<2?packed&15:packed>>4)|(((hi>>(2*quarter))&3)<<4))-32;
+                const float w=__shfl_sync(0xFFFFFFFFu,scaled,2*group+(lane>>4))*code;
+                acc+=activation_f32(lo[group*32+lane])*bf16_bits_to_f32(bf16_from_f32(w));
+            }
+        }
+        dot=warp_sumf(acc);
+    }
+    if constexpr(Mean) {
+        __shared__ float gates[rows_per_cta];
+        if(lane==0) gates[slot]=xn[i]*sigmoid_f(dot);
+        __syncthreads();
+        if(threadIdx.x<rows_per_cta/4) {
+            float sum=0.f;
+#pragma unroll
+            for(int c=0;c<4;++c) sum+=gates[4*threadIdx.x+c];
+            gated[block*(rows_per_cta/4)+threadIdx.x]=sum*0.25f;
+        }
+    } else if(lane==0) gated[i]=xn[i]*sigmoid_f(dot);
 }
 
 template <typename Activation>
@@ -736,9 +969,40 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
         return flag && std::strcmp(flag,"1")==0;
     }();
     const bool joined=fuse_inject && !use_fp32 && !packed_q8_down && w_inject && hc==4 && hc_dim==8192;
+    static const bool q6_inject=[] {
+        const char* v=std::getenv("STRATA_QWEN4_HC_Q6_INJECT");
+        return v && std::strcmp(v,"1")==0;
+    }();
+    const bool join_gate=q6_inject && !joined && !use_fp32 && packed_up && up_type==14 &&
+                         w_inject && hc==4 && hc_dim==8192 && hc_lr==256;
+    static const bool q6_mean=[] {
+        const char* v=std::getenv("STRATA_QWEN4_HC_Q6_MEAN");
+        return v && std::strcmp(v,"1")==0;
+    }();
+    const bool join_mean=join_gate && q6_mean;
+    static const int vec_gate=[] {
+        const char* v=std::getenv("STRATA_QWEN4_HC_Q6_VEC");
+        if(v && std::strcmp(v,"3")==0) return 3;
+        if(v && std::strcmp(v,"2")==0) return 2;
+        return int(v && std::strcmp(v,"1")==0);
+    }();
     static const bool fixed_down=[] {
         const char* v=std::getenv("STRATA_QWEN4_HC_FIXED_DOWN");
         return v && std::strcmp(v,"1")==0;
+    }();
+    static const int down_vec=[] {
+        const char* v=std::getenv("STRATA_QWEN4_HC_DOWN_VEC");
+        if(v && std::strcmp(v,"2")==0) return 2;
+        if(v && std::strcmp(v,"4")==0) return 4;
+        return 0;
+    }();
+    static const int q8_vec=[] {
+        const char* v=std::getenv("STRATA_QWEN4_HC_Q8_VEC");
+        if(v && std::strcmp(v,"5")==0) return 5;
+        if(v && std::strcmp(v,"2")==0) return 2;
+        if(v && std::strcmp(v,"3")==0) return 3;
+        if(v && std::strcmp(v,"4")==0) return 4;
+        return 0;
     }();
     static const bool pair_gate=[] {
         const char* v=std::getenv("STRATA_QWEN4_HC_PAIR_GATE");
@@ -769,14 +1033,46 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
                 ws.lo, w_up, ws.xn, hc_dim, hc_lr, ws.gated);
     } else {
         gr_norm_kernel<false><<<hc, THREADS, 0, st>>>(R, w_norm, eps, n_embd, ws.xn, ws.xq);
-        if(packed_q8_down)
+        if(packed_q8_down && q8_vec && hc_dim==8192 && !(reinterpret_cast<uintptr_t>(ws.xq)&3u)) {
+            if(q8_vec==5 && !(reinterpret_cast<uintptr_t>(ws.xq)&7u))
+                gr_down_q8_vec4<true><<<hc_lr,THREADS/4,0,st>>>(ws.xq,packed_q8_down,hc,ws.lq);
+            else if(q8_vec==4 && !(reinterpret_cast<uintptr_t>(ws.xq)&7u))
+                gr_down_q8_vec4<false><<<hc_lr,THREADS/4,0,st>>>(ws.xq,packed_q8_down,hc,ws.lq);
+            else if(q8_vec==3)
+                gr_down_q8_vec<true><<<hc_lr,THREADS/2,0,st>>>(ws.xq,packed_q8_down,hc,ws.lq);
+            else
+                gr_down_q8_vec<false><<<hc_lr,THREADS/2,0,st>>>(ws.xq,packed_q8_down,hc,ws.lq);
+        } else if(packed_q8_down)
             gr_down_kernel<uint16_t,true><<<hc_lr,THREADS,0,st>>>(ws.xq,packed_q8_down,hc_dim,hc_lr,hc,ws.lq);
+        else if(down_vec && packed_up && up_type==14 && hc_dim==8192 && !joined &&
+                !((reinterpret_cast<uintptr_t>(ws.xq)|reinterpret_cast<uintptr_t>(w_down)) &
+                  (down_vec*sizeof(uint16_t)-1))) {
+            if(down_vec==2)
+                gr_down_bf16_vec<2><<<hc_lr,THREADS/2,0,st>>>(ws.xq,w_down,hc,ws.lq);
+            else
+                gr_down_bf16_vec<4><<<hc_lr,THREADS/4,0,st>>>(ws.xq,w_down,hc,ws.lq);
+        }
         else if(fixed_down && hc_dim==8192 && !joined)
             gr_down_kernel<uint16_t,false,true><<<hc_lr,THREADS,0,st>>>(ws.xq,w_down,hc_dim,hc_lr,hc,ws.lq);
         else gr_down_kernel<uint16_t><<<hc_lr+int(joined), THREADS, 0, st>>>(
             ws.xq,w_down,hc_dim,hc_lr,hc,ws.lq,joined?w_inject:nullptr,inject);
         if(gate_and_mean)
             gr_gate_mean_qwen4<<<n_embd/(WARPS/4),THREADS,0,st>>>(ws.lq,packed_up,ws.xn,mixed);
+        else if(join_mean && vec_gate==3 && !(reinterpret_cast<uintptr_t>(ws.lq)&3u))
+            gr_gate_q6_row<uint16_t,true,true,true,true,true><<<1+8192/(WARPS*2),THREADS,0,st>>>(
+                ws.lq,packed_up,ws.xn,hc_dim,mixed,ws.xq,w_inject,inject);
+        else if(join_mean && vec_gate==2 && !(reinterpret_cast<uintptr_t>(ws.lq)&3u))
+            gr_gate_q6_row<uint16_t,true,true,true,true><<<1+8192/(WARPS*2),THREADS,0,st>>>(
+                ws.lq,packed_up,ws.xn,hc_dim,mixed,ws.xq,w_inject,inject);
+        else if(join_mean && vec_gate && !(reinterpret_cast<uintptr_t>(ws.lq)&3u))
+            gr_gate_q6_row<uint16_t,true,true,true><<<1+8192/(WARPS*2),THREADS,0,st>>>(
+                ws.lq,packed_up,ws.xn,hc_dim,mixed,ws.xq,w_inject,inject);
+        else if(join_mean)
+            gr_gate_q6_row<uint16_t,true,true><<<1+8192/WARPS,THREADS,0,st>>>(
+                ws.lq,packed_up,ws.xn,hc_dim,mixed,ws.xq,w_inject,inject);
+        else if(join_gate)
+            gr_gate_q6_row<uint16_t,true><<<1+8192/WARPS,THREADS,0,st>>>(
+                ws.lq,packed_up,ws.xn,hc_dim,ws.gated,ws.xq,w_inject,inject);
         else if(pair_gate && packed_up && up_type==12 && hc_dim==8192 && hc_lr==256)
             gr_gate_two_rows<<<8192/(WARPS*2),THREADS,0,st>>>(ws.lq,packed_up,ws.xn,ws.gated);
         else if(packed_up)
@@ -784,11 +1080,11 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
         else gr_gate_kernel<uint16_t><<<(hc_dim + WARPS - 1) / WARPS, THREADS, 0, st>>>(
                 ws.lq, w_up, ws.xn, hc_dim, hc_lr, ws.gated);
     }
-    if (!use_native && !gate_and_mean)
+    if (!use_native && !gate_and_mean && !join_mean)
         gr_mean_kernel<<<(n_embd + THREADS - 1) / THREADS, THREADS, 0, st>>>(ws.gated, n_embd, hc, mixed);
     // Absent for the final mixer, and then nothing is written - computing an injection nobody reads would be
     // a claim, not a convenience.
-    if (w_inject != nullptr && !joined) {
+    if (w_inject != nullptr && !joined && !join_gate) {
         const int nthreads = 32 * hc;
         if (use_native)
             bf16_gemv_fp32_mmvf(ws.xn, w_inject, inject, hc_dim, hc, stream);

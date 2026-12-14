@@ -275,8 +275,12 @@ void bf16_gemv_qwen4_gate_pair(const float* x, const uint16_t* alpha, const uint
                               float* out_alpha, float* out_beta, int tokens, void* stream) {
     constexpr int width=2048, heads=32, rows=8;
     const auto st=static_cast<cudaStream_t>(stream);
-    bf16_f32_mmvf_multi_kernel<256,rows,true><<<dim3(heads,(tokens+rows-1)/rows),256,0,st>>>(
-        x,width,alpha,out_alpha,heads,width,tokens,beta,out_beta);
+    if(tokens==1)
+        bf16_f32_mmvf_multi_kernel<256,1,true><<<heads,256,0,st>>>(
+            x,width,alpha,out_alpha,heads,width,1,beta,out_beta);
+    else
+        bf16_f32_mmvf_multi_kernel<256,rows,true><<<dim3(heads,(tokens+rows-1)/rows),256,0,st>>>(
+            x,width,alpha,out_alpha,heads,width,tokens,beta,out_beta);
     const auto result=cudaGetLastError();
     if (result!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(result));
 }

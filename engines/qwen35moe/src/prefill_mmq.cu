@@ -2,8 +2,11 @@
 // from the pinned llama.cpp checkout the build already takes ggml from; src/prefill/ggml_cuda_host.cu supplies the
 // few host symbols of ggml-cuda.cu it references.
 #include "strata/prefill/moe_mmq.hpp"
+#include "strata/prefill/mmq_scatter.hpp"
 
 #include "common.cuh"
+#include "quantize.cuh"
+#include "mmq.cuh"
 #include "strata/runtime/mmq_backend.hpp"
 
 #include <cstdio>
@@ -174,6 +177,62 @@ size_t q8_bytes(int64_t rows, int64_t cols) {
 
 void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows, void* stream) {
     strata::runtime::MmqBackend::quantize(x, ids, xq, t, cols, ld, rows, stream);
+}
+
+// Preserve the original in-place SwiGLU division, even in this CUDA file
+// built with fast math. Only the Q8_1 packing uses ggml's fast reciprocal.
+template<bool Sum>
+static __global__ void swiglu_routed_kernel(const float4* src, block_q8_1_mmq* dst, int rows) {
+    const int i=blockIdx.x*256+threadIdx.x;
+    const auto g=src[i],u=src[i+128];
+    const float x=__fdiv_rn(g.x,1.f+__expf(-g.x))*u.x;
+    const float y=__fdiv_rn(g.y,1.f+__expf(-g.y))*u.y;
+    const float z=__fdiv_rn(g.z,1.f+__expf(-g.z))*u.z;
+    const float w=__fdiv_rn(g.w,1.f+__expf(-g.w))*u.w;
+    float a=fmaxf(fmaxf(fabsf(x),fabsf(y)),fmaxf(fabsf(z),fabsf(w)));
+    float s=0.f;
+    if constexpr(Sum) s=x+y+z+w;
+#pragma unroll
+    for(int mask=4;mask;mask>>=1) {
+        a=fmaxf(a,__shfl_xor_sync(0xffffffffu,a,mask));
+        if constexpr(Sum) s+=__shfl_xor_sync(0xffffffffu,s,mask);
+    }
+    const float inv=a>0.f?127.f/a:0.f;
+    const int lane=threadIdx.x%32;
+    auto& block=dst[(threadIdx.x/32)*rows+blockIdx.x];
+    reinterpret_cast<char4*>(block.qs)[lane]=make_char4(
+        (signed char)roundf(x*inv),(signed char)roundf(y*inv),
+        (signed char)roundf(z*inv),(signed char)roundf(w*inv));
+    if(lane%8==0) {
+        float d=a>0.f?1.f/inv:0.f;
+        if constexpr(Sum) block.ds4[lane/8]=make_half2(d,s);
+        else block.d4[lane/8]=d;
+    }
+}
+bool swiglu_routed(const float* gu,void* output,int down_type,int rows,void* stream) {
+    if(rows<=0 || !supported(down_type)) return false;
+    const auto layout=mmq_get_q8_1_ds_layout(static_cast<ggml_type>(down_type));
+    const float4* input=reinterpret_cast<const float4*>(gu);
+    auto* q=static_cast<block_q8_1_mmq*>(output);
+    if(layout==MMQ_Q8_1_DS_LAYOUT_D4)
+        swiglu_routed_kernel<false><<<rows,128,0,(cudaStream_t)stream>>>(input,q,rows);
+    else if(layout==MMQ_Q8_1_DS_LAYOUT_DS4)
+        swiglu_routed_kernel<true><<<rows,128,0,(cudaStream_t)stream>>>(input,q,rows);
+    else return false;
+    ck(cudaGetLastError(),"routed SwiGLU Q8_1");
+    return true;
+}
+
+size_t quantize_scatter(const float* x, const int32_t* inverse, void* xq, int type,
+                        int cols, int tokens, int slots, void* stream) {
+    const int64_t routes = int64_t(tokens) * slots;
+    if (!supported(type) || cols <= 0 || cols % 512 || tokens <= 0 || slots <= 0 || routes > INT32_MAX)
+        throw std::invalid_argument("invalid routed MMQ scatter shape or type");
+    quantize_scatter_mmq_q8_1_cuda(x, inverse, xq, static_cast<ggml_type>(type),
+        cols, cols, cols, tokens, routes, slots, static_cast<cudaStream_t>(stream));
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    return sizeof(block_q8_1_mmq);
 }
 
 using SharedMmq = std::shared_ptr<strata::runtime::MmqBackend>;

@@ -9,6 +9,7 @@
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/prefill/moe_mmq.hpp"
+#include "strata/prefill/mmq_scatter.hpp"
 #include "mmq.hpp"
 #include "ggml-quants.h"
 #include <cmath>
@@ -301,7 +302,64 @@ static void fused_quantization(CudaResources& resources) {
     cuda_ok(cudaMemcpyAsync(b.data(),fused,bytes,cudaMemcpyDeviceToHost,lane));
     resources.drain();
     check(a==b,"fused shared SwiGLU/Q8 differs from the two-stage path");
+    for(size_t i=1024;i<source.size();++i) source[i]=std::sin(float(i)*1.8367f)*4.121f;
+    using namespace strata::prefill;
+    check(!mmq::swiglu_routed(gu,fused,GGML_TYPE_Q2_K,rows,lane),"D2S6 must fall back");
+    for(int type:{GGML_TYPE_IQ3_S,GGML_TYPE_IQ4_XS,GGML_TYPE_Q4_K}) {
+        cuda_ok(cudaMemcpyAsync(gu,source.data(),source.size()*sizeof(float),cudaMemcpyHostToDevice,lane));
+        check(mmq::swiglu_routed(gu,fused,type,rows,lane),"routed SwiGLU kernel missing");
+        strata::kernels::qwen4_swiglu_split_inplace(gu,rows,lane);
+        mmq::quantize(gu,nullptr,reference,type,512,1024,rows,lane);
+        cuda_ok(cudaMemcpyAsync(a.data(),reference,bytes,cudaMemcpyDeviceToHost,lane));
+        cuda_ok(cudaMemcpyAsync(b.data(),fused,bytes,cudaMemcpyDeviceToHost,lane));
+        resources.drain();
+        check(a==b,"routed SwiGLU/Q8 differs from the in-place path");
+    }
+    std::cout<<"PASS: routed SwiGLU vs in-place reference, D4 and DS4\n";
     memory.clear();
+}
+
+static void scatter_quantization(CudaResources& resources) {
+    namespace mmq = strata::prefill::mmq;
+    constexpr int width=2048, tokens=17, slots=8, rows=tokens*slots, blocks=width/128;
+    std::vector<float> x(tokens*width);
+    std::vector<int32_t> inverse(rows), source(rows);
+    for(int i=width;i<tokens*width;++i) x[i]=float((i*43)%199-99)*.017f;
+    for(int i=0;i<rows;++i) {
+        inverse[i]=(i*29+7)%rows;
+        source[inverse[i]]=i/slots;
+    }
+    auto& memory=resources.workspace(CudaResources::Workspace::Prompt);
+    const auto stream=resources.compute();
+    const size_t bytes=mmq::q8_bytes(rows,width);
+    auto* input=static_cast<float*>(memory.allocate(x.size()*sizeof(float),"scatter input"));
+    auto* inv=static_cast<int32_t*>(memory.allocate(rows*sizeof(int32_t),"inverse routes"));
+    auto* ids=static_cast<int32_t*>(memory.allocate(rows*sizeof(int32_t),"source routes"));
+    auto* full=memory.allocate(bytes,"full activation");
+    auto* local=memory.allocate(bytes,"group activation");
+    cuda_ok(cudaMemcpyAsync(input,x.data(),x.size()*sizeof(float),cudaMemcpyHostToDevice,stream));
+    cuda_ok(cudaMemcpyAsync(inv,inverse.data(),rows*sizeof(int32_t),cudaMemcpyHostToDevice,stream));
+    cuda_ok(cudaMemcpyAsync(ids,source.data(),rows*sizeof(int32_t),cudaMemcpyHostToDevice,stream));
+    std::vector<uint8_t> slab(bytes), group(bytes);
+    for(int type:{GGML_TYPE_IQ3_S,GGML_TYPE_IQ4_XS,GGML_TYPE_Q4_K,GGML_TYPE_Q2_K}) {
+        const auto stride=mmq::quantize_scatter(input,inv,full,type,width,tokens,slots,stream);
+        check(stride*blocks*rows==bytes-mmq::q8_bytes(0,width),"incorrect activation stride");
+        cuda_ok(cudaMemcpyAsync(slab.data(),full,rows*blocks*stride,cudaMemcpyDeviceToHost,stream));
+        int first=0;
+        for(int count:{3,64,rows-67}) {
+            mmq::quantize(input,ids+first,local,type,width,width,count,stream);
+            cuda_ok(cudaMemcpyAsync(group.data(),local,count*blocks*stride,cudaMemcpyDeviceToHost,stream));
+            resources.drain();
+            for(int k=0;k<blocks;++k) {
+                const auto begin=slab.begin()+(k*rows+first)*stride;
+                check(std::equal(begin,begin+count*stride,group.begin()+k*count*stride),
+                      "quantize-scatter differs from per-group activation");
+            }
+            first+=count;
+        }
+    }
+    memory.clear();
+    std::cout<<"PASS: MMQ scatter vs three compact groups, D4/DS4/D2S6\n";
 }
 
 static void product(CudaResources& resources, int type) {
@@ -380,6 +438,7 @@ int main() {
                 CudaResources resources;
                 if(cycle==0) {
                     fused_quantization(resources);
+                    scatter_quantization(resources);
                     device_candidates(resources);
                     query_qwen4(resources);
                     head_qwen4(resources);

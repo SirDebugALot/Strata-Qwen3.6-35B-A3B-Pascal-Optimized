@@ -14,6 +14,14 @@ constexpr int IDX_DIM = 128, IDX_HEADS = 4, R = 4;
 constexpr int SCORE_WARPS = 8;
 constexpr int TOPK_T = 256;
 
+bool scalar_selection_enabled() {
+    static const bool enabled=[] {
+        const char* v=std::getenv("STRATA_QWEN4_QSA_SCALAR_SELECT");
+        return v && v[0]=='1' && !v[1];
+    }();
+    return enabled;
+}
+
 __device__ __forceinline__ uint32_t order_key(float s) {
     const float v = s + 0.0f;
     if (!(v == v)) return 0u;
@@ -383,7 +391,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
         }
         __syncthreads();
         if constexpr (TK_T == 256) {
-            // Prefill has many independent queries. Eight warps suffice.
+            // Eight warps suffice for shorter lists of blocks.
             // Warp zero scans the histogram high to low in 32 groups of
             // eight digits. Only the group containing the threshold writes.
             if (warp == 0) {
@@ -460,13 +468,15 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
 // qsa_block_scores takes it for every call without an active-block count and at most MQ queries: the captured decode
 // window, the uncaptured decode, and prefill's pooled16 call.
 constexpr int MQ = 8;
+template<int MaxQueries>
 __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(const float* __restrict__ pooled,
                                                                               const float* __restrict__ dead,
                                                                               const float* __restrict__ q_idx,
-                                                                              const int32_t* __restrict__ steps, int nq,
+                                                                              const int32_t* __restrict__ steps, int count,
                                                                               int64_t max_blocks, float* __restrict__ out) {
-    __shared__ __align__(16) float qs[MQ * IDX_HEADS * IDX_DIM];
-    __shared__ int64_t s_nkv[MQ], s_nbid[MQ];
+    const int nq=MaxQueries==1 ? 1 : count;
+    __shared__ __align__(16) float qs[MaxQueries * IDX_HEADS * IDX_DIM];
+    __shared__ int64_t s_nkv[MaxQueries], s_nbid[MaxQueries];
     for (int i = threadIdx.x; i < nq * IDX_HEADS * IDX_DIM; i += blockDim.x) qs[i] = q_idx[i];
     if (threadIdx.x < nq) {
         s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];
@@ -478,12 +488,19 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(co
     const int lane = threadIdx.x & 31;
     const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
-        const float4 kp = *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
-        const float4 kd = *reinterpret_cast<const float4*>(dead + lane * 4);
+        float4 kp{},kd{};
+        if constexpr (MaxQueries>1) {
+            kp = *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
+            kd = *reinterpret_cast<const float4*>(dead + lane * 4);
+        }
         for (int qi = 0; qi < nq; ++qi) {
             const int64_t n_bid = s_nbid[qi];
             if (b > n_bid) continue;
-            const float4 k4 = (b == n_bid) ? kd : kp;
+            float4 k4;
+            if constexpr (MaxQueries==1) {
+                const float* key = b == n_bid ? dead : pooled + b * IDX_DIM;
+                k4 = *reinterpret_cast<const float4*>(key + lane * 4);
+            } else k4 = (b == n_bid) ? kd : kp;
             const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
             float score = 0.0f;
 #pragma unroll
@@ -513,8 +530,15 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid (C-1)
     static const bool multi = [] { const char* v = std::getenv("STRATA_SCORES_MULTI"); return v == nullptr || std::atoi(v) != 0; }();
     if (multi && nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
-        block_scores_multi_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, (int) nq,
-                                                                                     max_blocks, scores);
+        // A single query stages 2 KiB instead of 16 KiB. 96 CTAs cover
+        // 768 blocks on the first pass, then stride over longer contexts.
+        // Derive the actual count from the device step even on graph replay.
+        if(nq==1 && scalar_selection_enabled())
+            block_scores_multi_kernel<1><<<96,SCORE_WARPS*32,0,(cudaStream_t)stream>>>(
+                pooled,dead,q_idx,steps,1,max_blocks,scores);
+        else
+            block_scores_multi_kernel<MQ><<<256,SCORE_WARPS*32,0,(cudaStream_t)stream>>>(
+                pooled,dead,q_idx,steps,(int)nq,max_blocks,scores);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores multi: %s\n", cudaGetErrorString(e)); std::exit(1); }
         return;
@@ -601,9 +625,12 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         const auto* v=std::getenv("STRATA_QWEN4_QSA_COMPACT_TOPK");
         return v && v[0]=='1' && !v[1];
     }();
-    if (compact && nq>=8 && max_blocks<=2048)
+    // Decode allocates max_cells / 4 + 2 score slots (4098 at 16K).
+    // The register capacity, not the prefill cutoff, bounds this variant.
+    const bool scalar=nq==1 && scalar_selection_enabled();
+    if ((scalar || (compact && nq>=8)) && max_blocks<=2048)
         block_topk_reg_kernel<256,8><<<(unsigned)nq,256,0,(cudaStream_t)stream>>>(scores, steps, max_blocks, cap, ids);
-    else if (compact && nq>=8 && max_blocks<=4097)
+    else if ((scalar && max_blocks<=256*17) || (compact && nq>=8 && max_blocks<=4097))
         block_topk_reg_kernel<256,17><<<(unsigned)nq,256,0,(cudaStream_t)stream>>>(scores, steps, max_blocks, cap, ids);
     else
         block_topk_reg_kernel<DECODE_THREADS,DECODE_KEYS><<<(unsigned)nq,DECODE_THREADS,0,(cudaStream_t)stream>>>(scores, steps, max_blocks, cap, ids);

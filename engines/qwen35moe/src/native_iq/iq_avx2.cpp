@@ -466,8 +466,8 @@ template <> struct Fmt32<322> : CompactFmt32<122> {};
 // Qwen4 NT=1 decode. Keep the eight sub-blocks independent until integer reduction.
 // All indices are compile-time offsets so MSVC can fold the shift counts and memory
 // operands without a temporary array or an inner loop. Float scaling is unchanged.
-template<int TY, int H>
-STRATA_COMPACT_INLINE __m256i qwen4_dot32(const uint8_t* b, const int8_t* y) {
+template<int TY, int H, bool VectorScales>
+STRATA_COMPACT_INLINE __m256i qwen4_dot32(const uint8_t* b, const int8_t* y, __m256i scales) {
     __m256i g, sgn, sc;
     if constexpr (TY == 23) {   // IQ4_XS
         // Duplicate the packed 16 bytes, take low/high nibbles in opposite lanes and
@@ -478,8 +478,12 @@ STRATA_COMPACT_INLINE __m256i qwen4_dot32(const uint8_t* b, const int8_t* y) {
         const auto code = _mm256_and_si256(_mm256_srlv_epi32(bits, shifts), _mm256_set1_epi8(15));
         sgn = _mm256_shuffle_epi8(values, code);
         g = _mm256_abs_epi8(sgn);
-        const int ls = ((u32(b + 4) >> (4 * H)) & 15) | (((u16(b + 2) >> (2 * H)) & 3) << 4);
-        sc = _mm256_set1_epi16((short) (ls - 32));
+        if constexpr (VectorScales) {
+            sc = _mm256_permutevar8x32_epi32(scales, _mm256_set1_epi32(H));
+        } else {
+            const int ls = ((u32(b + 4) >> (4 * H)) & 15) | (((u16(b + 2) >> (2 * H)) & 3) << 4);
+            sc = _mm256_set1_epi16((short) (ls - 32));
+        }
     } else if constexpr (TY == 21) {   // IQ3_S
         // The ninth bit of each index comes from a single byte expansion shared by
         // all eight entries. Widen to gather offsets without spilling to the stack.
@@ -496,7 +500,7 @@ STRATA_COMPACT_INLINE __m256i qwen4_dot32(const uint8_t* b, const int8_t* y) {
     return _mm256_madd_epi16(_mm256_maddubs_epi16(g, sy), sc);
 }
 
-template<int TY>
+template<int TY, bool VectorScales = false>
 static void qwen4_single_iq_rows(const uint8_t* w, size_t row_bytes, int blocks, const sq::Q8K* y,
                                  float* out, int r0, int r1) {
     const int pf = prefetch_distance();
@@ -507,10 +511,28 @@ static void qwen4_single_iq_rows(const uint8_t* w, size_t row_bytes, int blocks,
             const auto* b = row + size_t(i) * Fmt32<TY>::bytes;
             rows_ahead(b, pf);
             const auto* x = y[i].nat;
-            const auto s01 = _mm256_add_epi32(qwen4_dot32<TY, 0>(b, x), qwen4_dot32<TY, 1>(b, x));
-            const auto s23 = _mm256_add_epi32(qwen4_dot32<TY, 2>(b, x), qwen4_dot32<TY, 3>(b, x));
-            const auto s45 = _mm256_add_epi32(qwen4_dot32<TY, 4>(b, x), qwen4_dot32<TY, 5>(b, x));
-            const auto s67 = _mm256_add_epi32(qwen4_dot32<TY, 6>(b, x), qwen4_dot32<TY, 7>(b, x));
+            __m256i scales = _mm256_setzero_si256();
+            if constexpr (TY == 23 && VectorScales) {
+                // Unpack all eight signed 6-bit IQ4_XS scales together. Each dword then
+                // holds the same signed 16-bit value twice for the VPMADDWD broadcast.
+                const auto lo = _mm256_srlv_epi32(_mm256_set1_epi32((int) u32(b + 4)),
+                                                   _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28));
+                const auto hi = _mm256_srlv_epi32(_mm256_set1_epi32(u16(b + 2) << 4),
+                                                   _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14));
+                const auto raw = _mm256_or_si256(_mm256_and_si256(lo, _mm256_set1_epi32(15)),
+                                                  _mm256_and_si256(hi, _mm256_set1_epi32(48)));
+                const auto ls = _mm256_sub_epi32(raw, _mm256_set1_epi32(32));
+                scales = _mm256_shuffle_epi8(ls, _mm256_setr_epi32(
+                    0x01000100, 0x05040504, 0x09080908, 0x0d0c0d0c, 0x01000100, 0x05040504, 0x09080908, 0x0d0c0d0c));
+            }
+            const auto s01 = _mm256_add_epi32(qwen4_dot32<TY, 0, VectorScales>(b, x, scales),
+                                               qwen4_dot32<TY, 1, VectorScales>(b, x, scales));
+            const auto s23 = _mm256_add_epi32(qwen4_dot32<TY, 2, VectorScales>(b, x, scales),
+                                               qwen4_dot32<TY, 3, VectorScales>(b, x, scales));
+            const auto s45 = _mm256_add_epi32(qwen4_dot32<TY, 4, VectorScales>(b, x, scales),
+                                               qwen4_dot32<TY, 5, VectorScales>(b, x, scales));
+            const auto s67 = _mm256_add_epi32(qwen4_dot32<TY, 6, VectorScales>(b, x, scales),
+                                               qwen4_dot32<TY, 7, VectorScales>(b, x, scales));
             const auto total = _mm256_add_epi32(_mm256_add_epi32(s01, s23), _mm256_add_epi32(s45, s67));
             const float scale = h2f(u16(b)) * Fmt32<TY>::K * y[i].d;
             sum = _mm256_fmadd_ps(_mm256_set1_ps(scale), _mm256_cvtepi32_ps(total), sum);
@@ -777,7 +799,14 @@ void iq256_qwen4_rows(int type, const uint8_t* w, size_t row_bytes, int n, const
         switch (type) {
             case 18: return qwen4_single_iq_rows<18>(w, row_bytes, n / QK_K, y, out[0], r0, r1);
             case 21: return qwen4_single_iq_rows<21>(w, row_bytes, n / QK_K, y, out[0], r0, r1);
-            case 23: return qwen4_single_iq_rows<23>(w, row_bytes, n / QK_K, y, out[0], r0, r1);
+            case 23: {
+                static const bool vector_scales = [] {
+                    const char* v = std::getenv("STRATA_QWEN4_IQ4_VECTOR_SCALES");
+                    return v && std::strcmp(v, "1") == 0;
+                }();
+                if (vector_scales) return qwen4_single_iq_rows<23, true>(w, row_bytes, n / QK_K, y, out[0], r0, r1);
+                return qwen4_single_iq_rows<23>(w, row_bytes, n / QK_K, y, out[0], r0, r1);
+            }
         }
     }
     iq256_rows(type, w, row_bytes, n, act, nt, out, r0, r1);
