@@ -1,8 +1,19 @@
 # Strata Pascal Optimized — Qwen4 and Qwen3.6 35B-A3B
 
-On a **GTX 1050 Ti Mobile with 4 GB VRAM**, Unsloth Qwen4-35B-A3B **UD-IQ3_S** processed a **15,830-token news prompt at 266.63 tok/s** and generated the summary at **17.28 tok/s**. That is **23.8% faster prefill** and **4.7% faster decode** than [v0.2.4](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/blob/qwen4-v0.2.4/docs/qwen4-pascal-benchmark.md) on the same input. A separate long-context test processed **130,541 input tokens** on the same laptop.
+**Qwen4-35B-A3B on a GTX 1050 Ti Mobile with 4 GB VRAM** reached **266.63 tok/s prefill and 17.28 tok/s decode at 16K**. At **128K**, it read **130,541 tokens at 228.30 tok/s** and generated the summary at **12.47 tok/s**.
 
 **[Download v0.2.5 for Windows x64, Pascal SM 6.1](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/download/qwen4-v0.2.5/Strata-Qwen-Pascal-v0.2.5-windows-x64-sm61.zip)** · [SHA-256](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/download/qwen4-v0.2.5/Strata-Qwen-Pascal-v0.2.5-windows-x64-sm61.zip.sha256) · [Release notes](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.5) · [Setup instructions](BINARY-RELEASE.md)
+
+**Near-full contexts on 4 GB** · Unsloth UD-IQ3_S · English news summaries · 48 GB system RAM
+
+| Context | News input | Prefill (tok/s) | Decode (tok/s) |
+| ---: | ---: | ---: | ---: |
+| 16K | 15,830 | **266.63** | **17.28** |
+| 32K | 32,182 | **234.61** | **16.00** |
+| 64K | 64,947 | **231.22** | **15.88** |
+| 128K | 130,541 | **228.30** | **12.47** |
+
+At 16K, v0.2.5 improved prefill by **23.8%** and decode by **4.7%** over [v0.2.4](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/blob/qwen4-v0.2.4/docs/qwen4-pascal-benchmark.md). The [32K–128K tests](#long-context-on-4-gb-of-vram) used development builds leading to v0.2.5. **64K still delivered nearly 16 tok/s decode** with every KV layer on the GPU. At 128K, six of ten KV layers moved to system RAM.
 
 This fork runs **Qwen4 and Qwen3.6 35B-A3B** through one native `strata-engine.exe`. It selects the model family from the GGUF metadata. The Qwen4 engine chooses a prefill batch size that fits free VRAM and returns workspace to the GPU expert cache for generation. AVX2 CPU workers handle cache misses while the GPU runs resident experts.
 
