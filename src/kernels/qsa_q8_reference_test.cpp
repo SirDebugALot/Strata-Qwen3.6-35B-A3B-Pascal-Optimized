@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <type_traits>
 #include <vector>
 
 using namespace strata::kernels;
@@ -82,19 +83,29 @@ static bool check_sparse_tile() {
     return ok;
 }
 static bool check_topk_widths() {
-    constexpr int nq=32, cap=2051, blocks=4353;
+    constexpr int nq=32, cap=2051, blocks=33793;
     auto s=qsa_real_shapes();
     auto* scores=buffer<float>(blocks*nq);
     auto* steps=buffer<int>(nq*kStepCount);
     auto* ref=buffer<int>(nq*cap);
     auto* got=buffer<int>(nq*cap);
     bool ok=true;
-    for(int nb : {514,1024,2048,2049,3073,4097,4098,4352,4353}) {
+    for(int nb : {514,1024,2048,2049,3073,4097,4098,4352,4353,8193,8704,8705,
+                  16383,16384,16385,16896,16897,32768,32769,33792,33793}) {
         for(int i=0;i<nq;++i) {
             const int n=(nb-1)*4+i%4;
             qsa_step_fill(steps+i*kStepCount,n-1,s);
-            for(int j=0;j<nb;++j)
-                scores[i*nb+j]=i%3==0 ? 0.f : float((j*3137+i*71)%(i%3==1?11:8191));
+            for(int j=0;j<nb;++j) {
+                float x=i%3==0 ? 0.f : float((j*3137+i*71)%(i%3==1?11:8191));
+                if(nb>=16384 && i>=20) {
+                    // The first radix bucket can fit 3072 full blocks.
+                    // Exercise each side of that bound with tail scores
+                    // strictly below, tied at and above the threshold.
+                    x=(j<3071+(i-20)/4) ? 1.f : 0.f;
+                    if(j==nb-1) x=float(i%3);
+                }
+                scores[i*nb+j]=x;
+            }
         }
         qsa_block_topk_ref(scores,steps,nq,nb,cap,s,ref,nullptr);
         qsa_block_topk(scores,steps,nq,nb,cap,s,got,nullptr);
@@ -113,6 +124,81 @@ static bool check_topk_widths() {
         }
     }
     for(void* ptr:std::initializer_list<void*>{scores,steps,ref,got}) check(cudaFree(ptr));
+    return ok;
+}
+
+// The active batch path must match independent one-warp score launches
+// even when a query's sentinel has already become a later query's key.
+// Include padding in the comparison to catch writes beyond each frontier.
+static bool check_long_selection(bool bench) {
+    constexpr int dim=128, cap=2051, heads=4;
+    const auto s=qsa_real_shapes();
+    std::mt19937 gen(725823);
+    std::uniform_real_distribution<float> val(-1.f,1.f);
+    bool ok=true;
+    // Cover both register strips at whole-warp boundaries, a two-row
+    // remainder, and the first row of a new eight-query group.
+    for(int cells:{16388,16448,24579,32768,65535,131072}) {
+        const int nq=cells==16388 ? 7 : cells==16448 ? 2 : cells==24579 ? 9 : cells==65535 ? 31 : 33;
+        const int active=cells/4+1, pitch=active+3;
+        std::vector<float> keys((active-1)*dim), queries((1+nq*heads)*dim);
+        std::vector<int> steps(nq*kStepCount), ref_ids(nq*cap), got_ids(nq*cap);
+        std::vector<float> ref(nq*pitch), got(nq*pitch);
+        for(auto& x:keys) x=val(gen);
+        for(auto& x:queries) x=val(gen);
+        for(int i=0;i<nq;++i) qsa_step_fill(steps.data()+kStepCount*i,cells-nq+i,s);
+        auto upload=[](const auto& src) {
+            using T=typename std::decay_t<decltype(src)>::value_type;
+            T* p=nullptr;
+            check(cudaMalloc(&p,src.size()*sizeof(T)));
+            check(cudaMemcpy(p,src.data(),src.size()*sizeof(T),cudaMemcpyHostToDevice));
+            return p;
+        };
+        // Allocate only the completed keys. The very last score must
+        // come from the dead key, including at a four-cell boundary.
+        float* pooled=upload(keys);
+        float* dead=upload(queries);
+        const float* q=dead+dim;
+        int* step=upload(steps);
+        int* ids=upload(got_ids);
+        float* scores=upload(got);
+        check(cudaMemset(scores,0xff,ref.size()*sizeof(float)));
+        for(int i=0;i<nq;++i)
+            qsa_block_scores(pooled,dead,q+i*heads*dim,step+i*kStepCount,1,pitch,s,
+                             scores+i*pitch,nullptr,active);
+        qsa_block_topk_ref(scores,step,nq,pitch,cap,s,ids,nullptr);
+        check(cudaMemcpy(ref.data(),scores,ref.size()*sizeof(float),cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(ref_ids.data(),ids,ref_ids.size()*sizeof(int),cudaMemcpyDeviceToHost));
+        check(cudaMemset(scores,0xff,got.size()*sizeof(float)));
+        check(cudaMemset(ids,0xff,got_ids.size()*sizeof(int)));
+        const auto score=[&]{ qsa_block_scores(pooled,dead,q,step,nq,pitch,s,scores,nullptr,active); };
+        const auto select=[&]{ qsa_block_topk(scores,step,nq,pitch,cap,s,ids,nullptr); };
+        score(); select();
+        check(cudaMemcpy(got.data(),scores,got.size()*sizeof(float),cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(got_ids.data(),ids,got_ids.size()*sizeof(int),cudaMemcpyDeviceToHost));
+        if(std::memcmp(ref.data(),got.data(),ref.size()*sizeof(float)) || got_ids!=ref_ids) {
+            std::fprintf(stderr,"batched QSA score or ID mismatch at %d cells\n",cells);
+            ok=false;
+        }
+        if(bench && cells>=32768) {
+            const auto time_us=[](const auto& run) {
+                cudaEvent_t begin,end;
+                check(cudaEventCreate(&begin)); check(cudaEventCreate(&end));
+                check(cudaEventRecord(begin));
+                for(int i=0;i<12;++i) run();
+                check(cudaEventRecord(end)); check(cudaEventSynchronize(end));
+                float ms=0.f;
+                check(cudaEventElapsedTime(&ms,begin,end));
+                check(cudaEventDestroy(begin)); check(cudaEventDestroy(end));
+                return ms*1000.f/12.f;
+            };
+            const float score_us=time_us(score);
+            const float topk_us=time_us(select);
+            std::printf("QSA prefill cells=%d rows=%d score_us=%.3f topk_us=%.3f\n",cells,nq,score_us,topk_us);
+        }
+        for(void* p:std::initializer_list<void*>{pooled,dead,step,ids,scores}) check(cudaFree(p));
+    }
+    std::printf("QSA long prefill scores and selected IDs %s\n",ok?"bit-exact":"FAILED");
     return ok;
 }
 
@@ -182,6 +268,7 @@ static bool check_scalar_selection(bool bench) {
 int main() {
     if(!check_topk_widths()) return 1;
     const bool bench=std::getenv("STRATA_QWEN4_QSA_SELECT_BENCH")!=nullptr;
+    if(!check_long_selection(bench)) return 1;
     if(!check_scalar_selection(bench)) return 1;
     if(!check_sparse_tile()) return 1;
     if(bench) return 0;

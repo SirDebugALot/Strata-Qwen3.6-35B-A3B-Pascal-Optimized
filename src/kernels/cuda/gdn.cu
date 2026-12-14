@@ -6,6 +6,7 @@
 #include "qwen4_mmq_d4.cuh"
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 
 #include <cmath>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace strata::kernels {
 namespace {
@@ -548,7 +550,8 @@ __global__ void gdn_chunk32_kkt_kernel(float* __restrict__ A, float* __restrict_
 }
 
 template<bool PipelineOutput, bool StageKeys=false, int SolveUnroll=1,
-         bool StageValues=false, bool ShuffleQuery=false>
+         bool StageValues=false, bool ShuffleQuery=false, bool PairSolve=false,
+         bool PairRead=false>
 __global__ void gdn_chunk32_fwd_kernel(float* __restrict__ state, float* __restrict__ output,
                                        const float* __restrict__ qkv,
                                        const float* __restrict__ beta,
@@ -577,6 +580,12 @@ __global__ void gdn_chunk32_fwd_kernel(float* __restrict__ state, float* __restr
         const size_t base = (size_t)chunk * GDN_CHUNK32;
         const float sigma = gcum[(base + GDN_CHUNK32 - 1) * h_v + h];
         const float* Ap = A + ((size_t)chunk * h_v + h) * GDN_CHUNK32 * GDN_CHUNK32;
+        const float* lane_query = qkv + base*C + qh*128 + w*GDN_CHUNK32_COLS + c;
+        float2 queued{};
+        if constexpr (PairRead) {
+            static_assert(PairSolve && StageKeys && ShuffleQuery);
+            queued = make_float2(__ldg(lane_query), __ldg(lane_query + C));
+        }
         if constexpr(StageKeys) {
             for(int t=0;t<32;++t)
                 keys[t*128+threadIdx.x]=qkv[(base+t)*C+(h_k+qh)*128+threadIdx.x];
@@ -614,25 +623,79 @@ __global__ void gdn_chunk32_fwd_kernel(float* __restrict__ state, float* __restr
             }
             output[((base+t)*h_v+h)*128+col]=o+o1;
         };
-        for (int t = 0; t < GDN_CHUNK32; ++t) {
+        // A pair shares the same W. Issue next pair's coalesced Q reads before
+        // computing this pair's independent dot products and triangular solve.
+        // Keep the two even/odd FMA chains per dot unchanged.
+        constexpr int rows = PairRead ? 2 : 1;
+        for (int t = rows - 1; t < GDN_CHUNK32; t += rows) {
             const float* row = qkv + (base + t) * C;
-            const float* kt = StageKeys ? keys+t*128+w*32 :
+            const int first = t - (rows - 1);
+            const float* kt = StageKeys ? keys+first*128+w*32 :
                 row + (size_t)h_k * 128 + (size_t)qh * 128 + w * GDN_CHUNK32_COLS;
             const float* qt = row + (size_t)qh * 128 + w * GDN_CHUNK32_COLS;
-            // A warp needs the same 32 query values in the same FMA order.
-            const float qlane = ShuffleQuery ? qt[c] : 0.0f;
-            float up0 = 0.0f, up1 = 0.0f, qp0 = 0.0f, qp1 = 0.0f;
+            float qlane[rows]{};
+            if constexpr (PairRead) {
+                qlane[0] = queued.x;
+                qlane[1] = queued.y;
+                if (t + 2 < GDN_CHUNK32)
+                    queued = make_float2(__ldg(lane_query + (t+1)*C), __ldg(lane_query + (t+2)*C));
+            } else if constexpr (ShuffleQuery) {
+                qlane[0] = qt[c];
+            }
+            float up0[rows]{}, up1[rows]{}, qp0[rows]{}, qp1[rows]{};
 #pragma unroll
             for (int r = 0; r < GDN_CHUNK32_COLS; r += 2) {
-                up0 = fmaf(kt[r], W[r], up0);
-                up1 = fmaf(kt[r + 1], W[r + 1], up1);
-                const float q0 = ShuffleQuery ? __shfl_sync(0xffffffffu, qlane, r) : qt[r];
-                const float q1 = ShuffleQuery ? __shfl_sync(0xffffffffu, qlane, r+1) : qt[r+1];
-                qp0 = fmaf(q0, W[r], qp0);
-                qp1 = fmaf(q1, W[r + 1], qp1);
+#pragma unroll
+                for (int j = 0; j < rows; ++j) {
+                    up0[j] = fmaf(kt[j*128+r], W[r], up0[j]);
+                    up1[j] = fmaf(kt[j*128+r+1], W[r+1], up1[j]);
+                    const float q0 = ShuffleQuery ? __shfl_sync(0xffffffffu, qlane[j], r) : qt[r];
+                    const float q1 = ShuffleQuery ? __shfl_sync(0xffffffffu, qlane[j], r+1) : qt[r+1];
+                    qp0[j] = fmaf(q0, W[r], qp0[j]);
+                    qp1[j] = fmaf(q1, W[r+1], qp1[j]);
+                }
             }
-            red[t & 1][0][w][c] = up0 + up1;
-            red[t & 1][1][w][c] = qp0 + qp1;
+#pragma unroll
+            for (int j = 0; j < rows; ++j) {
+                red[PairRead ? j : (t & 1)][0][w][c] = up0[j] + up1[j];
+                red[PairRead ? j : (t & 1)][1][w][c] = qp0[j] + qp1[j];
+            }
+            if constexpr (PairSolve) {
+                static_assert(PipelineOutput && StageValues);
+                // Publish two rows at once. Warps 0 and 1 can solve every
+                // term except the last even-indexed FMA of the odd row in
+                // parallel. Warps 2 and 3 finish the preceding pair, whose
+                // deltas were made visible by this pair's first barrier.
+                if constexpr (!PairRead) {
+                    if (!(t & 1)) continue;
+                }
+                __syncthreads();
+                const int pair = t - 1;
+                const int lane_row = w & 1;
+                const int i = pair + lane_row;
+                float d = 0.f, d1 = 0.f;
+                if (w < 2) {
+                    const float u = red[lane_row][0][0][c] + red[lane_row][0][1][c] +
+                                    red[lane_row][0][2][c] + red[lane_row][0][3][c];
+                    d = staged_beta[i] * (dlt[i][c] - ex[i][0] * u);
+#pragma unroll SolveUnroll
+                    for (int s = 0; s < pair; s += 2) {
+                        d = fmaf(-As[i][s], dlt[s][c], d);
+                        d1 = fmaf(-As[i][s + 1], dlt[s + 1][c], d1);
+                    }
+                    if (w == 0) dlt[i][c] = d + d1;
+                } else {
+                    if (pair) finish_row(i - 2, previous_qw, dlt[i - 2][c]);
+                    previous_qw = red[lane_row][1][0][c] + red[lane_row][1][1][c] +
+                                  red[lane_row][1][2][c] + red[lane_row][1][3][c];
+                }
+                __syncthreads();
+                // Preserve the original parity chains and their final add.
+                // No reader touches this odd delta before the next barrier.
+                if (w == 1)
+                    dlt[t][c] = fmaf(-As[t][pair], dlt[pair][c], d) + d1;
+                continue;
+            }
             __syncthreads();
             if (w == 0) {
                 const float u = red[t & 1][0][0][c] + red[t & 1][0][1][c] +
@@ -658,7 +721,12 @@ __global__ void gdn_chunk32_fwd_kernel(float* __restrict__ state, float* __restr
             }
         }
         __syncthreads();
-        if constexpr(PipelineOutput) {
+        if constexpr(PairSolve) {
+            if(w>=2) {
+                const int i = GDN_CHUNK32 - 2 + (w & 1);
+                finish_row(i,previous_qw,dlt[i][c]);
+            }
+        } else if constexpr(PipelineOutput) {
             if(w==1) finish_row(GDN_CHUNK32-1,previous_qw,dlt[GDN_CHUNK32-1][c]);
         }
 #pragma unroll
@@ -717,11 +785,33 @@ __global__ void gdn_out_norm_kernel(const float* __restrict__ o, const float* __
         py[i] = po[i] * inv * ssm_norm[i] * sigmoid_f(pz[i]);
 }
 
-// Mirrors the Q6_K block_q8_1_mmq D4 layout. Keep the norm and sigmoid
-// here, under the same arithmetic flags as the unfused GDN path.
-using GdnD4=qwen4::D4;
+// The Q5_K minimum term needs the (unquantized) sum in each group
+// of 32. Reproduce quantize_mmq_q8_1: four consecutive values per
+// lane, then the 8-lane XOR tree. Keep the existing RMS reduction.
+struct GdnDS4 { __half2 ds[4]; signed char qs[128]; };
+static_assert(sizeof(GdnDS4)==144 && offsetof(GdnDS4,qs)==16);
+__device__ __forceinline__ void pack_ds4(GdnDS4& out,int group,float v) {
+    constexpr unsigned all=0xffffffffu;
+    const int lane=threadIdx.x%32;
+    float peak=fabsf(v);
+    const float b=__shfl_down_sync(all,v,1);
+    const float c=__shfl_down_sync(all,v,2);
+    const float d=__shfl_down_sync(all,v,3);
+    // Only lanes 0,4,...,28 contribute to the sum stored by lane 0.
+    float sum=((v+b)+c)+d;
+#pragma unroll
+    for(int off=16;off;off>>=1) {
+        peak=fmaxf(peak,__shfl_xor_sync(all,peak,off));
+        if(off>=4) sum+=__shfl_xor_sync(all,sum,off);
+    }
+    const float scale=peak>0 ? __fdividef(127.f,peak) : 0.f;
+    out.qs[group*32+lane]=static_cast<signed char>(roundf(v*scale));
+    if(lane==0) out.ds[group]=__floats2half2_rn(peak>0 ? __fdividef(1.f,scale) : 0.f,sum);
+}
+
+template<class Block>
 __global__ void gdn_out_norm_q8_kernel(const float* __restrict__ o,const float* __restrict__ z,
-                                        const float* __restrict__ norm,GdnD4* __restrict__ packed,
+                                        const float* __restrict__ norm,Block* __restrict__ packed,
                                         int tokens,float eps) {
     const int lane=threadIdx.x%32;
     const int row=blockIdx.x*4+threadIdx.x/32;
@@ -739,12 +829,13 @@ __global__ void gdn_out_norm_q8_kernel(const float* __restrict__ o,const float* 
     float inv=0;
     if(lane==0) inv=float(1.0/sqrt(sq/128.0+double(eps)));
     inv=__shfl_sync(0xffffffff,inv,0);
-    GdnD4& dest=packed[head*tokens+token];
+    Block& dest=packed[head*tokens+token];
 #pragma unroll
     for(int j=0;j<4;++j) {
         const int k=j*32+lane;
         const float v=values[j]*inv*norm[k]*sigmoid_f(z[base+j*32]);
-        qwen4::pack(dest,j,v);
+        if constexpr (std::is_same_v<Block,GdnDS4>) pack_ds4(dest,j,v);
+        else qwen4::pack(dest,j,v);
     }
 }
 
@@ -771,10 +862,14 @@ __global__ void gdn_out_norm_sequence_kernel(const float* __restrict__ o, const 
 }  // namespace
 
 void gdn_out_norm_q8(const float* o,const float* z,const float* norm,void* q8,
-                     int tokens,float eps,void* stream) {
+                     int tokens,float eps,void* stream,bool ds4) {
     if(tokens<=0) return;
-    gdn_out_norm_q8_kernel<<<tokens*8,128,0,static_cast<cudaStream_t>(stream)>>>(
-        o,z,norm,static_cast<GdnD4*>(q8),tokens,eps);
+    if(ds4)
+        gdn_out_norm_q8_kernel<<<tokens*8,128,0,static_cast<cudaStream_t>(stream)>>>(
+            o,z,norm,static_cast<GdnDS4*>(q8),tokens,eps);
+    else
+        gdn_out_norm_q8_kernel<<<tokens*8,128,0,static_cast<cudaStream_t>(stream)>>>(
+            o,z,norm,static_cast<qwen4::D4*>(q8),tokens,eps);
     const auto e=cudaGetLastError();
     if(e!=cudaSuccess) throw std::runtime_error(std::string("GDN norm Q8: ")+cudaGetErrorString(e));
 }
@@ -1016,7 +1111,21 @@ void gdn_step_sequence_chunk32(float* state, const float* qkv, const float* gate
         // "v" isolates the value and beta preload without the query shuffle.
         return v && std::strcmp(v,"1")==0 ? 1 : v && std::strcmp(v,"v")==0 ? 2 : 0;
     }();
-    if(pipeline && stage_keys && unroll && stage_qv==1)
+    static const bool pair_solve=[] {
+        const char* v=std::getenv("STRATA_QWEN4_GDN_PAIR_SOLVE");
+        return v && std::strcmp(v,"1")==0;
+    }();
+    static const bool pair_read=[] {
+        const char* v=std::getenv("STRATA_QWEN4_GDN_PAIR_READ");
+        return v && std::strcmp(v,"1")==0;
+    }();
+    if(pipeline && stage_keys && unroll && stage_qv==1 && pair_solve && pair_read)
+        gdn_chunk32_fwd_kernel<true,true,4,true,true,true,true><<<dim3(4,(unsigned)h_v),128,0,cs>>>(
+            state,output,qkv,beta,gcum,A,P,chunks,h_k,h_v,channels);
+    else if(pipeline && stage_keys && unroll && stage_qv==1 && pair_solve)
+        gdn_chunk32_fwd_kernel<true,true,4,true,true,true><<<dim3(4,(unsigned)h_v),128,0,cs>>>(
+            state,output,qkv,beta,gcum,A,P,chunks,h_k,h_v,channels);
+    else if(pipeline && stage_keys && unroll && stage_qv==1)
         gdn_chunk32_fwd_kernel<true,true,4,true,true><<<dim3(4,(unsigned)h_v),128,0,cs>>>(
             state,output,qkv,beta,gcum,A,P,chunks,h_k,h_v,channels);
     else if(pipeline && stage_keys && unroll && stage_qv==2)

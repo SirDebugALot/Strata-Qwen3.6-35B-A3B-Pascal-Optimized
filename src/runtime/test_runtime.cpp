@@ -91,6 +91,13 @@ std::unique_ptr<ModelExecutor> make_gemma(const Options&, RuntimeContext& runtim
 }
 }
 static void test_qwen4_cache_plan() {
+    const auto partial=Qwen4PromptLoan::fit(397,384,192,108);
+    const auto combined=Qwen4PromptLoan::fit(397,448,224,126);
+    check(partial.parts==384 && partial.bytes()==384 && combined.parts==0 &&
+          combined.gate==224 && combined.packed==126 && combined.bytes()==350 &&
+          Qwen4PromptLoan::fit(64,448,224,126).bytes()==0 &&
+          Qwen4PromptLoan::fit(384,256,128,72).bytes()==384,
+          "partial LM head loans must respect whole-buffer boundaries");
     check(qwen4_reserve_mib(Qwen4Display::Active,false,64)==96 &&
           qwen4_reserve_mib(Qwen4Display::Unknown,false,64)==96 &&
           qwen4_reserve_mib(Qwen4Display::Inactive,false,64)==16, "display-aware VRAM reserve");
@@ -113,7 +120,8 @@ static void test_qwen4_cache_plan() {
     const auto estimate=[](int rows){return size_t(100+rows);};
     check(plan.prompt_room(64*memory_mib,16*memory_mib)==0 &&
           plan.prompt_room(467*memory_mib,16*memory_mib)==371*memory_mib &&
-          plan.prompt_room(467*memory_mib,128*memory_mib,8*memory_mib)==331*memory_mib &&
+          plan.prompt_room(467*memory_mib,128*memory_mib,8*memory_mib)==283*memory_mib &&
+          plan.prompt_room(1381*memory_mib,880*memory_mib)==453*memory_mib &&
           plan.prompt_room(100*memory_mib,16*memory_mib,8*memory_mib)==0,
           "Qwen4 prompt planning reserves CUDA headroom and outstanding HC scratch");
     check(plan.fit_rows(2048,8,2148,estimate)==2048 &&
@@ -123,6 +131,43 @@ static void test_qwen4_cache_plan() {
           plan.fit_rows(39,8,150,estimate)==39,"Qwen4 prompt workspace fits available VRAM");
     constexpr size_t M=memory_mib;
     check(plan.ceiling(-1)==0, "no GPU-eligible layers");
+    const auto linear=[](int rows) { return size_t(rows); };
+    check(plan.fit_passes(15830,15830,7168,8000,linear)==7936 &&
+          plan.fit_passes(15830,15830,7168,7935,linear)==7168 &&
+          plan.fit_passes(14000,14000,7168,8000,linear)==7168 &&
+          plan.fit_passes(32256,16384,7168,8064,linear)==8064 &&
+          plan.fit_passes(15830,7168,7168,9000,linear)==7168 &&
+          plan.fit_passes(15830,15830,7168,8000,[](int n){return size_t(n==7936?9999:1);})==8064,
+          "Qwen4 sub-K tile search saves whole passes within the VRAM budget");
+    // Estimate a large window with a discontinuity at the 384 MiB loan.
+    const auto large=[](int n) {
+        return (180*memory_mib)+size_t(n)*192*1024-(n<=4096?size_t(n)*96*1024:0);
+    };
+    check(plan.fit_rows(16384,8,600*M,large)==4096 &&
+          plan.fit_rows(16384,8,1800*M,large)==8192 &&
+          plan.fit_rows(16384,8,2600*M,large)==12288 &&
+          plan.fit_rows(16384,8,4000*M,large)==16384 &&
+          plan.fit_rows(6500,8,4000*M,large)==6500,"Qwen4 wider tiles use only surplus VRAM");
+    // The next prompt can grow again after another process frees VRAM.
+    const auto compact=[](int n){return (200*memory_mib)+size_t(n)*96*1024;};
+    check(plan.fit_rows(4096,8,392*M,compact)==2048 &&
+          plan.fit_rows(4096,8,488*M,compact)==3072 &&
+          plan.fit_rows(4096,8,584*M,compact)==4096 &&
+          plan.fit_rows(1024,8,4096*M,compact)==1024,
+          "automatic prompt tile size and explicit upper bound");
+    // Synthetic UD-IQ3_S 128K budgets. Hold non-KV allocations constant to
+    // exercise headless and display GPUs without relying on a product name.
+    for(size_t gib: {4,6,8,12,24}) {
+        size_t room=plan.prompt_room((gib*1024-2880)*M,16*M);
+        check(plan.gpu_kv_layers(room,10,132*M,4*M,554*M,562*M)==(gib==4?4:10),
+              "Qwen4 INT8 KV spill follows free memory");
+    }
+    check(plan.gpu_kv_layers(1874*M,10,132*M,4*M,554*M,562*M)==10 &&
+          plan.gpu_kv_layers(1873*M,10,132*M,4*M,554*M,562*M)==9 &&
+          plan.gpu_kv_layers(400*M,10,132*M,4*M,554*M,562*M)==0 &&
+          plan.gpu_kv_layers(128*M,4,33*M,30*M,0,0)==2 &&
+          plan.gpu_kv_layers(4096*M,4,33*M,30*M,0,0)==4,
+          "KV pool staging, growth peak and previously spilled layers");
     // Synthetic mixed strides with the same total as UD-IQ2_XXS. Simulate
     // 2880 MiB already allocated for the model, KV and other consumers.
     for (int l=0;l<40;++l) plan.add_layer(l,(l%2 ? 896 : 880)*1024);

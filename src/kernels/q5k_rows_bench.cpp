@@ -48,18 +48,26 @@ struct Bench {
         cudaStreamDestroy(stream);
     }
 
-    void measure(const Qwen4TensorView& v, Times& times, bool q6 = false) {
-        const int k = int(v.input_elements), n = int(v.output_rows);
+    void measure(const Qwen4TensorView& v, Times& times, bool q6 = false, const Qwen4TensorView* up = nullptr) {
+        const int k = int(v.input_elements), n = int(v.output_rows) * (up ? 2 : 1);
         if (v.type != (q6 ? 14 : 13) || v.row_bytes != size_t(k / 256) * (q6 ? 210 : 176) ||
-            (k != 2048 && k != 4096) || n <= 0 || n > vocab || k * n > 2048 * vocab)
+            (k != 2048 && k != 4096 && !(q6 && k == 512)) || n <= 0 || n > vocab || k * n > 2048 * vocab ||
+            (up && (!q6 || n != 1024 || up->output_rows != 512 || up->input_elements != v.input_elements ||
+                    up->type != v.type || up->row_bytes != v.row_bytes)))
             throw std::runtime_error(v.logical_name + ": unexpected projection shape or type");
         const int repeats = n == vocab ? 3 : 24, warmup = n == vocab ? 1 : 4;
-        check(cudaMemcpy(weights.data, v.data, n * v.row_bytes, cudaMemcpyHostToDevice));
+        const auto bytes = v.output_rows * v.row_bytes;
+        check(cudaMemcpy(weights.data, v.data, bytes, cudaMemcpyHostToDevice));
+        if (up) check(cudaMemcpy(weights.data + bytes, up->data, bytes, cudaMemcpyHostToDevice));
         std::normal_distribution<float> normal(0.f, 0.7f);
         std::vector<float> input(k), ref(n), actual(n);
         auto run = [&](int rows) {
             if (q6) {
                 if (rows) native_q6_k_mmvq_rows(weights.data, q8.data, y.data, k, n, rows, stream);
+                else if (up) {
+                    native_q6_k_mmvq(weights.data, q8.data, y.data, k, n/2, 1, stream);
+                    native_q6_k_mmvq(weights.data + bytes, q8.data, y.data + n/2, k, n/2, 1, stream);
+                }
                 else native_q6_k_mmvq(weights.data, q8.data, y.data, k, n, 1, stream);
             } else if (rows) native_q5_k_mmvq_rows(weights.data, q8.data, y.data, k, n, rows, stream);
             else native_q5_k_mmvq(weights.data, q8.data, y.data, k, n, 1, stream);
@@ -106,7 +114,7 @@ int main(int argc, char** argv) {
         const auto layout = qwen4_validate_layout(model, 41, 40, 1);
         if (layout.recurrent_layers != 30) throw std::runtime_error("expected 30 GDN layers");
         Bench bench;
-        Times results[8];
+        Times results[10];
         for (int layer = 0; layer < 40; ++layer) {
             if (!layout.recurrent_layer_map[layer]) continue;
             const auto v = qwen4_layer_views(model, layer, true);
@@ -115,7 +123,8 @@ int main(int argc, char** argv) {
             bench.measure(v.gate, results[1]);
             bench.measure(qwen4_matrix_rows(model, name, name, 0, 2048, 4096), results[2]);
         }
-        const char* names[] = {"qkv", "gate", "ssm_out", "attn_q", "attn_k", "attn_v", "attn_output", "output"};
+        const char* names[] = {"qkv", "gate", "ssm_out", "attn_q", "attn_k", "attn_v", "attn_output", "output",
+                               "shared_gate_up", "shared_down"};
         for (int layer = 0; layer < 40; ++layer) {
             if (layout.recurrent_layer_map[layer]) continue;
             const auto prefix = "blk." + std::to_string(layer) + ".";
@@ -127,7 +136,17 @@ int main(int argc, char** argv) {
         }
         bench.measure(qwen4_matrix_rows(model, "output.weight", "output.weight", 0, vocab, 2048),
                       results[7], true);
-        for (int i = 0; i < 8; ++i) {
+        for (int layer = 0; layer < 40; ++layer) {
+            const auto p = "blk." + std::to_string(layer) + ".ffn_";
+            const auto g = p + "gate_shexp.weight", u = p + "up_shexp.weight", d = p + "down_shexp.weight";
+            const auto gate = qwen4_matrix_rows(model, g, g, 0, 512, 2048);
+            const auto up = qwen4_matrix_rows(model, u, u, 0, 512, 2048);
+            const auto down = qwen4_matrix_rows(model, d, d, 0, 2048, 512);
+            if (gate.type == 14 && up.type == 14) bench.measure(gate, results[8], true, &up);
+            if (down.type == 14) bench.measure(down, results[9], true);
+        }
+        for (int i = 0; i < 10; ++i) {
+            if (results[i][0].empty()) throw std::runtime_error(std::string(names[i]) + ": no matching tensors");
             float us[3];
             for (int j = 0; j < 3; ++j) {
                 auto& samples = results[i][j];

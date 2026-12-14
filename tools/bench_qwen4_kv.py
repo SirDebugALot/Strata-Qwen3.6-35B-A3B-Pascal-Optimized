@@ -74,7 +74,8 @@ def main():
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--llama", type=Path, help="Path to llama-server for paired measurements")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--strata-only", action="store_true", help="Skip all llama.cpp measurements")
+    mode.add_argument("--strata-only", action="store_true",
+                      help="Run Strata without llama.cpp, using the preset by default")
     mode.add_argument("--compare-preset", action="store_true",
                       help="Pair the unmodified Strata launcher settings with llama.cpp")
     parser.add_argument("--llama-cache-mib", type=int, default=1024,
@@ -82,7 +83,12 @@ def main():
     parser.add_argument("--output", required=True, type=Path, help="Use a fresh directory for each matrix")
     parser.add_argument("--profiles", nargs="+", choices=["q8", "preset"],
                         help="preset keeps the launcher settings. q8 requests matched 1024 MiB caches.")
-    parser.add_argument("--contexts", nargs="+", type=int, default=[4096, 8192, 16384])
+    parser.add_argument("--contexts", nargs="+", type=int, default=[4096, 8192, 16384],
+                        help="Context sizes in tokens. For long runs use 32768 65536 131072.")
+    parser.add_argument("--tasks", nargs="+", choices=["news", "code"], default=["news", "code"])
+    prime = parser.add_mutually_exclusive_group()
+    prime.add_argument("--no-prime", action="store_true", help="Skip the warmup request")
+    prime.add_argument("--prime-only", action="store_true", help="Run only the warmup request")
     opts = parser.parse_args()
     if opts.profiles is None:
         opts.profiles = ["preset"] if opts.compare_preset or opts.strata_only else ["q8", "preset"]
@@ -115,16 +121,22 @@ def main():
             return ["strata"]
         return ["strata", "llama"]
 
-    for profile in opts.profiles:
-        for engine in engines(profile):
-            run(*common, warm, 4096, "news", profile, engine, True, opts.llama_cache_mib)
+    # Match the long-context study's warmup while preserving the published
+    # 4K warmup for the original matrix. The warmup prompt stays short.
+    warm_ctx = opts.contexts[0] if opts.strata_only and opts.contexts[0] > 16384 else 4096
+    if not opts.no_prime:
+        for profile in opts.profiles:
+            for engine in engines(profile):
+                run(*common, warm, warm_ctx, "news", profile, engine, True, opts.llama_cache_mib)
+    if opts.prime_only:
+        return
     fields = ("profile engine kv context task input_tokens generated requested_tokens "
               "prefill_tps decode_tps prompt_ms decode_ms first_token_s finish prompt_sha256").split()
     with (out / "results.csv").open("w", newline="", encoding="utf8") as f:
         writer = csv.DictWriter(f, fields, extrasaction="ignore", lineterminator="\n")
         writer.writeheader()
         for ci, ctx in enumerate(opts.contexts):
-            for ti, task in enumerate(("news", "code")):
+            for ti, task in enumerate(opts.tasks):
                 hashes = set()
                 for pi, profile in enumerate(opts.profiles):
                     order = engines(profile)

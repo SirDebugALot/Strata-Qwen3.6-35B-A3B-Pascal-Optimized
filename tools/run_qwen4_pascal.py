@@ -66,10 +66,17 @@ def main():
     parser.add_argument("--vram-reserve-mib", type=int, metavar="MIB",
                         help="Total VRAM to leave free in MiB. By default the engine reserves "
                              "16 MiB if the GPU display is inactive and 96 MiB if active or unknown.")
+    parser.add_argument("--prompt-batch", type=int, metavar="ROWS",
+                        help="Upper bound for a prompt tile. The engine fits each request to free VRAM.")
+    parser.add_argument("--max-context", type=int, metavar="TOKENS", help="Context limit including generated tokens.")
     parser.add_argument("--port", type=int)
     parser.add_argument("--no-open", action="store_true")
     parser.add_argument("--write-config", type=Path, help="save a ready-to-use server JSON and exit")
     opts = parser.parse_args()
+    if opts.prompt_batch is not None and not 1 <= opts.prompt_batch <= 16384:
+        parser.error("--prompt-batch must be between 1 and 16384.")
+    if opts.max_context is not None and not 1 <= opts.max_context <= 131072:
+        parser.error("--max-context must be between 1 and 131072.")
     if opts.cache_mb is not None and not -1 <= opts.cache_mb <= 2**31 - 1:
         parser.error("--cache-mb must be -1, 0 or a positive MiB limit up to 2147483647.")
     if opts.vram_reserve_mib is not None and not 0 <= opts.vram_reserve_mib <= 2**31 - 1:
@@ -85,6 +92,9 @@ def main():
     cfg = json.loads(PRESET.read_text(encoding="utf-8"))
     cfg["model_name"] = model_name
     if model_name.upper() == "QWEN4-35B-A3B-UD-IQ3_S":
+        # The native planner reduces this ceiling to the unread prompt and
+        # the device budget after KV growth. Verification has its own window.
+        cfg["args"][cfg["args"].index("--prompt-batch") + 1] = "16384"
         # This quant uses Q5_K GDN, Q6_K QSA/head/HC, and mixed IQ experts.
         # Leave the base preset and other quantizations unchanged.
         cfg["env"].update({
@@ -98,6 +108,12 @@ def main():
             "STRATA_QWEN4_Q5K_HEADER": "1",
             "STRATA_QWEN4_Q6K_PACKET": "2",
             "STRATA_QWEN4_KV_GROW": "4096",
+            "STRATA_QWEN4_COMPACT_PREFILL": "1",
+            "STRATA_QWEN4_HOST_KV": "1",
+            "STRATA_QWEN4_PROMPT_HEAD_LOAN": "1",
+            "STRATA_QWEN4_QSA_STRIP_SCORE": "2",
+            "STRATA_QWEN4_QSA_LONG_TOPK": "1",
+            "STRATA_QWEN4_QSA_RADIX_TOPK": "1",
             "STRATA_QWEN4_QSA_WARP_MERGE": "1",
             "STRATA_QWEN4_VECTOR_QUANT_DECODE": "1",
             "STRATA_QWEN4_KICK_HIT_FENCE": "1",
@@ -105,7 +121,7 @@ def main():
             "STRATA_QWEN4_GDN_WARP_STATE": "1",
             "STRATA_QWEN4_HC_Q6_VEC": "3",
             "STRATA_QWEN4_DIRECT_PACKED_HC_DOWN": "1",
-            "STRATA_QWEN4_HC_Q8_VEC": "5",
+            "STRATA_QWEN4_HC_Q8_VEC": "6",
             "STRATA_QWEN4_QSA_SCALAR_SELECT": "1",
             "STRATA_QWEN4_OVERLAP_ADMISSION": "1",
             "STRATA_QWEN4_CACHE_ADAPT_DECAY": "0.9165",
@@ -133,7 +149,27 @@ def main():
             "STRATA_QWEN4_GATE_FIRST": "1",
             "STRATA_QWEN4_OVERLAP_DOWN_PACK": "1",
             "STRATA_QWEN4_QSA_DECODE_KEYS": "1",
+            "STRATA_QWEN4_GDN_PAIR_READ": "1",
+            "STRATA_QWEN4_QSA_PROB4": "1",
+            "STRATA_QWEN4_QSA_VSCALE": "1",
+            "STRATA_QWEN4_GDN_PAIR_SOLVE": "1",
+            "STRATA_QWEN4_QSA_REDUCE4": "1",
+            "STRATA_QWEN4_QSA_VALUE_PAIR": "1",
+            "STRATA_QWEN4_IQ3XXS_SIGNS": "1",
+            "STRATA_QWEN4_FIT_PASSES": "1",
+            "STRATA_QWEN4_PHASE_ARENA": "1",
+            "STRATA_QWEN4_LAYER_UPLOAD_FENCE": "1",
+            "STRATA_QWEN4_KV_RECYCLE": "1",
+            "STRATA_QWEN4_SHORT_RESUME": "1",
+            "STRATA_QWEN4_Q6K_SHAPE_ROWS": "auto",
+            "STRATA_QWEN4_QSA_MERGE_Q8": "1",
+            "STRATA_QWEN4_SHARED_SWIGLU_Q8": "1",
+            "STRATA_QWEN4_GDN_NORM_Q8": "1",
         })
+    if opts.prompt_batch is not None:
+        cfg["args"][cfg["args"].index("--prompt-batch") + 1] = str(opts.prompt_batch)
+    if opts.max_context is not None:
+        cfg["args"][cfg["args"].index("--max-context") + 1] = str(opts.max_context)
     if opts.cache_mb is not None:
         cfg["args"][cfg["args"].index("--cache-mb") + 1] = str(opts.cache_mb)
     if opts.vram_reserve_mib is not None:

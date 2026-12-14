@@ -453,6 +453,9 @@ struct QsaPrefillBuffers {
 };
 constexpr int kQsaPrefillTileDefault = 128;
 constexpr int kQsaPrefillTileMax = 256;
+// A full prompt window owns host staging for each QSA layer. The device
+// projection and attention tiles may be much smaller.
+constexpr int kQsaPrefillWindowMax = 16384;
 constexpr int kQsaPrefillAttentionBatch = 8;
 uint64_t qsa_prefill_buffers_bytes(const ModelGeometry& g, int capacity);
 uint64_t qsa_prefill_buffers_init(const ModelGeometry& g, int capacity, void* base, QsaPrefillBuffers& b,
@@ -564,7 +567,15 @@ struct BlockBuffers {
     bool packed_hc_down = false;              ///< Use the resident Qwen4 Q8_0 down projection in scalar decode.
 };
 
-uint64_t block_buffers_bytes(const ModelGeometry& g);
+/// For ordered prompt kernels, the caller can supply GR scratch shared
+/// across non-overlapping batches. Each live row still owns its residual.
+// The compact prompt runs GR/FFN and the LM head in stream order.
+struct PromptRowScratch {
+    float* mixed;
+    float* block_out;
+    uint8_t* head_q8k;
+};
+uint64_t block_buffers_bytes(const ModelGeometry& g, bool external_gr = false, bool external_row = false);
 
 /// Plan v0.3 P3: the hyper-connection read as two fused kernels with the previous half's write folded in
 /// (`strata/kernels/fused_gr.hpp`).  Requires the native MMVF contract (FP32 activations).  The residual `R`
@@ -587,7 +598,7 @@ void layer_set_fast_select(bool enabled);
 /// Plan v0.3 P6: whether the current decode configuration is the one the speculative verify window reproduces
 /// bit for bit (native projections, fused GR and GDN, split-K attention, block selection, native indexer).
 bool layer_verify_compatible(std::string& why);
-uint64_t block_buffers_init(const ModelGeometry& g, void* base, BlockBuffers& b);
+uint64_t block_buffers_init(const ModelGeometry& g, void* base, BlockBuffers& b, void* external_gr = nullptr, const PromptRowScratch* row = nullptr);
 
 // ================================ THE TWO ENDS OF A TOKEN ================================
 

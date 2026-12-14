@@ -109,11 +109,11 @@ int main(int argc,char** argv) {
                 if(std::memcmp(actual.data(),single.data(),sizeof(float)*single.size())!=0)
                     throw std::runtime_error("single-token AVX2 output differs at layer "+
                                              std::to_string(layer)+" type "+std::to_string(type));
-                if(bench && type==21) {
+                if(bench && (type==18 || type==21)) {
                     const auto start=std::chrono::steady_clock::now();
                     for(int i=0;i<128;++i)
                         cpu::iq256_qwen4_rows(type,weights,row_bytes,int(width),&input,1,&candidate,0,64);
-                    timings[int(width)].push_back(std::chrono::duration<double,std::micro>(
+                    timings[int(10000*type+width)].push_back(std::chrono::duration<double,std::micro>(
                         std::chrono::steady_clock::now()-start).count()/128.);
                 }
                 for(size_t i=0;i<actual.size();++i) {
@@ -135,7 +135,9 @@ int main(int argc,char** argv) {
         }
         for(auto& [width,times]:timings) {
             std::sort(times.begin(),times.end());
-            std::cout<<(width<0?(width==-1?"Q4_K reference":"Q4_K rows"):"IQ3_S width="+std::to_string(width))<<" median_64_rows_us="<<times[times.size()/2]<<'\n';
+            const auto label=width<0?std::string(width==-1?"Q4_K reference":"Q4_K rows"):
+                std::string(width/10000==18?"IQ3_XXS width=":"IQ3_S width=")+std::to_string(width%10000);
+            std::cout<<label<<" median_64_rows_us="<<times[times.size()/2]<<'\n';
         }
         bool passed=!max_error.empty();
         for(const auto& [type,error]:max_error) {

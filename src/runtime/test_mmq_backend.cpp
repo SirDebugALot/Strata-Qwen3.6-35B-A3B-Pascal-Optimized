@@ -221,6 +221,9 @@ static void fused_qwen4(CudaResources& resources,int rows) {
         check(x==ybuf,label);
     };
     equal(ref,fused,bytes,"GDN D4 packing differs");
+    MmqBackend::quantize(tmp,nullptr,ref,GGML_TYPE_Q5_K,4096,4096,rows,stream);
+    gdn_out_norm_q8(y,z,norm,fused,rows,1e-6f,stream,true);
+    equal(ref,fused,bytes,"GDN DS4 packing differs");
     // One valid split, or two identical splits plus an empty tail.
     // The expected vector is exactly the source in both cases.
     QsaShapes s=qsa_real_shapes();
@@ -269,7 +272,7 @@ static void fused_qwen4(CudaResources& resources,int rows) {
     check(qwen4_shared_scale_tile(rows,z,w,y,stream),"shared scale unsupported");
     equal(tmp,y,rows*2048*4,"fused scale differs");
     memory.clear();
-    std::cout<<"PASS: fused GDN/QSA D4 and shared expert, rows="<<rows<<'\n';
+    std::cout<<"PASS: fused GDN D4/DS4, QSA D4 and shared expert, rows="<<rows<<'\n';
 }
 
 static void fused_quantization(CudaResources& resources) {

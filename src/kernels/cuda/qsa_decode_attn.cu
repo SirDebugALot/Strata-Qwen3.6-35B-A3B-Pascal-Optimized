@@ -82,14 +82,31 @@ __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long lo
     } else load8_q4(p, value, row, d0, out);
 }
 
-template <int KV_MODE, int G, bool striped=false, int VBatch=4, bool Thin=false, int Cells=64, bool Page4=false, int KeyBatch=1>
-__global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __restrict__ q, QsaAttnPools p,
+// Reduce four scores at once, retaining the scalar XOR order 16,8,4,2,1.
+// Opposite half-warps trade two scores and keep two. The next exchange
+// leaves each group of eight lanes responsible for one of the four keys.
+// Only lanes 0,8,16,24 will store. This takes six shuffles instead of 20.
+__device__ __forceinline__ float qsa_reduce4(const float (&s)[4], int lane) {
+    const bool hi=lane&16, odd=lane&8;
+    const float lo_key=(hi?s[2]:s[0])+__shfl_xor_sync(0xffffffffu,hi?s[0]:s[2],16);
+    const float hi_key=(hi?s[3]:s[1])+__shfl_xor_sync(0xffffffffu,hi?s[1]:s[3],16);
+    float v=(odd?hi_key:lo_key)+__shfl_xor_sync(0xffffffffu,odd?lo_key:hi_key,8);
+#pragma unroll
+    for(int d=4;d;d>>=1) v+=__shfl_xor_sync(0xffffffffu,v,d);
+    return v;
+}
+
+template <int KV_MODE, int G, bool striped=false, int VBatch=4, bool Thin=false, int Cells=64, bool Page4=false, int KeyBatch=1, bool Reduce4=false, bool ValuePair=false,
+          bool Prob4=false, bool StageVScale=false>
+__global__ void __launch_bounds__(ValuePair ? 128 : 256) attn_chunk_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                              const int32_t* __restrict__ ids,
                                                              const int32_t* __restrict__ step, int n_kv_heads,
                                                              int page_size, float scale, float* __restrict__ part_acc,
                                                              float* __restrict__ part_m, float* __restrict__ part_l,
                                                              int n_chunks, int cap = 0, long long scratch_stride = 0,
                                                              long long ids_stride = 0) {
+    constexpr int THREADS=ValuePair ? 128 : 256;
+    constexpr int WARPS=THREADS/32;
     // batched form: query blockIdx.z, with its own q row, selection, step and scratch
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
     ids += (size_t) blockIdx.z * (size_t) (ids_stride > 0 ? ids_stride : cap);
@@ -98,7 +115,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
     __shared__ __align__(16) float sq[G][HD];     // 12 KB: this KV head's query heads
-    __shared__ float sp[G][Cells];                // scores, then probabilities
+    __shared__ __align__(16) float sp[G][Cells];  // scores, then probabilities
     using Row = std::conditional_t<Thin,int,long long>;
     __shared__ Row srow[Cells];             // pool row of each cell (page, kv head, slot)
     const int n_ids = __ldg(step + kStepWidth);
@@ -166,13 +183,23 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
             for (int h=0;h<G;++h) {
                 const float4 qa=*reinterpret_cast<const float4*>(&sq[h][lane*4]);
                 const float4 qb=*reinterpret_cast<const float4*>(&sq[h][(lane+32)*4]);
+                float scores[KeyBatch];
 #pragma unroll
                 for (int j=0;j<KeyBatch;++j) {
                     const auto& k=keys[j];
                     float s=k[0]*qa.x+k[1]*qa.y+k[2]*qa.z+k[3]*qa.w+
                             k[4]*qb.x+k[5]*qb.y+k[6]*qb.z+k[7]*qb.w;
-                    s=warp_sum(s);
-                    if(lane==0) sp[h][base+j*WARPS]=valid[j]?s*scale:-FLT_MAX;
+                    if constexpr(Reduce4) scores[j]=s;
+                    else {
+                        s=warp_sum(s);
+                        if(lane==0) sp[h][base+j*WARPS]=valid[j]?s*scale:-FLT_MAX;
+                    }
+                }
+                if constexpr(Reduce4) {
+                    static_assert(KeyBatch==4);
+                    const float s=qsa_reduce4(scores,lane);
+                    const int c=base+(lane>>3)*WARPS;
+                    if((lane&7)==0) sp[h][c]=srow[c]>=0?s*scale:-FLT_MAX;
                 }
             }
         }
@@ -196,6 +223,20 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
         }
     }
     __syncthreads();
+    // In the paired V path one warp owns exactly one 64-column scale group.
+    // Load each scale once, before softmax, and reuse the softmax barrier.
+    // The two halves of the row map also cover masked and tail cells.
+    __shared__ __align__(16) float vscale[StageVScale ? WARPS : 1][StageVScale ? Cells : 1];
+    if constexpr(StageVScale) {
+        static_assert(ValuePair && KV_Q8_GROUP==64 && Cells==64 && WARPS==4);
+#pragma unroll
+        for(int j=0;j<2;++j) {
+            const int c=lane+j*32;
+            const long long row=srow[c];
+            vscale[warp][c]=row>=0 ? __half2float(__ushort_as_half(
+                p.v_scale[row*(HD/KV_Q8_GROUP)+warp])) : 0.f;
+        }
+    }
     // per-head chunk max and exp-sum: warp w handles heads w and w+8.
     for (int h = warp; h < G; h += WARPS) {
         const float a = sp[h][lane], b = sp[h][lane + 32];
@@ -220,7 +261,58 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
         if (lane == 0) { part_m[slot * G + h] = m; part_l[slot * G + h] = l; }
     }
     __syncthreads();
-    // values: thread t owns dimension t for all 12 heads.
+    if constexpr(ValuePair) {
+        // The adjacent bytes share a scale and a probability. Each column
+        // still accumulates in exactly the original key order.
+        static_assert(KV_MODE==1 && G==8 && Cells==64 && KV_Q8_GROUP%2==0);
+        float2 pair[G]={};
+        for(int c=0;c<n_here;c+=VBatch) {
+            float2 v[VBatch]={};
+#pragma unroll
+            for(int j=0;j<VBatch;++j) {
+                const long long row=srow[c+j];
+                if(row>=0) {
+                    const auto xy=reinterpret_cast<const char2*>(p.v_q+row*HD)[t];
+                    const float sc=StageVScale ? vscale[warp][c+j] :
+                        __half2float(__ushort_as_half(p.v_scale[row*(HD/KV_Q8_GROUP)+2*t/KV_Q8_GROUP]));
+                    v[j]=make_float2(float(xy.x)*sc,float(xy.y)*sc);
+                }
+            }
+            if constexpr(Prob4) {
+                // All lanes in the warp use the same four probabilities.
+                // The softmax explicitly zeroes tail cells. Keep each FP32
+                // accumulator's four FMAs in ascending cell order.
+                static_assert(VBatch==4 && Cells%4==0);
+#pragma unroll
+                for(int h=0;h<G;++h) {
+                    const float4 prob=*reinterpret_cast<const float4*>(&sp[h][c]);
+                    pair[h].x=fmaf(prob.x,v[0].x,pair[h].x);
+                    pair[h].y=fmaf(prob.x,v[0].y,pair[h].y);
+                    pair[h].x=fmaf(prob.y,v[1].x,pair[h].x);
+                    pair[h].y=fmaf(prob.y,v[1].y,pair[h].y);
+                    pair[h].x=fmaf(prob.z,v[2].x,pair[h].x);
+                    pair[h].y=fmaf(prob.z,v[2].y,pair[h].y);
+                    pair[h].x=fmaf(prob.w,v[3].x,pair[h].x);
+                    pair[h].y=fmaf(prob.w,v[3].y,pair[h].y);
+                }
+            } else {
+#pragma unroll
+                for(int j=0;j<VBatch;++j) {
+#pragma unroll
+                    for(int h=0;h<G;++h) {
+                        const float prob=sp[h][c+j];
+                        pair[h].x=fmaf(prob,v[j].x,pair[h].x);
+                        pair[h].y=fmaf(prob,v[j].y,pair[h].y);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for(int h=0;h<G;++h)
+            reinterpret_cast<float2*>(part_acc+((size_t)slot*G+h)*HD)[t]=pair[h];
+        return;
+    }
+    // values: thread t owns dimension t for all query heads.
     float acc[G];
 #pragma unroll
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
@@ -589,6 +681,33 @@ static void striped_batch(dim3 grid,cudaStream_t st,const float* q,QsaAttnPools 
             return mode && mode[0]=='4' && !mode[1];
         }();
         if (four_keys && page==4 && heads==2 && !wide && !thin) {
+            static const bool reduce4=qsa_opt("STRATA_QWEN4_QSA_REDUCE4");
+            static const bool pair=qsa_opt("STRATA_QWEN4_QSA_VALUE_PAIR");
+            // The smaller CTA amortizes scale loads across columns on
+            // batched prompts. A single query needs the extra warps.
+            if(pair && grid.z>1) {
+                if(reduce4) {
+                    static const bool prob4=qsa_opt("STRATA_QWEN4_QSA_PROB4");
+                    static const bool stage_v=qsa_opt("STRATA_QWEN4_QSA_VSCALE");
+                    auto paired=[&]<bool Prob4,bool StageVScale>() {
+                        attn_chunk_kernel<1,G,true,4,false,64,false,4,true,true,Prob4,StageVScale><<<grid,128,0,st>>>(
+                            q,pools,ids,steps,heads,page,scale,acc,m,l,chunks,cap,stride,pitch);
+                    };
+                    if(stage_v) {
+                        if(prob4) paired.template operator()<true,true>();
+                        else paired.template operator()<false,true>();
+                    } else if(prob4) paired.template operator()<true,false>();
+                    else paired.template operator()<false,false>();
+                } else
+                    attn_chunk_kernel<1,G,true,4,false,64,false,4,false,true><<<grid,128,0,st>>>(
+                        q,pools,ids,steps,heads,page,scale,acc,m,l,chunks,cap,stride,pitch);
+                return;
+            }
+            if(reduce4) {
+                attn_chunk_kernel<1,G,true,4,false,64,false,4,true><<<grid,THREADS,0,st>>>(
+                    q,pools,ids,steps,heads,page,scale,acc,m,l,chunks,cap,stride,pitch);
+                return;
+            }
             attn_chunk_kernel<1,G,true,4,false,64,false,4><<<grid,THREADS,0,st>>>(
                 q,pools,ids,steps,heads,page,scale,acc,m,l,chunks,cap,stride,pitch);
             return;

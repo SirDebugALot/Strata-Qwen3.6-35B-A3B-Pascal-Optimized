@@ -13,6 +13,7 @@
 #include "strata/runtime/qwen4_tensor_views.hpp"
 #include "strata/runtime/qwen4_expert_transfer.hpp"
 #include "strata/runtime/qwen4_cache_plan.hpp"
+#include "qwen4_host_kv.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -140,7 +141,13 @@ void convert_q8k(const void* src,int blocks,sq::Q8K* dst,bool natural_only=false
         std::copy_n(in[b].bsums,16,dst[b].bsums);
     }
 }
-void ck(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); }
+struct CudaAllocationFailure : std::runtime_error {
+    CudaAllocationFailure() : std::runtime_error(cudaGetErrorString(cudaErrorMemoryAllocation)) {}
+};
+void ck(cudaError_t e) {
+    if(e==cudaErrorMemoryAllocation) throw CudaAllocationFailure();
+    if(e!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+}
 struct PromptLayerProfile {
     static constexpr int kLayers=40;
     static constexpr int kStages=4;
@@ -228,6 +235,9 @@ class Qwen4Model final : public ModelExecutor {
     std::array<strata::core::QsaState,10> qsa_{};
     std::array<void*,10> qsa_pools_{};
     int kv_increment_=0, kv_capacity_=0;
+    Qwen4HostKv host_kv_;
+    bool allow_host_kv_=false,kv_recycle_=false;
+    void* kv_stage_pool_=nullptr;
     strata::core::GdnBuffers gdn_{};
     strata::core::QsaBuffers qb_{};
     strata::core::MoEBuffers moe_{};
@@ -252,7 +262,12 @@ class Qwen4Model final : public ModelExecutor {
     cudaEvent_t cache_branch_ready_{};
     static constexpr int kCacheStageSlots=4;
     cudaStream_t cache_upload_stream_{};
-    cudaEvent_t cache_upload_done_{};
+    // All cache writes use one ordered stream. The most recently recorded
+    // layer event is also the global fence for MMQ, eviction and rotation.
+    bool layer_upload_fence_=false;
+    std::array<cudaEvent_t,40> cache_upload_events_{};
+    cudaEvent_t cache_upload_done_{}; // non-owning tail of cache_upload_events_
+    std::array<uint8_t,40> cache_upload_readers_{};
     cudaEvent_t transient_upload_ready_{};
     std::array<void*,kCacheStageSlots> cache_staging_slots_{};
     std::array<cudaEvent_t,kCacheStageSlots> cache_staging_free_{};
@@ -310,7 +325,7 @@ class Qwen4Model final : public ModelExecutor {
     std::vector<std::unique_ptr<strata::core::Qwen4LayerWeights>> resident_layers_;
     uint16_t *hc_up_scratch_=nullptr,*hc_down_scratch_=nullptr;
     static constexpr size_t hc_up_bytes=2*strata::core::Qwen4LayerWeights::kHcMatrixElements*sizeof(uint16_t);
-    bool decode_loan_=false, hc_loaned_=false, compact_lookup_logits_=false;
+    bool decode_loan_=false, hc_loaned_=false, hc_down_loaned_=false, compact_lookup_logits_=false;
     bool host_rollback_=false;
     float* host_gdn_backup_=nullptr;
     bool direct_hc_up_decode_=false,direct_hc_down_decode_=false;
@@ -377,7 +392,7 @@ class Qwen4Model final : public ModelExecutor {
     bool pair_iq_rows_=false;
     bool vector_quant_decode_=false,iq_natural_only_=false;
     bool slab_prompt_rows_=false, lazy_host_parts_=false, prompt_arena_=false;
-    bool reuse_qsa_tile_=false;
+    bool reuse_qsa_tile_=false, compact_prefill_=false, phase_arena_=false, fit_passes_=false;
     int qsa_workspace_rows(int capacity) const {
         return reuse_qsa_tile_?std::min(capacity,qsa_prefill_tile_):capacity;
     }
@@ -411,6 +426,7 @@ class Qwen4Model final : public ModelExecutor {
     bool mtp_spec_=false;
     bool prompt_lookup_=false;
     int scalar_tail_=0;
+    bool short_resume_enabled_=false, short_resume_=false;
     bool keep_first_=false, submit_early_=false, greedy_head_=false, cost_ema_=false;
     std::array<unsigned,40> cost_samples_{};
     bool early_commit() const { return keep_first_ && lean_lookup(); }
@@ -475,7 +491,7 @@ class Qwen4Model final : public ModelExecutor {
     static constexpr int kWinMax=8;
     // GDN/QSA prompt projections have a separate 16-column MMVQ tile. The
     // speculative verification window and its fixed-size row arrays stay 8.
-    static constexpr int kPrefillMax=2048;
+    static constexpr int kPrefillMax=strata::core::kQsaPrefillWindowMax;
     static constexpr int kExpertGroupMax=32;
     static constexpr int kMaxWindowExperts=256;
     struct WindowExpertScratch {
@@ -642,19 +658,20 @@ class Qwen4Model final : public ModelExecutor {
     static bool gdn_norm_mmq(void* context,const strata::core::WeightRef& weight,
                              const float* y,const float* z,const float* norm,float* output,
                              int tokens,float eps,void* stream) {
-        constexpr int q6_k=14;
-        if(tokens<32 || weight.native_type!=q6_k) return false;
+        constexpr int q5_k=13,q6_k=14;
+        const int type=weight.native_type;
+        if(tokens<32 || !weight.native_data || (type!=q6_k && type!=q5_k)) return false;
         int device=0;
         ck(cudaGetDevice(&device));
-        if(!MmqBackend::fits_device(q6_k,2048,device)) return false;
+        if(!MmqBackend::fits_device(type,2048,device)) return false;
         auto& self=*static_cast<Qwen4Model*>(context);
         if(!self.gdn_out_mmq_logged_) {
-            std::fprintf(stderr,"Qwen4 GDN prefill: norm directly to Q6_K MMQ (%d tokens)\n",tokens);
+            std::fprintf(stderr,"Qwen4 GDN prefill: norm directly to MMQ (type=%d, %d tokens)\n",type,tokens);
             self.gdn_out_mmq_logged_=true;
         }
-        strata::kernels::gdn_out_norm_q8(y,z,norm,self.gdn_mmq_q8_,tokens,eps,stream);
+        strata::kernels::gdn_out_norm_q8(y,z,norm,self.gdn_mmq_q8_,tokens,eps,stream,type==q5_k);
         if(self.prefill_profile_detail_) strata::core::stage_mark_begin(self.timing_layer_,38,stream);
-        self.gdn_mmq_->run({weight.native_data,q6_k,2048,4096,0,1,self.gdn_mmq_q8_,
+        self.gdn_mmq_->run({weight.native_data,type,2048,4096,0,1,self.gdn_mmq_q8_,
                             nullptr,nullptr,tokens,tokens,tokens,output,2048},stream);
         if(self.prefill_profile_detail_) strata::core::stage_mark_end(self.timing_layer_,38,stream);
         return true;
@@ -1096,16 +1113,83 @@ class Qwen4Model final : public ModelExecutor {
         hist_snap_=static_cast<float*>(alloc_window(9*8192*4));
         for(int i=0;i<10;++i) qsa_idx_snap_[i]=alloc_window(index_backup_bytes(qsa_[i]));
     }
+    // Persistent row outputs keep separate storage. Same-stream scratch
+    // lives only until the next operation in a row, group or layer.
+    struct PromptLayout {
+        size_t block_stride, moe_stride, gr_stride, gdn_bytes, gate_bytes;
+        bool shared_moe, reuse_gdn, phase_rows, share_down;
+    };
+    PromptLayout prompt_layout(int capacity) const {
+        const bool compact=compact_prefill_ && !verify_only_workspace_ && capacity>=32;
+        const bool shared_moe=compact && batch_gpu_mmq_ && direct_routes_;
+        const bool has_mixer=(batch_gdn_ || batch_qsa_) && !(verify_only_workspace_ && lookup_pipeline_);
+        const auto gdn=has_mixer?strata::core::gdn_prefill_buffers_bytes(g_,std::min(capacity,gdn_prefill_tile_)):0;
+        const auto gate=batch_gpu_mmq_ && !verify_only_workspace_?size_t(capacity)*8*1024*sizeof(float):0;
+        const size_t gr=compact?strata::kernels::gr_workspace_bytes({g_.n_embd,g_.hc,g_.hc_lr}):0;
+        // With direct mixer output and no fused residual, post_rows()
+        // consumes block_out in groups of at most kGrReadMultiMaxTokens.
+        const bool phase=phase_arena_ && shared_moe && !win_trace_ && !probe_mode_ &&
+            !strata::core::layer_fused_gr() && g_.n_embd==2048 && g_.n_expert==256;
+        const bool share_down=phase && (scatter_mmq_gu_ || reuse_mmq_gu_quant_) &&
+            strata::core::layer_shared_early() &&
+            strata::prefill::mmq::q8_bytes(int64_t(capacity)*8,512)<=size_t(capacity)*2048*4;
+        return {row_arena_bytes(strata::core::block_buffers_bytes(g_,compact,phase)),
+                row_arena_bytes(strata::core::moe_buffers_bytes(g_,8)),gr,gdn,gate,
+                shared_moe,compact && gdn && gate,phase,share_down};
+    }
+    // QSA reads expanded 512 x 2048 FP32 index weights in the first 4
+    // MiB. The rest of the partial-expert arena is idle until routed MMQ
+    // overwrites it, after the KV append is committed on the same stream.
+    static constexpr size_t index_weight_bytes=512*2048*sizeof(float);
+    size_t kv_scratch_extra(int capacity,size_t pool) const {
+        if(!pool || verify_only_workspace_ || capacity<32 || !batch_gpu_mmq_) return 0;
+        const size_t parts=size_t(capacity)*8*2048*sizeof(float);
+        return std::max(parts,index_weight_bytes+pool)-parts;
+    }
+    // output.weight has a read-only GGUF backing store. During full prompt
+    // tiles its device copy is idle until lm_head, long after routed experts
+    // finish. No residuals, final logits or graph-captured pointers live here.
+    struct PromptHead {
+        const void* src=nullptr;
+        uint8_t* dst=nullptr;
+        size_t bytes=0, borrowed=0;
+        bool dirty=false;
+    } prompt_head_;
+    Qwen4PromptLoan head_loan(int capacity,size_t parts,const PromptLayout& layout) const {
+        if(!prompt_head_.dst || probe_mode_ || capacity<2048 || !layout.reuse_gdn) return {};
+        const size_t gate=std::max(layout.gdn_bytes,layout.gate_bytes);
+        if(parts+gate<=prompt_head_.bytes) return {parts,gate,0};
+        if(!layout.phase_rows) return {};
+        return Qwen4PromptLoan::fit(prompt_head_.bytes,parts,gate,
+            strata::prefill::mmq::q8_bytes(int64_t(capacity)*8,2048));
+    }
+    void restore_prompt_head() {
+        if(!prompt_head_.dirty) return;
+        ck(cudaMemcpyAsync(prompt_head_.dst,prompt_head_.src,prompt_head_.borrowed,cudaMemcpyHostToDevice,stream_));
+        prompt_head_.dirty=false;
+    }
+    // ggml MMQ loads a complete destination-ID tile before masking writes.
+    // Stream-K fixups can also visit an empty tile of a short expert in
+    // a group. Each expert receives at most one route per token.
+    static size_t mmq_id_bytes(size_t tokens) {
+        return (tokens*8 + tokens + 128)*sizeof(int32_t);
+    }
     size_t window_cuda_bytes(int capacity) const {
+        return window_cuda_bytes(capacity,host_kv_.scratch_bytes());
+    }
+    size_t window_cuda_bytes(int capacity,size_t pool_bytes) const {
         if(capacity<=0) return 0;
         const size_t rows=static_cast<size_t>(capacity);
-        size_t bytes=rows*8*2048*4;
+        const size_t parts=rows*8*2048*4+kv_scratch_extra(capacity,pool_bytes);
+        size_t bytes=parts;
         if(cache_requested_>0 && win_>0) bytes+=static_cast<size_t>(window_cache_rows())*8*2048*4;
-        bytes+=rows*(row_arena_bytes(strata::core::block_buffers_bytes(g_))+
-                     row_arena_bytes(strata::core::moe_buffers_bytes(g_,8))+2048*4);
+        const auto layout=prompt_layout(capacity);
+        bytes+=rows*(layout.block_stride+2048*4)+(layout.shared_moe?1:rows)*layout.moe_stride;
+        bytes+=layout.gr_stride*strata::kernels::kGrReadMultiMaxTokens;
+        if(layout.phase_rows) bytes+=size_t(strata::kernels::kGrReadMultiMaxTokens)*2048*4;
+        bytes+=layout.reuse_gdn?std::max(layout.gdn_bytes,layout.gate_bytes):layout.gdn_bytes+layout.gate_bytes;
         bytes+=static_cast<size_t>(window_logit_rows())*vocabulary()*4;
         if((batch_gdn_ || batch_qsa_) && !(verify_only_workspace_ && lookup_pipeline_)) {
-            bytes+=strata::core::gdn_prefill_buffers_bytes(g_,std::min(capacity,gdn_prefill_tile_));
             bytes+=strata::core::qsa_prefill_buffers_bytes(g_,qsa_workspace_rows(capacity));
         }
         if(batch_gdn_ && (qkv_gemm_rows_>0 || ssm_out_gemm_rows_>0))
@@ -1116,7 +1200,7 @@ class Qwen4Model final : public ModelExecutor {
         if(gr_dense_enabled(capacity))
             bytes+=strata::kernels::gr_dense_floats(gr_dense_rows(capacity))*sizeof(float)+kGrBlasWorkspace+
                 gr_expanded_up_bytes();
-        if(qsa_out_mmq_enabled(capacity))
+        if(qsa_out_mmq_enabled(capacity) && !(layout.phase_rows && layout.reuse_gdn))
             bytes+=size_t(std::min(capacity,qsa_prefill_tile_))*g_.n_head*g_.head_dim*sizeof(float);
         if(batch_gpu_mmq_ && !verify_only_workspace_) {
             const size_t groups=static_cast<size_t>((256+mmq_group_experts_-1)/mmq_group_experts_);
@@ -1134,17 +1218,18 @@ class Qwen4Model final : public ModelExecutor {
             bytes+=static_cast<size_t>(8)*4;
             bytes+=static_cast<size_t>(shared_prompt_rows())*g_.n_embd*4;
             if(direct_routes_) bytes+=rows*g_.n_embd*sizeof(float);
-            bytes+=rows*2048*4+routes*1024*4;
+            bytes+=rows*2048*4;
             if(!inplace_mmq_swiglu_) bytes+=routes*512*4;
-            bytes+=rows*g_.n_expert*4+rows*8*4+rows*8*4;
+            if(!layout.phase_rows) bytes+=rows*g_.n_expert*4;
+            bytes+=rows*8*4+rows*8*4;
             bytes+=2*group_slots*max_gu+2*group_slots*max_down;
             bytes+=strata::prefill::mmq::q8_bytes(static_cast<int64_t>(routes),2048);
             if(reuse_mmq_gu_quant_) bytes+=strata::prefill::mmq::q8_bytes(capacity,2048);
-            bytes+=strata::prefill::mmq::q8_bytes(static_cast<int64_t>(routes),512);
-            bytes+=routes*3*sizeof(int32_t)+groups*(group_slots+1)*sizeof(int32_t);
+            if(!layout.share_down) bytes+=strata::prefill::mmq::q8_bytes(static_cast<int64_t>(routes),512);
+            bytes+=2*mmq_id_bytes(rows)+(routes+groups*(group_slots+1))*sizeof(int32_t);
         }
         if(eager_verify_snapshot(capacity)) bytes+=verify_snapshot_bytes();
-        return bytes;
+        return bytes-head_loan(capacity,parts,layout).bytes();
     }
     void update_prefill_cache_budget(size_t future_window_bytes,bool reclaim=false) {
         if(cache_requested_==0) return;
@@ -1157,9 +1242,12 @@ class Qwen4Model final : public ModelExecutor {
         size_t free=0,total=0; ck(cudaMemGetInfo(&free,&total));
         std::fprintf(stderr,"VRAM loan %s ctx=%d free=%.2f resident=%.2f limit=%.2f HC=%.2f host_backup=%.2f MiB\n",
             phase,context_,free/1048576.,cache_bytes_/1048576.,cache_limit_/1048576.,
-            hc_up_scratch_?hc_up_bytes/1048576.:0.,host_gdn_backup_?gdn_backup_bytes/1048576.:0.);
+            (int(hc_up_scratch_!=nullptr)+int(hc_down_scratch_!=nullptr))*hc_up_bytes/1048576.,host_gdn_backup_?gdn_backup_bytes/1048576.:0.);
     }
-    void lend_hc_up() {
+    size_t hc_reclaim_bytes() const {
+        return hc_up_bytes*(size_t(hc_loaned_)+size_t(hc_down_loaned_));
+    }
+    void lend_hc_scratch() {
         if(!decode_loan_ || !direct_hc_up_decode_ || !hc_up_scratch_ || !layers_resident_ ||
            mtp_enabled_ || probe_mode_ || !cache_requested_ || (prompt_lookup_ && !lookup_pipeline_)) return;
         auto it=std::find(memory_.begin(),memory_.end(),hc_up_scratch_);
@@ -1169,12 +1257,28 @@ class Qwen4Model final : public ModelExecutor {
         hc_up_scratch_=nullptr;
         for(auto& layer:resident_layers_) layer->bind_hc_up_scratch(nullptr);
         hc_loaned_=true;
+        // A packed Q8_0 down projection also bypasses BF16 in both
+        // scalar decode and the pipelined lookup verifier.
+        if(phase_arena_ && direct_hc_down_decode_ && hc_down_scratch_) {
+            auto down=std::find(memory_.begin(),memory_.end(),hc_down_scratch_);
+            if(down==memory_.end()) throw std::logic_error("Qwen4 HC down scratch ownership lost");
+            ck(cudaFree(hc_down_scratch_));
+            memory_.erase(down);
+            hc_down_scratch_=nullptr;
+            for(auto& layer:resident_layers_) layer->bind_hc_down_scratch(nullptr);
+            hc_down_loaned_=true;
+        }
         update_prefill_cache_budget(0);
         if(cache_prefill_limit_>cache_limit_) cache_full_=false;
         cache_limit_=cache_prefill_limit_;
     }
-    void reclaim_hc_up() {
+    void reclaim_hc_scratch() {
         if(!hc_loaned_) return;
+        if(hc_down_loaned_) {
+            hc_down_scratch_=static_cast<uint16_t*>(alloc(hc_up_bytes));
+            for(auto& layer:resident_layers_) layer->bind_hc_down_scratch(hc_down_scratch_);
+            hc_down_loaned_=false;
+        }
         hc_up_scratch_=static_cast<uint16_t*>(alloc(hc_up_bytes));
         for(auto& layer:resident_layers_) layer->bind_hc_up_scratch(hc_up_scratch_);
         hc_loaned_=false;
@@ -1220,45 +1324,165 @@ class Qwen4Model final : public ModelExecutor {
     }
     // Only the identity-mapped INT8 pools change address. All checkpoint,
     // indexer and RoPE pointers have full logical context lifetime.
-    void ensure_qsa_capacity(int needed) {
-        if(!kv_increment_ || needed<=kv_capacity_) return;
+    void free_kv_pool(size_t i) {
+        auto it=std::find(memory_.begin(),memory_.end(),qsa_pools_[i]);
+        if(it==memory_.end()) throw std::logic_error("Qwen4 KV pool ownership lost");
+        ck(cudaFree(*it));
+        memory_.erase(it);
+        qsa_pools_[i]=nullptr;
+    }
+    void recycle_empty_qsa(int needed) {
+        const int target=qwen4_fresh_kv_target(needed,kv_capacity_,kv_increment_);
+        if(target>=kv_capacity_) return;
+        const size_t bytes=strata::core::qsa_elastic_pool_bytes(g_,target);
+        // No live prefix, checkpoint or pending prompt rows. Replace one
+        // pool at a time, with the old mapping valid until allocation and
+        // binding succeed. A partial shrink is safe at the new minimum.
+        ck(cudaDeviceSynchronize());
+        update_prefill_cache_budget(bytes,true);
+        trim_prefill_cache_to_budget();
+        const int previous=kv_capacity_;
+        size_t saved=0,shrunk=0,promoted=0;
+        auto replace=[&](size_t i) {
+            auto next=qsa_[i];
+            void* pool=nullptr;
+            try { pool=alloc(bytes); }
+            catch(const CudaAllocationFailure&) {
+                (void)cudaGetLastError();
+                return false;
+            }
+            if(!strata::core::qsa_elastic_bind(g_,next,pool,target))
+                throw std::logic_error("Qwen4 empty INT8 KV pool bind failed");
+            ck(cudaMemsetAsync(pool,0,bytes,stream_));
+            if(qsa_pools_[i]) free_kv_pool(i);
+            else host_kv_.release_rebound(i,next);
+            qsa_pools_[i]=pool;
+            qsa_[i]=next;
+            kv_capacity_=target;
+            return true;
+        };
+        for(size_t i=0;i<qsa_.size();++i) if(qsa_pools_[i]) {
+            const auto cells=qsa_[i].n_slots*strata::core::qsa_elastic_page_cells(g_);
+            const auto old=strata::core::qsa_elastic_pool_bytes(g_,cells);
+            if(old<=bytes) continue;
+            if(!replace(i)) break;
+            saved+=old-bytes;
+            ++shrunk;
+        }
+        // Buy back mapped layers using only the bytes just recovered.
+        // A long turn should not force PCIe KV reads on future short turns.
+        for(size_t i=0;i<qsa_.size() && saved>=bytes;++i) if(host_kv_.has(i)) {
+            if(!replace(i)) break;
+            saved-=bytes;
+            ++promoted;
+        }
+        update_prefill_cache_budget(0);
+        if(cache_prefill_limit_>cache_limit_) cache_full_=false;
+        cache_limit_=cache_prefill_limit_;
+        if(vram_trace_) std::fprintf(stderr,
+            "Qwen4 INT8 KV recycle: %d -> %d cells, %zu shrunk, %zu returned from host, %.2f MiB released\n",
+            previous,kv_capacity_,shrunk,promoted,saved/1048576.);
+    }
+    void ensure_qsa_capacity(int needed, int prompt_rows=0,bool new_prompt=false) {
+        if(!kv_increment_) return;
+        const bool empty=kv_recycle_ && new_prompt && !probe_mode_ && pos_==0 &&
+            history_.empty() && !live_prefix_valid_ && !prompt_checkpoint_pos_ && !checkpoint_staged_;
+        if(needed<=kv_capacity_) {
+            if(empty) recycle_empty_qsa(needed);
+            return;
+        }
         if(needed>context_) throw std::runtime_error("Qwen4 context exhausted");
         const int target=int(std::min<int64_t>(context_,
             ((int64_t(needed)+kv_increment_-1)/kv_increment_)*kv_increment_));
         const size_t bytes=strata::core::qsa_elastic_pool_bytes(g_,target);
-        const size_t prior=strata::core::qsa_elastic_pool_bytes(g_,kv_capacity_);
+        // A failed allocation can leave earlier layers already grown. Never
+        // shrink those layers or count their surplus as reclaimable memory.
+        const auto current_bytes=[&](size_t i) {
+            return strata::core::qsa_elastic_pool_bytes(g_,qsa_[i].n_slots*strata::core::qsa_elastic_page_cells(g_));
+        };
         // A single layer's old and new allocation coexist during the copy.
         // Retire all readers before dropping cache entries or switching pointers.
         ck(cudaDeviceSynchronize());
-        update_prefill_cache_budget((bytes-prior)*qsa_.size()+prior,true);
+        size_t resident=std::count_if(qsa_pools_.begin(),qsa_pools_.end(),[](void* p){return p!=nullptr;});
+        if(allow_host_kv_ && resident) {
+            size_t free=0,total=0;
+            ck(cudaMemGetInfo(&free,&total));
+            // The indexer and page tables must remain resident. Each mapped
+            // layer uses host memory for its entire lifetime. One GPU staging
+            // pool serves all mapped layers, only during batched prefill.
+            size_t available=free+reserved_cache(), prior=0;
+            for(size_t i=0;i<qsa_.size();++i) if(qsa_pools_[i]) {
+                const size_t current=current_bytes(i);
+                available+=std::min(current,bytes);
+                if(current<bytes) prior=std::max(prior,current);
+            }
+            const size_t room=Qwen4CachePlan::prompt_room(available,reserve_bytes_,hc_reclaim_bytes());
+            const size_t staged=strata::core::qsa_elastic_pool_bytes(g_,context_);
+            // Larger tiles only use surplus space. A high batch ceiling
+            // must not by itself evict KV to host memory on small cards.
+            const size_t keep=Qwen4CachePlan::gpu_kv_layers(room,resident,bytes,prior,
+                window_cuda_bytes(std::min(prompt_rows,2048)),
+                window_cuda_bytes(std::min(prompt_rows,4096),staged));
+            if(keep<resident) {
+                for(size_t i=qsa_.size();i>0 && resident>keep;--i) {
+                    if(host_kv_.has(i-1)) continue;
+                    host_kv_.spill(i-1,g_,qsa_[i-1],stream_,!empty);
+                    free_kv_pool(i-1);
+                    --resident;
+                }
+                std::fprintf(stderr,"Qwen4 INT8 KV: %zu GPU, %zu mapped layers, %.2f MiB shared prefill pool\n",
+                    resident,qsa_.size()-resident,host_kv_.scratch_bytes()/1048576.);
+            }
+        }
+        size_t growth=0,peak=0;
+        for(size_t i=0;i<qsa_.size();++i) if(qsa_pools_[i] && current_bytes(i)<bytes) {
+            peak=std::max(peak,growth+bytes);
+            growth+=bytes-current_bytes(i);
+        }
+        update_prefill_cache_budget(peak,true);
         trim_prefill_cache_to_budget();
+        size_t total_gpu=0;
         for(size_t i=0;i<qsa_.size();++i) {
+            if(host_kv_.has(i)) continue;
+            const auto current=current_bytes(i);
+            if(current>=bytes) { total_gpu+=current; continue; }
             auto next=qsa_[i];
-            void* pool=alloc(bytes);
+            void* pool=nullptr;
+            try {
+                pool=alloc(bytes);
+            } catch(const CudaAllocationFailure&) {
+                if(!allow_host_kv_) throw;
+                (void)cudaGetLastError();
+                host_kv_.spill(i,g_,qsa_[i],stream_,!empty);
+                free_kv_pool(i);
+                --resident;
+                std::fprintf(stderr,"Qwen4 INT8 KV: allocation pressure moved layer %zu to host\n",i);
+                continue;
+            }
+            total_gpu+=bytes;
             if(!strata::core::qsa_elastic_bind(g_,next,pool,target))
                 throw std::logic_error("Qwen4 INT8 KV pool bind failed");
             ck(cudaMemsetAsync(pool,0,bytes,stream_));
-            if(!strata::core::qsa_elastic_copy(g_,qsa_[i],next,stream_))
+            if(!empty && !strata::core::qsa_elastic_copy(g_,qsa_[i],next,stream_))
                 throw std::runtime_error("Qwen4 INT8 KV pool copy failed");
             ck(cudaStreamSynchronize(stream_));
-            auto it=std::find(memory_.begin(),memory_.end(),qsa_pools_[i]);
-            if(it==memory_.end()) throw std::logic_error("Qwen4 KV pool ownership lost");
-            ck(cudaFree(*it));
-            memory_.erase(it);
+            free_kv_pool(i);
             qsa_pools_[i]=pool;
             qsa_[i]=next;
         }
-        if(vram_trace_) std::fprintf(stderr,"Qwen4 INT8 KV growth: %d -> %d cells, %.2f MiB for 10 layers\n",
-            kv_capacity_,target,bytes*qsa_.size()/1048576.);
+        if(vram_trace_) std::fprintf(stderr,"Qwen4 INT8 KV growth: %d -> %d cells, %.2f MiB for %zu GPU layers\n",
+            kv_capacity_,target,total_gpu/1048576.,resident);
         kv_capacity_=target;
         update_prefill_cache_budget(0);
         if(cache_prefill_limit_>cache_limit_) cache_full_=false;
         cache_limit_=cache_prefill_limit_;
     }
     void release_prompt_window() {
-        if(window_allocations_.empty()) return;
+        if(window_allocations_.empty() && !prompt_head_.borrowed && !wres_compact_host_) return;
         const auto start=std::chrono::steady_clock::now();
         const auto allocations=window_allocations_.size();
+        restore_prompt_head();
+        prompt_head_.borrowed=0;
         ck(cudaStreamSynchronize(stream_));
         if(mmq_copy_stream_) ck(cudaStreamSynchronize(mmq_copy_stream_));
         prompt_mmq_.reset();
@@ -1274,6 +1498,7 @@ class Qwen4Model final : public ModelExecutor {
             if(it!=memory_.end()) { cudaFree(*it); memory_.erase(it); }
         }
         window_allocations_.clear();
+        kv_stage_pool_=nullptr;
         window_allocated_capacity_=0;
         free_window_ple_host();
         free_window_residual_host();
@@ -1336,7 +1561,18 @@ class Qwen4Model final : public ModelExecutor {
         cache_full_=false;
         cache_stop_reason_="none"; cache_stop_free_bytes_=0; cache_stop_cuda_error_=0;
         if(cache_requested_>0) cache_limit_=cache_prefill_limit_;
-        wparts_flat_=static_cast<float*>(alloc_window(static_cast<size_t>(window_capacity_)*8*2048*4));
+        const size_t parts=size_t(window_capacity_)*8*2048*sizeof(float)+
+            kv_scratch_extra(window_capacity_,host_kv_.scratch_bytes());
+        const auto layout=prompt_layout(window_capacity_);
+        const auto loan=head_loan(window_capacity_,parts,layout);
+        prompt_head_.borrowed=loan.bytes();
+        if(prompt_head_.borrowed && vram_trace_)
+            std::fprintf(stderr,"Qwen4 prefill head loan: %.2f MiB for %d rows\n",
+                prompt_head_.borrowed/1048576.,window_capacity_);
+        wparts_flat_=loan.parts?reinterpret_cast<float*>(prompt_head_.dst):
+            static_cast<float*>(alloc_window(parts));
+        if(host_kv_.scratch_bytes() && !verify_only_workspace_ && batch_gpu_mmq_ && window_capacity_>=32)
+            kv_stage_pool_=wparts_flat_+index_weight_bytes/sizeof(float);
         if(cache_requested_>0 && win_>0)
             wcache_parts_flat_=static_cast<float*>(alloc_window(static_cast<size_t>(window_cache_rows())*8*2048*4));
         wbb_.resize(static_cast<size_t>(window_capacity_));
@@ -1362,8 +1598,20 @@ class Qwen4Model final : public ModelExecutor {
         // storage followed by the same number of MoE rows.
         const bool arena=prompt_arena_ && !verify_only_workspace_ && window_capacity_>=32;
         const int slab_rows=arena?256:(slab_prompt_rows_?64:1);
-        const size_t block_stride=row_arena_bytes(strata::core::block_buffers_bytes(g_));
-        const size_t moe_stride=row_arena_bytes(strata::core::moe_buffers_bytes(g_,8));
+        const size_t block_stride=layout.block_stride;
+        const size_t moe_stride=layout.shared_moe?0:layout.moe_stride;
+        // Dense HC uses gr_dense_.scratch. Its fallback consumes at most
+        // kGrReadMultiMaxTokens consecutive rows at once on stream_.
+        constexpr int gr_slots=strata::kernels::kGrReadMultiMaxTokens;
+        auto* gr_ring=layout.gr_stride?static_cast<uint8_t*>(alloc_window(layout.gr_stride*gr_slots)):nullptr;
+        // With direct routes, persistent IDs, weights and shared-expert
+        // outputs are rebound below. Only the serial MoE scratch is shared.
+        auto* shared_moe=layout.shared_moe?static_cast<uint8_t*>(alloc_window(layout.moe_stride)):nullptr;
+        float* post_ring=nullptr;
+        if(layout.phase_rows) {
+            mmq_x_=static_cast<float*>(alloc_window(size_t(window_capacity_)*2048*4));
+            post_ring=static_cast<float*>(alloc_window(size_t(gr_slots)*2048*4));
+        }
         uint8_t* blocks=nullptr;
         uint8_t* moe_rows=nullptr;
         for(int t=0;t<window_capacity_;++t) {
@@ -1371,9 +1619,15 @@ class Qwen4Model final : public ModelExecutor {
             if(offset==0) {
                 const int rows=std::min(slab_rows,window_capacity_-t);
                 blocks=static_cast<uint8_t*>(alloc_window(rows*(block_stride+(arena?moe_stride:0))));
-                moe_rows=arena?blocks+rows*block_stride:static_cast<uint8_t*>(alloc_window(rows*moe_stride));
+                moe_rows=shared_moe?shared_moe:arena?blocks+rows*block_stride:
+                    static_cast<uint8_t*>(alloc_window(rows*moe_stride));
             }
-            strata::core::block_buffers_init(g_,blocks+offset*block_stride,wbb_[t]);
+            // All prompt heads execute serially, after the last expert.
+            strata::core::PromptRowScratch row{};
+            if(layout.phase_rows)
+                row={mmq_x_+size_t(t)*2048,post_ring+size_t(t%gr_slots)*2048,block_.head_q8k};
+            strata::core::block_buffers_init(g_,blocks+offset*block_stride,wbb_[t],
+                gr_ring?gr_ring+size_t(t%gr_slots)*layout.gr_stride:nullptr,layout.phase_rows?&row:nullptr);
             strata::core::moe_buffers_init(g_,8,moe_rows+offset*moe_stride,wmoe_[t]);
             wemb_[t]=bulk_device?bulk_device+size_t(t)*2048:static_cast<float*>(alloc_window(2048*4));
             wparts_[t]=wparts_flat_+size_t(t)*8*2048;
@@ -1413,15 +1667,22 @@ class Qwen4Model final : public ModelExecutor {
         }
         if((batch_gdn_ || batch_qsa_) && !(verify_only_workspace_ && lookup_pipeline_)) {
             const int gdn_rows=std::min(window_capacity_,gdn_prefill_tile_);
-            const uint64_t gdn_bytes=strata::core::gdn_prefill_buffers_bytes(g_,gdn_rows);
-            strata::core::gdn_prefill_buffers_init(g_,gdn_rows,alloc_window(gdn_bytes),gdn_prefill_);
+            // GDN and expert GEMM are disjoint phases on stream_. The GDN
+            // recurrence lives in states_, not in this per-tile workspace.
+            void* gdn_arena=loan.gate?prompt_head_.dst+loan.parts:alloc_window(layout.reuse_gdn?
+                std::max(layout.gdn_bytes,layout.gate_bytes):layout.gdn_bytes);
+            if(layout.reuse_gdn) mmq_gu_out_=static_cast<float*>(gdn_arena);
+            strata::core::gdn_prefill_buffers_init(g_,gdn_rows,gdn_arena,gdn_prefill_);
             const int qsa_rows=qsa_workspace_rows(window_capacity_);
             const uint64_t qsa_bytes=strata::core::qsa_prefill_buffers_bytes(g_,qsa_rows);
             if(!strata::core::qsa_prefill_buffers_init(g_,qsa_rows,alloc_window(qsa_bytes),qsa_prefill_,window_capacity_))
                 throw std::runtime_error("Qwen4 QSA prefill host staging allocation failed");
             if(qsa_out_mmq_enabled(window_capacity_)) {
                 const auto rows=std::min(window_capacity_,qsa_prefill_tile_);
-                qsa_prefill_.gated_tile=static_cast<float*>(alloc_window(size_t(rows)*g_.n_head*g_.head_dim*sizeof(float)));
+                // The QSA output tile is dead before routed gate/up. QSA
+                // identity indices remain outside this transient buffer.
+                qsa_prefill_.gated_tile=layout.phase_rows && layout.reuse_gdn?mmq_gu_out_:
+                    static_cast<float*>(alloc_window(size_t(rows)*g_.n_head*g_.head_dim*sizeof(float)));
                 qsa_prefill_.dense_out=&qsa_mmq_out;
                 qsa_prefill_.dense_context=this;
             }
@@ -1482,10 +1743,12 @@ class Qwen4Model final : public ModelExecutor {
             mmq_gu_host_bank_bytes_=static_cast<size_t>(mmq_group_experts_)*max_gu;
             mmq_down_host_bank_bytes_=static_cast<size_t>(mmq_group_experts_)*max_down;
             prompt_mmq_=std::make_unique<strata::prefill::mmq::Context>();
-            mmq_x_=static_cast<float*>(alloc_window(static_cast<size_t>(window_capacity_)*2048*4));
-            mmq_gu_out_=static_cast<float*>(alloc_window(routes*1024*4));
+            if(!layout.phase_rows) mmq_x_=static_cast<float*>(alloc_window(static_cast<size_t>(window_capacity_)*2048*4));
+            if(!layout.reuse_gdn) mmq_gu_out_=static_cast<float*>(alloc_window(layout.gate_bytes));
             if(!inplace_mmq_swiglu_) mmq_h_=static_cast<float*>(alloc_window(routes*512*4));
-            route_logits_=static_cast<float*>(alloc_window(static_cast<size_t>(window_capacity_)*g_.n_expert*sizeof(float)));
+            // Routing completes before launch_product overwrites gate/up.
+            route_logits_=layout.phase_rows?mmq_gu_out_:static_cast<float*>(
+                alloc_window(static_cast<size_t>(window_capacity_)*g_.n_expert*sizeof(float)));
             route_ids_=static_cast<int32_t*>(alloc_window(static_cast<size_t>(window_capacity_)*8*sizeof(int32_t)));
             route_weights_=static_cast<float*>(alloc_window(static_cast<size_t>(window_capacity_)*8*sizeof(float)));
             if(direct_routes_) {
@@ -1502,7 +1765,8 @@ class Qwen4Model final : public ModelExecutor {
             mmq_down_weights_=alloc_window(2*mmq_down_host_bank_bytes_);
             const int gu_type=static_cast<int>(expert_views_[0].gate.type);
             const int down_type=static_cast<int>(expert_views_[0].down.type);
-            mmq_gu_q_=alloc_window(strata::prefill::mmq::q8_bytes(static_cast<int64_t>(routes),2048));
+            mmq_gu_q_=loan.packed?prompt_head_.dst+loan.parts+loan.gate:
+                alloc_window(strata::prefill::mmq::q8_bytes(static_cast<int64_t>(routes),2048));
             if(qsa_merge_q8_ && qsa_prefill_.dense_out && gdn_mmq_) {
                 int device=0;
                 ck(cudaGetDevice(&device));
@@ -1515,11 +1779,18 @@ class Qwen4Model final : public ModelExecutor {
             }
             if(reuse_mmq_gu_quant_)
                 mmq_token_gu_q_=alloc_window(strata::prefill::mmq::q8_bytes(window_capacity_,2048));
-            mmq_down_q_=alloc_window(strata::prefill::mmq::q8_bytes(static_cast<int64_t>(routes),512));
+            // Scatter (or per-token packing) consumes all FP32 input rows
+            // before the first group writes down activations on stream_.
+            mmq_down_q_=layout.share_down?mmq_x_:
+                alloc_window(strata::prefill::mmq::q8_bytes(static_cast<int64_t>(routes),512));
             (void)gu_type; (void)down_type;
             mmq_route_tokens_=static_cast<int32_t*>(alloc_window(routes*sizeof(int32_t)));
-            mmq_route_dst_=static_cast<int32_t*>(alloc_window(routes*sizeof(int32_t)));
-            mmq_identity_=static_cast<int32_t*>(alloc_window(routes*sizeof(int32_t)));
+            const size_t id_bytes=mmq_id_bytes(window_capacity_);
+            mmq_route_dst_=static_cast<int32_t*>(alloc_window(id_bytes));
+            mmq_identity_=static_cast<int32_t*>(alloc_window(id_bytes));
+            // Initialize even the unused rows when the first tile is short.
+            ck(cudaMemsetAsync(mmq_route_dst_,0,id_bytes,stream_));
+            ck(cudaMemsetAsync(mmq_identity_,0,id_bytes,stream_));
             mmq_bounds_=static_cast<int32_t*>(alloc_window(groups*(mmq_group_experts_+1)*sizeof(int32_t)));
             const unsigned host_flags=mmq_host_write_combined_?cudaHostAllocWriteCombined:cudaHostAllocDefault;
             ck(cudaHostAlloc(&mmq_gu_host_,mmq_host_banks_*mmq_gu_host_bank_bytes_,host_flags));
@@ -2086,6 +2357,7 @@ class Qwen4Model final : public ModelExecutor {
         const bool dense=gr_dense_.scratch && T>=32;
         const char* router_setting=std::getenv("STRATA_QWEN4_ROUTER_GEMM");
         const bool dense_router=dense && route_multi && router_setting && std::strcmp(router_setting,"1")==0;
+        const bool direct_rows=wbb_[0].mixed==mmq_x_;
         const int tile=dense ? gr_dense_.rows : gr_read_rows_;
         const int chunks=(T+tile-1)/tile;
         const int chunk_base=T/chunks,chunk_extra=T%chunks;
@@ -2107,7 +2379,7 @@ class Qwen4Model final : public ModelExecutor {
             if (dense) gr_read_dense_prefill(args.data(),count,static_cast<const float*>(norm->data),
                 static_cast<const uint16_t*>(down->data),static_cast<const uint16_t*>(up->data),
                 static_cast<const uint16_t*>(inject->data),gr_dense_,stream_,
-                dense_router?mmq_x_+static_cast<size_t>(chunk_first)*g_.n_embd:nullptr,
+                dense_router && !direct_rows?mmq_x_+static_cast<size_t>(chunk_first)*g_.n_embd:nullptr,
                 up->native_data,down->native_type==8?down->native_data:nullptr,up->native_type);
             else strata::kernels::gr_read_multi(args.data(),count,static_cast<const float*>(norm->data),
                 static_cast<const uint16_t*>(down->data),static_cast<const uint16_t*>(up->data),
@@ -2117,7 +2389,7 @@ class Qwen4Model final : public ModelExecutor {
                 if(layer==1 && win_trace_) trace_ple(layer,"win",wtok_[row],wple_[row],wbb_[row].R,"after");
             }
             if(route_multi) {
-                for(int t=0;!dense_router && t<count;++t) {
+                for(int t=0;!dense_router && !direct_rows && t<count;++t) {
                     const int row=chunk_first+t;
                     ck(cudaMemcpyAsync(mmq_x_+static_cast<size_t>(row)*g_.n_embd,wbb_[static_cast<size_t>(row)].mixed,
                         static_cast<size_t>(g_.n_embd)*sizeof(float),cudaMemcpyDeviceToDevice,stream_));
@@ -2307,7 +2579,7 @@ class Qwen4Model final : public ModelExecutor {
         ck(cudaMemcpyAsync(mmq_bounds_,mmq_bounds_host_,static_cast<size_t>(ngroups)*(group_max+1)*sizeof(int32_t),
                            cudaMemcpyHostToDevice,stream_));
         strata::prefill::mmq::iota(mmq_identity_,route_count,stream_);
-        if(!x_preloaded) for(int t=0;t<T;++t)
+        if(!x_preloaded && mmq_x_!=wbb_[first].mixed) for(int t=0;t<T;++t)
             ck(cudaMemcpyAsync(mmq_x_+static_cast<size_t>(t)*2048,wbb_[static_cast<size_t>(first+t)].mixed,
                                2048*sizeof(float),cudaMemcpyDeviceToDevice,stream_));
         if(!shared_queued && batch_shared_expert_ && strata::core::layer_shared_early()) shared_expert_prompt_window(tables,layer,first,T);
@@ -2774,6 +3046,7 @@ class Qwen4Model final : public ModelExecutor {
             throw std::logic_error("Qwen4 verify window exceeds its configured bound");
         if(pos_+T>context_) throw std::runtime_error("Qwen4 context exhausted");
         ensure_qsa_capacity(pos_+T);
+        if(prompt_head_.borrowed) prompt_head_.dirty=true;
         if(choose_keep) logits_mode=2;
         if(logits_mode<0 || logits_mode>2) throw std::logic_error("Qwen4 window logits mode is outside 0..2");
         if(!choose_keep) { if(keep<0) keep=0; if(keep>T) keep=T; }
@@ -2896,7 +3169,10 @@ class Qwen4Model final : public ModelExecutor {
                 layer_validated_[static_cast<size_t>(layer)]=true;
             }
             strata::core::QsaState unused{};
-            auto& qs=q?qsa_[layer/4]:unused;
+            const bool stage_kv=q && use_gpu_mmq && T>=32 && kv_stage_pool_ && host_kv_.has(layer/4);
+            auto staged=stage_kv?host_kv_.stage(layer/4,g_,qsa_[layer/4],kv_stage_pool_,pos_,stream_):
+                                 strata::core::QsaState{};
+            auto& qs=stage_kv?staged:(q?qsa_[layer/4]:unused);
             if(!q) { int ordinal=layer-layer/4; gdn_.state=states_+ordinal*state_floats; gdn_.conv_state=gdn_.state+128*128*32;
                 trace_gdn_state(layer,"win",wtok_[0],gdn_.state); }
             std::vector<uint8_t> mixer_prebatched(static_cast<size_t>(T),0);
@@ -3120,6 +3396,7 @@ class Qwen4Model final : public ModelExecutor {
                 bool mmq_x_preloaded=false;
                 const bool batched_ffn=batched_ffn_route_window(w->table(),layer,T,mmq_x_preloaded);
                 if(!batched_ffn) for(int t=0;t<T;++t) pre_row(t,false);
+                if(stage_kv) host_kv_.commit(layer/4,g_,staged,pos_,T,stream_);
                 staged_prefix_=0;
                 if((lookahead_ || (prior_tile_ && prior_valid_[layer])) && T>=512 && !win_trace_ && mmq_x_preloaded && !layer_cached(layer))
                     stage_predicted(layer);
@@ -3252,6 +3529,7 @@ class Qwen4Model final : public ModelExecutor {
             strata::core::stage_timing_prefill_accumulate();
         }
         const int head_first=logits_mode==2?0:(logits_mode==1?T-1:T);
+        if(head_first<T) restore_prompt_head();
         for(int t=head_first;t<T;++t) {
             const size_t logits_row=logits_mode==1?0:size_t(t);
             const bool first_logits=light && early_commit() && t==0;
@@ -3370,6 +3648,7 @@ class Qwen4Model final : public ModelExecutor {
         if (cache_stream_) cudaStreamSynchronize(cache_stream_);
         if (cache_upload_stream_) cudaStreamSynchronize(cache_upload_stream_);
         if (mmq_copy_stream_) cudaStreamSynchronize(mmq_copy_stream_);
+        host_kv_.reset();
         if(prompt_routes_ready_) cudaEventDestroy(prompt_routes_ready_);
         prompt_routes_ready_=nullptr;
         for(auto graph:gdn_route_graphs_) if(graph) cudaGraphExecDestroy(graph);
@@ -3440,7 +3719,8 @@ class Qwen4Model final : public ModelExecutor {
         if(cache_branch_ready_) cudaEventDestroy(cache_branch_ready_); cache_branch_ready_=nullptr;
         if(transient_upload_ready_) cudaEventDestroy(transient_upload_ready_); transient_upload_ready_=nullptr;
         if(cache_stream_) cudaStreamDestroy(cache_stream_); cache_stream_=nullptr;
-        if(cache_upload_done_) cudaEventDestroy(cache_upload_done_); cache_upload_done_=nullptr;
+        cache_upload_done_=nullptr;
+        for(auto& e:cache_upload_events_) { if(e) cudaEventDestroy(e); e=nullptr; }
         for(auto& e:cache_staging_free_) { if(e) cudaEventDestroy(e); e=nullptr; }
         if(cache_upload_stream_) cudaStreamDestroy(cache_upload_stream_); cache_upload_stream_=nullptr;
         if(decode_graph_) cudaGraphExecDestroy(decode_graph_); decode_graph_=nullptr;
@@ -3576,9 +3856,8 @@ class Qwen4Model final : public ModelExecutor {
             if(stage_qwen4_expert(staging,cache_staging_bytes_,views,expert)!=layout.bytes) throw std::runtime_error("Qwen4 cache layout mismatch");
             ck(upload_expert(p,layout.bytes,staging,layout.bytes,cache_upload_stream_));
             ck(cudaEventRecord(cache_staging_free_[static_cast<size_t>(stage_slot)],cache_upload_stream_));
-            ck(cudaEventRecord(cache_upload_done_,cache_upload_stream_));
+            record_cache_upload(layer);
             cache_staging_busy_[static_cast<size_t>(stage_slot)]=true;
-            cache_uploads_pending_=true;
             const int32_t index=static_cast<int32_t>(cache_.size());
             cache_.push_back({layer,expert,layout.bytes,p,++cache_clock_,page});
             if(page) { ++page->count; page_slack_-=page->stride; }
@@ -3586,10 +3865,34 @@ class Qwen4Model final : public ModelExecutor {
             cache_bytes_+=layout.bytes; cache_layer_bytes_[static_cast<size_t>(layer)]+=layout.bytes;
         } catch(...) { (void)cudaStreamSynchronize(cache_upload_stream_); if(!page) cudaFree(p); throw; }
     }
+    void record_cache_upload(int layer) {
+        const int slot=layer_upload_fence_?layer:0;
+        const auto event=cache_upload_events_[slot];
+        ck(cudaEventRecord(event,cache_upload_stream_));
+        cache_upload_done_=event;
+        cache_uploads_pending_=true;
+        if(layer_upload_fence_) cache_upload_readers_[layer]=3;
+    }
+    void wait_cache_upload(int layer,cudaStream_t stream) {
+        if(!cache_uploads_pending_) return;
+        if(!layer_upload_fence_ || (stream!=stream_ && stream!=cache_stream_)) {
+            ck(cudaStreamWaitEvent(stream,cache_upload_done_,0));
+            return;
+        }
+        // Scalar decode uses cache_stream_, lookup verification uses stream_.
+        // Each needs its own wait after a new upload. Later work on that
+        // stream inherits the dependency, even when the event is re-recorded.
+        const uint8_t reader=stream==cache_stream_?1:2;
+        auto& pending=cache_upload_readers_[layer];
+        if(!(pending&reader)) return;
+        ck(cudaStreamWaitEvent(stream,cache_upload_events_[layer],0));
+        pending=static_cast<uint8_t>(pending&~reader);
+    }
     void finish_cache_uploads() {
         if(!cache_uploads_pending_) return;
         ck(cudaEventSynchronize(cache_upload_done_));
         cache_uploads_pending_=false;
+        cache_upload_readers_.fill(0);
     }
     void preload_experts(const char* phase,size_t workspace) {
         if(!layers_resident_ || probe_mode_ || cache_.size()>=cache_plan_.count ||
@@ -3807,9 +4110,8 @@ class Qwen4Model final : public ModelExecutor {
                 throw std::runtime_error("Qwen4 adaptive cache layout mismatch");
             ck(upload_expert(entry.device,entry.bytes,staging,entry.bytes,cache_upload_stream_));
             ck(cudaEventRecord(cache_staging_free_[static_cast<size_t>(stage_slot)],cache_upload_stream_));
-            ck(cudaEventRecord(cache_upload_done_,cache_upload_stream_));
+            record_cache_upload(layer);
             cache_staging_busy_[static_cast<size_t>(stage_slot)]=true;
-            cache_uploads_pending_=true;
             cache_index_[static_cast<size_t>(old_layer)*256+static_cast<size_t>(old_expert)]=-1;
             cache_index_[static_cast<size_t>(layer)*256+static_cast<size_t>(best_expert)]=best_slot;
             cache_layer_bytes_[old_layer]-=entry.bytes;
@@ -3851,7 +4153,7 @@ class Qwen4Model final : public ModelExecutor {
                               const float* mixed,float* output,cudaStream_t stream,bool wait_transient=false) {
         const int groups=static_cast<int>(std::count_if(hits.begin(),hits.end(),[](void* p){return p!=nullptr;}));
         if(groups==0) return 0;
-        if(cache_uploads_pending_) ck(cudaStreamWaitEvent(stream,cache_upload_done_,0));
+        wait_cache_upload(layer,stream);
         if(wait_transient) ck(cudaStreamWaitEvent(stream,transient_upload_ready_,0));
         auto* dptr=static_cast<unsigned long long*>(expert_ptr_);
         auto* dstart=static_cast<int32_t*>(expert_start_);
@@ -4303,6 +4605,7 @@ class Qwen4Model final : public ModelExecutor {
     }
 
     void evaluate(int32_t token,bool compute_logits=true,int compact_k=0) {
+        if(compute_logits) restore_prompt_head();
         compact_logits_=false;
         using Clock=std::chrono::steady_clock;
         const auto ms=[](Clock::time_point a,Clock::time_point b){ return std::chrono::duration<double,std::milli>(b-a).count(); };
@@ -4574,7 +4877,10 @@ class Qwen4Model final : public ModelExecutor {
         if(early_adapt && cache_uploads_pending_) {
             // A completed rotation needs no further per-layer stream waits.
             const auto status=cudaEventQuery(cache_upload_done_);
-            if(status==cudaSuccess) cache_uploads_pending_=false;
+            if(status==cudaSuccess) {
+                cache_uploads_pending_=false;
+                cache_upload_readers_.fill(0);
+            }
             else if(status!=cudaErrorNotReady) ck(status);
         }
         if(lookup_cost_ && !in_probe_ && in_decode_phase_ && compute_logits) {
@@ -4686,7 +4992,13 @@ public:
             slab_prompt_rows_=flag("STRATA_QWEN4_SLAB_PROMPT_ROWS");
             prompt_arena_=flag("STRATA_QWEN4_PROMPT_ARENA");
             lazy_host_parts_=flag("STRATA_QWEN4_LAZY_HOST_PARTS");
-            reuse_qsa_tile_=flag("STRATA_QWEN4_REUSE_QSA_TILE");
+            compact_prefill_=flag("STRATA_QWEN4_COMPACT_PREFILL");
+            short_resume_enabled_=flag("STRATA_QWEN4_SHORT_RESUME");
+            phase_arena_=flag("STRATA_QWEN4_PHASE_ARENA") && flag("STRATA_QWEN4_DIRECT_MIXER");
+            allow_host_kv_=flag("STRATA_QWEN4_HOST_KV");
+            fit_passes_=phase_arena_ && flag("STRATA_QWEN4_FIT_PASSES");
+            kv_recycle_=flag("STRATA_QWEN4_KV_RECYCLE");
+            reuse_qsa_tile_=compact_prefill_ || flag("STRATA_QWEN4_REUSE_QSA_TILE");
             if(const char* e=std::getenv("STRATA_QWEN4_DECODE_EXPERT_MIN_CHUNKS")) {
                 const long value=std::strtol(e,nullptr,10);
                 if(value>=1 && value<=16) decode_expert_min_chunks_=static_cast<int>(value);
@@ -4764,6 +5076,17 @@ public:
                           << mtp_layer->bytes()/1048576 << " MiB); draft/verify execution is not enabled\n";
             }
             globals_=strata::core::Qwen4Globals::load(model_);
+            if(compact_prefill_ && flag("STRATA_QWEN4_PROMPT_HEAD_LOAN") &&
+               !probe_mode_ && !mtp_enabled_ && !decode_graph_requested_) {
+                size_t shard=0;
+                const auto* tensor=model_.find("output.weight",&shard);
+                const auto* ref=globals_->table().find("output.weight");
+                if(tensor && ref && ref->native_data && model_.in_bounds(*tensor,shard)) {
+                    prompt_head_.src=model_.shard(shard).tensor_data(*tensor);
+                    prompt_head_.dst=static_cast<uint8_t*>(const_cast<void*>(ref->native_data));
+                    prompt_head_.bytes=size_t(strata::tensor_payload_bytes(*tensor));
+                }
+            }
             ck(cudaStreamCreateWithFlags(&stream_,cudaStreamNonBlocking));
             decode_event_moe_=!std::getenv("STRATA_QWEN4_EVENT_MOE") ||
                 std::string(std::getenv("STRATA_QWEN4_EVENT_MOE"))!="0";
@@ -5161,7 +5484,10 @@ public:
                 ck(cudaStreamCreateWithFlags(&cache_stream_,cudaStreamNonBlocking));
                 ck(cudaEventCreateWithFlags(&cache_branch_ready_,cudaEventDisableTiming));
                 ck(cudaStreamCreateWithFlags(&cache_upload_stream_,cudaStreamNonBlocking));
-                ck(cudaEventCreateWithFlags(&cache_upload_done_,cudaEventDisableTiming));
+                layer_upload_fence_=flag("STRATA_QWEN4_LAYER_UPLOAD_FENCE");
+                const int fences=layer_upload_fence_?40:1;
+                for(int i=0;i<fences;++i)
+                    ck(cudaEventCreateWithFlags(&cache_upload_events_[i],cudaEventDisableTiming));
                 if(const char* e=std::getenv("STRATA_QWEN4_CACHE_MIN_HITS")) {
                     const long v=std::strtol(e,nullptr,10);
                     if(v>=1 && v<=65535) cache_min_hits_=static_cast<uint16_t>(v);
@@ -5258,6 +5584,7 @@ public:
     ~Qwen4Model() override { strata::core::layer_set_q4k_decode_rows(0); cleanup(); }
     int vocabulary() const override { return 248320; }
     int prompt_tile() const override {
+        if(short_resume_) return 1;
         return !in_decode_phase_ && window_capacity_>0 ? std::min(prompt_tile_,window_capacity_) : prompt_tile_;
     }
     void freeze_residency() override { probe_mode_=true; ensure_window_buffers(); }
@@ -5284,6 +5611,7 @@ public:
         return window_forward(toks.data(),static_cast<int>(toks.size()),keep);
     }
     void reset() override {
+        restore_prompt_head();
         // An interrupted feed can exit before enqueuing its final join.
         if(checkpoint_stream_) ck(cudaStreamSynchronize(checkpoint_stream_));
         checkpoint_staged_=false;
@@ -5347,13 +5675,26 @@ public:
         prompt_checkpoint_pos_=pos_;
     }
     void begin_prompt(int unread) override {
-        if(unread>0 && unread<=context_-pos_) ensure_qsa_capacity(pos_+unread);
         const auto start=std::chrono::steady_clock::now();
         lookup_stats_={}; ordinary_ms_=0; avoided_=0;
         prior_valid_.fill(false);
         predicted_total_=predicted_hits_=0;
         packs_ahead_=head_fused_=submitted_early_=grid_joins_=saved_replays_=0;
         for(int i=0;i<2;++i) grid_rows_[i]=grid_scheduled_[i]=grid_empty_[i]=0;
+        // A short chat append can continue on the packed scalar path.
+        // Keep the warm expert pages and any small lookup workspace. Do
+        // not allocate the MMQ staging banks just to discard them again.
+        short_resume_=short_resume_enabled_ && in_decode_phase_ && live_prefix_valid_ &&
+            pos_>0 && unread>0 && unread<=16 && unread<=context_-pos_ &&
+            prompt_cache_supported() && !mtp_diag_ && !win_trace_ && !prefill_profile_detail_ &&
+            layers_resident_ && batch_gpu_mmq_ && hc_loaned_ && prompt_tile_>1;
+        if(short_resume_) {
+            ensure_qsa_capacity(pos_+unread);
+            if(vram_trace_) std::fprintf(stderr,
+                "Qwen4 short append: prefix=%lld rows=%d, packed decode, no prompt allocation\n",
+                static_cast<long long>(pos_),unread);
+            return;
+        }
         in_decode_phase_=false;
         block_.packed_hc_up=false;
         block_.packed_hc_down=false;
@@ -5374,6 +5715,8 @@ public:
             release_prompt_window();
         verify_only_workspace_=false;
         window_capacity_=requested_capacity;
+        if(unread>0 && unread<=context_-pos_)
+            ensure_qsa_capacity(pos_+unread,window_allocations_.empty()?requested_capacity:0,true);
         if(!retry) {
             if(window_allocations_.empty() && !probe_mode_ && prompt_capacity>std::max(1,win_)) {
                 size_t free=0,total=0;
@@ -5384,20 +5727,40 @@ public:
                 // MMQ arenas and the driver can allocate in larger increments
                 // than the tensor byte count. This margin only sizes the tile,
                 // and is available to the decode cache after prefill.
-                const size_t room=Qwen4CachePlan::prompt_room(available,reserve_bytes_,hc_loaned_?hc_up_bytes:0);
+                const size_t room=Qwen4CachePlan::prompt_room(available,reserve_bytes_,hc_reclaim_bytes());
                 window_capacity_=Qwen4CachePlan::fit_rows(requested_capacity,std::max(2,win_),
                     room,[&](int rows){return window_cuda_bytes(rows);});
-                if(window_capacity_<requested_capacity)
+                if(fit_passes_)
+                    window_capacity_=Qwen4CachePlan::fit_passes(unread,requested_capacity,window_capacity_,room,
+                        [&](int rows){return window_cuda_bytes(rows);});
+                if(vram_trace_ || window_capacity_<requested_capacity)
                     std::fprintf(stderr,"Qwen4 prefill fit: %d -> %d rows, %zu MiB available including cache, %zu MiB workspace\n",
                         requested_capacity,window_capacity_,available/memory_mib,window_cuda_bytes(window_capacity_)/memory_mib);
             }
             update_prefill_cache_budget((window_allocations_.empty()?window_cuda_bytes(window_capacity_):0)+
-                                        (hc_loaned_?hc_up_bytes:0),true);
+                                        (hc_reclaim_bytes()),true);
             if(hc_loaned_) {
                 trim_prefill_cache_to_budget();
-                reclaim_hc_up();
+                reclaim_hc_scratch();
             }
-            ensure_window_buffers();
+            // WDDM can refuse a large contiguous allocation even with enough
+            // aggregate free memory. Retry only allocation failures and only
+            // before consuming the first prompt row.
+            for(;;) {
+                try {
+                    ensure_window_buffers();
+                    break;
+                } catch(const CudaAllocationFailure&) {
+                    if(probe_mode_ || window_capacity_<=std::max(128,win_)) throw;
+                    (void)cudaGetLastError();
+                    release_prompt_window();
+                    const int prior=window_capacity_;
+                    window_capacity_=std::max(128,prior/2/128*128);
+                    std::fprintf(stderr,"Qwen4 workspace allocation retry: %d -> %d rows\n",
+                        prior,window_capacity_);
+                    update_prefill_cache_budget(window_cuda_bytes(window_capacity_),true);
+                }
+            }
         }
         // Complete any last-turn swap before MMQ can read a resident expert.
         finish_cache_uploads();
@@ -5517,6 +5880,12 @@ public:
     }
     void begin_decode(const Sampling&) override {}
     void end_prompt() override {
+        if(short_resume_) {
+            short_resume_=false;
+            ordinary_ms_=0;
+            return;
+        }
+        restore_prompt_head();
         if(prefill_profile_detail_) {
             strata::core::stage_timing_prefill_report(prefill_profile_tokens_);
             for(int i=0;i<2;++i) if(grid_scheduled_[i])
@@ -5562,7 +5931,7 @@ public:
         if(lookup_pipeline_)
             for(int l=0;l<40;++l)
                 if(strata::kernels::cvec().covers(l)) { lookup_pipeline_=false; break; }
-        lend_hc_up();
+        lend_hc_scratch();
         // A near-fit card may hold all experts only after prompt scratch is released.
         // Refill only missing entries after a large turn or a VRAM pressure event.
         if(cache_requested_ && !probe_mode_) {

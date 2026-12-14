@@ -54,6 +54,22 @@ bool qwen4_env_enabled(const char* name) {
     return value && std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0 &&
            std::strcmp(value, "off") != 0;
 }
+// Keep the dense projections at their full tile width. Only indexer scores
+// grow with the context. Halving keeps large tiles even and avoids tiny tails.
+constexpr int qsa_score_rows(int rows, int64_t blocks, uint64_t floats) {
+    if (blocks <= 0 || rows <= 0) return 0;
+    const uint64_t limit = floats / uint64_t(blocks);
+    if (!limit) return 0;
+    while (uint64_t(rows) > limit) rows = (rows + 1) / 2;
+    return rows;
+}
+static_assert(qsa_score_rows(256, 4097, 1090304) == 256);
+static_assert(qsa_score_rows(256, 4289, 1090304) == 128);
+static_assert(qsa_score_rows(256, 16385, 1090304) == 64);
+static_assert(qsa_score_rows(256, 32769, 1090304) == 32);
+static_assert(qsa_score_rows(37, 32769, 1090304) == 19);
+static_assert(qsa_score_rows(1, 11, 10) == 0);
+
 bool qwen4_qsa_dynamic_prefill_cap_enabled() {
     const char* value = std::getenv("STRATA_QWEN4_QSA_PREFILL_DYNAMIC_CAP");
     // This changes only the scalar prefill launch grid; the max-context grid remains available with =0.
@@ -1489,7 +1505,7 @@ void stage_timing_report(int64_t n_layers) {
 }
 
 uint64_t qsa_prefill_buffers_bytes(const ModelGeometry& g, int capacity) {
-    if(capacity<1 || capacity>2048) return 0;
+    if(capacity<1 || capacity>kQsaPrefillWindowMax) return 0;
     const auto s=qsa_shapes(g);
     const int64_t cap=strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells,s);
     const uint64_t kv=(uint64_t)capacity*g.n_head_kv*g.head_dim*4;
@@ -1506,7 +1522,7 @@ uint64_t qsa_prefill_buffers_bytes(const ModelGeometry& g, int capacity) {
 }
 uint64_t qsa_prefill_buffers_init(const ModelGeometry& g,int capacity,void* base,QsaPrefillBuffers& b,int host_capacity) {
     if(host_capacity==0) host_capacity=capacity;
-    if(host_capacity<capacity || host_capacity>2048) return 0;
+    if(host_capacity<capacity || host_capacity>kQsaPrefillWindowMax) return 0;
     const uint64_t need=qsa_prefill_buffers_bytes(g,capacity); if(!need || !base) return 0;
     const auto s=qsa_shapes(g);
     const int64_t cap=strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells,s);
@@ -1887,6 +1903,8 @@ bool qsa_layer_prefill(const WeightTable& tables,const ModelGeometry& g,int64_t 
     // Keep the per-query causal frontier even when a tile crosses the first
     // sparse selection. The resident KV pool can be filled ahead of attention.
     const int64_t sparse_blocks=(pos+tokens)/shapes.idx_block+1;
+    const uint64_t score_capacity=kQsaPrefillAttentionBatch*qsa_decode_attn_scratch_floats(cap,shapes);
+    const int score_rows=qsa_score_rows(tokens,sparse_blocks,score_capacity);
     const bool sparse_batch=!identity_tile && batch_ready && identity_q8 && g_fast_select && g_fast_attn &&
         native_bf16_projections && !dumps && tokens>=32 && pos>=0 && pos_base>=0 &&
         pos+tokens+pos_base<=st.max_cells && indexer_needed && scratch.dense_out && scratch.gated_tile &&
@@ -1894,7 +1912,7 @@ bool qsa_layer_prefill(const WeightTable& tables,const ModelGeometry& g,int64_t 
         g.idx_q_heads==4 && g.idx_key_dim==128 && shapes.idx_block==4 &&
         g.n_head_kv==2 && g.head_dim==256 && g.n_head==16 &&
         cap<=g.n_head*g.head_dim &&
-        uint64_t(tokens)*sparse_blocks<=kQsaPrefillAttentionBatch*qsa_decode_attn_scratch_floats(cap,shapes) &&
+        score_rows>0 && (score_rows==tokens || !qwen4_env_enabled("STRATA_QWEN4_QSA_FORCE_SCALAR_OVERFLOW")) &&
         qwen4_env_enabled("STRATA_QWEN4_QSA_SPARSE_BATCH");
     if(dynamic_attention_capacity && !identity_batch && !sparse_batch) {
         static bool reported=false;
@@ -2051,11 +2069,28 @@ bool qsa_layer_prefill(const WeightTable& tables,const ModelGeometry& g,int64_t 
             // first unread ID is at W*T-cap*(T-r) >= W*r, safe for gate writes.
             sparse_ids=reinterpret_cast<int32_t*>(scratch.gated_tile+size_t(tokens)*(g.n_head*g.head_dim-cap));
             stage_mark_begin(layer,16,stream);
-            qsa_block_scores(st.idx_pooled,st.idx_dead,iq,scratch.steps,tokens,sparse_blocks,shapes,
-                             scratch.attn_scratch,stream,sparse_blocks);
-            qsa_block_topk(scratch.attn_scratch,scratch.steps,tokens,sparse_blocks,cap,shapes,sparse_ids,stream);
+            // Each query's step retains its own causal frontier. Consume the
+            // scores before reusing the same buffer on this stream. The IDs
+            // for all rows remain live until the attention pass below.
+            for(int first=0; first<tokens; first+=score_rows) {
+                const int count=std::min(score_rows,tokens-first);
+                const int64_t stride=(pos+first+count)/shapes.idx_block+1;
+                const auto* steps=scratch.steps+size_t(first)*kStepCount;
+                qsa_block_scores(st.idx_pooled,st.idx_dead,iq+size_t(first)*heads*dim,steps,count,stride,
+                                 shapes,scratch.attn_scratch,stream,stride);
+                qsa_block_topk(scratch.attn_scratch,steps,count,stride,cap,shapes,
+                               sparse_ids+size_t(first)*cap,stream);
+            }
             stage_mark_end(layer,16,stream);
             stage_mark_end(layer,34,stream);
+            if(score_rows<tokens && tokens==kQsaPrefillTileMax) {
+                static thread_local int previous=0;
+                if(previous!=score_rows) {
+                    previous=score_rows;
+                    std::fprintf(stderr,"QSA sparse score split: pos=%lld tile=%d rows=%d blocks=%lld\n",
+                                 (long long)pos,tokens,score_rows,(long long)sparse_blocks);
+                }
+            }
             static bool reported=false;
             if(!reported) {
                 std::fprintf(stderr,"QSA sparse batch: pos=%lld rows=%d blocks=%lld cap=%lld\n",
@@ -2496,20 +2531,29 @@ bool lm_head(const WeightTable& tables, const ModelGeometry& g, const BlockBuffe
                           g.n_embd, wo->ne1, "output.weight", stream, err, bb.mixed);
 }
 // ================================ ONE WHOLE BLOCK ================================
-uint64_t block_buffers_bytes(const ModelGeometry& g) {    const strata::kernels::GrShapes s{g.n_embd, g.hc, g.hc_lr};    uint64_t n = 0;    n += (uint64_t) g.hc * g.n_embd * 4;
-// R
-n += (uint64_t) g.n_embd * 4;
-// mixed
-n += (uint64_t) g.n_embd * 4;
-// block_out
-n += (uint64_t) g.hc * 4;
-// inject
-n += (uint64_t) g.hc * 4 * 2 + 32;
-// inject2, gr_rs
-n += q8k_bytes(g.n_embd);
-// head_q8k
-n += strata::kernels::gr_workspace_bytes(s);    return align_up16(n) + 256;}
-uint64_t block_buffers_init(const ModelGeometry& g, void* base, BlockBuffers& b) {    const strata::kernels::GrShapes s{g.n_embd, g.hc, g.hc_lr};    Cursor c{(uint8_t*) base};    b.R = c.take<float>((uint64_t) g.hc * g.n_embd);    b.mixed = c.take<float>((uint64_t) g.n_embd);    b.block_out = c.take<float>((uint64_t) g.n_embd);    b.inject = c.take<float>((uint64_t) g.hc);    b.inject2 = c.take<float>((uint64_t) g.hc);    b.gr_rs = c.take<float>((uint64_t) g.hc);    b.head_q8k = c.take_bytes(q8k_bytes(g.n_embd));    uint8_t* grw = c.take_bytes(strata::kernels::gr_workspace_bytes(s));    strata::kernels::gr_workspace_init(s, grw, b.gr);    return c.used;}
+uint64_t block_buffers_bytes(const ModelGeometry& g, bool external_gr, bool external_row) {
+    const strata::kernels::GrShapes s{g.n_embd, g.hc, g.hc_lr};
+    uint64_t n = (uint64_t) g.hc * g.n_embd * 4;  // R
+    if(!external_row) n += (uint64_t) g.n_embd * 4 * 2;  // mixed, block_out
+    n += (uint64_t) g.hc * 4 * 3 + 32;            // inject, inject2, gr_rs
+    if(!external_row) n += q8k_bytes(g.n_embd);
+    if(!external_gr) n += strata::kernels::gr_workspace_bytes(s);
+    return align_up16(n) + 256;
+}
+uint64_t block_buffers_init(const ModelGeometry& g, void* base, BlockBuffers& b, void* external_gr, const PromptRowScratch* row) {
+    const strata::kernels::GrShapes s{g.n_embd, g.hc, g.hc_lr};
+    Cursor c{static_cast<uint8_t*>(base)};
+    b.R = c.take<float>((uint64_t) g.hc * g.n_embd);
+    b.mixed = row ? row->mixed : c.take<float>(g.n_embd);
+    b.block_out = row ? row->block_out : c.take<float>(g.n_embd);
+    b.inject = c.take<float>(g.hc);
+    b.inject2 = c.take<float>(g.hc);
+    b.gr_rs = c.take<float>(g.hc);
+    b.head_q8k = row ? row->head_q8k : c.take_bytes(q8k_bytes(g.n_embd));
+    void* grw = external_gr ? external_gr : c.take_bytes(strata::kernels::gr_workspace_bytes(s));
+    strata::kernels::gr_workspace_init(s, grw, b.gr);
+    return c.used;
+}
 // ---- THE HALF-LEVEL C1 ORACLE.  `dump` is a HOST buffer of `2 * n_embd + 2 * hc + n_head * head_dim` floats
 // per layer; this enqueues one slice of it as a device-to-host copy.  **IT RUNS INSIDE THE CAPTURE**, which is
 // the point: the copy becomes a node of that layer's graph and replays with it, so the layer functions stay one
@@ -2735,14 +2779,18 @@ static bool mixer_prefill_inputs(const WeightTable& tables,const ModelGeometry& 
         const auto* up_weight=v.get("hc_attn_up.weight");
         const auto* up=static_cast<const uint16_t*>(up_weight->data);
         const auto* inject=static_cast<const uint16_t*>(v.get("hc_attn_inject.weight")->data);
+        // The direct mixer consumes only the dense tile. FFN produces
+        // fresh mixed rows after this mixer finishes on the same stream.
+        const bool single_write=direct_input && qwen4_env_enabled("STRATA_QWEN4_PHASE_ARENA");
         std::array<GrReadMultiArgs,kGrDenseMaxRows> args{};
         for(int t=0;t<tokens;++t) {
-            args[t].R=bb[t].R; args[t].ws=bb[t].gr; args[t].mixed=bb[t].mixed; args[t].inject=bb[t].inject;
+            args[t].R=bb[t].R; args[t].ws=bb[t].gr; args[t].inject=bb[t].inject;
+            args[t].mixed=single_write?mixed+size_t(t)*g.n_embd:bb[t].mixed;
         }
         stage_mark_begin(layer,33,stream);
         try {
             if (dense_active) gr_read_dense_prefill(args.data(),tokens,norm,down,up,inject,*dense,stream,
-                direct_input?mixed:nullptr,up_weight->native_data,
+                direct_input && !single_write?mixed:nullptr,up_weight->native_data,
                 v.get("hc_attn_down.weight")->native_type==8?v.get("hc_attn_down.weight")->native_data:nullptr,up_weight->native_type);
             else gr_read_multi(args.data(),tokens,norm,down,up,inject,1e-6f,{g.n_embd,g.hc,g.hc_lr},stream);
         } catch(const std::exception& e) {

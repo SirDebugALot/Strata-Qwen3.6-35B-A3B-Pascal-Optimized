@@ -25,14 +25,18 @@ public:
     void materialize_hc(void* stream,bool skip_up=false,bool skip_down=false) const;
     // Packed decode reads native_data. Unbind the prompt-only expansion
     // while its storage is released and refresh both views on the next turn.
-    void bind_hc_up_scratch(uint16_t* base) {
+    void bind_hc_up_scratch(uint16_t* base) { bind_hc_scratch(base,0); }
+    void bind_hc_down_scratch(uint16_t* base) { bind_hc_scratch(base,2); }
+private:
+    void bind_hc_scratch(uint16_t* base,size_t offset) {
         for(size_t i=0;i<2;++i) {
-            auto& p=packed_hc_[i];
+            auto& p=packed_hc_[offset+i];
             if(!p.weight) continue;
             p.scratch=base?base+i*kHcMatrixElements:nullptr;
             p.weight->data=p.scratch;
         }
     }
+public:
     /// Qwen4's in-file MTP tail (layer 40) also carries the `nextn.*` head tensors. Expose the
     /// final hyper-connection mixer and the target's `output.weight` under the canonical head names
     /// so `lm_head` can be reused unchanged for the drafter.

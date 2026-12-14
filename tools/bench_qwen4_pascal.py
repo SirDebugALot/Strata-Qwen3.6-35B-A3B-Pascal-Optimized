@@ -19,7 +19,10 @@ sys.path.insert(0, str(ROOT / "serve"))
 import server
 
 
-def fixture(task):
+def fixture(task, limit=16384):
+    # Keep the published 4K–16K fixtures unchanged. The long-context runs
+    # extend the same sequences far enough for a 128K context.
+    extended = limit > 16384
     districts = ("Harbor", "Riverside", "University", "Hillcrest", "Market",
                  "Southbank", "Airport", "West End", "Old Town", "Lakeside")
     if task == "news":
@@ -41,7 +44,7 @@ def fixture(task):
             f"and checking wait times at stop {410+n*3}. The district has requested "
             f"{1+n%5} extra shelters. Those requests will be reviewed separately from "
             "fare policy. No new service hours were authorized by this vote."
-            for n in range(280)
+            for n in range(2200 if extended else 280)
         ]
         return ("Fictional English news article and supporting reporting notes:\n\n",
                 [intro, *entries],
@@ -54,7 +57,7 @@ def fixture(task):
         "Fields are route ID, observed daily trips and missed trips. "
         "These records are examples of upstream data and include duplicated dates.\n"
         f"    ({21+n}, {1100+(n*137)%9400}, {(n*13)%24}),"
-        for n in range(420)
+        for n in range(2200 if extended else 420)
     ]
     return ("Read this synthetic Python module excerpt and write the requested patch.\n\n"
             "```python\n"
@@ -70,7 +73,7 @@ def fixture(task):
 
 
 def prompt_ids(tokenizer, template, task, limit):
-    head, entries, tail = fixture(task)
+    head, entries, tail = fixture(task, limit)
 
     def render(count):
         text = head + "\n\n".join(entries[:count]) + tail

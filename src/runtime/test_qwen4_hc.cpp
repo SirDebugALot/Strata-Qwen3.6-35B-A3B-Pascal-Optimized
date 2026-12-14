@@ -59,12 +59,12 @@ int test(const char* path) {
     std::cout<<"GGUF "<<path<<'\n';
     const auto model=strata::GgufModel::open(path);
     Buffer<uint16_t> up_scratch(2*Qwen4LayerWeights::kHcMatrixElements);
-    auto layer=Qwen4LayerWeights::load_gdn(model,0,up_scratch.p);
     const auto views=strata::runtime::qwen4_layer_views(model,0,true);
     const auto* flag=std::getenv("STRATA_QWEN4_DIRECT_PACKED_HC_DOWN");
     const bool test_down=flag && std::strcmp(flag,"1")==0;
     constexpr size_t q8_bytes=Qwen4LayerWeights::kHcMatrixElements/32*34;
-    Buffer<uint8_t> down_q8(test_down?q8_bytes:1);
+    Buffer<uint16_t> down_scratch(test_down?2*Qwen4LayerWeights::kHcMatrixElements:1);
+    auto layer=Qwen4LayerWeights::load_gdn(model,0,up_scratch.p,test_down?down_scratch.p:nullptr);
     Buffer<float> input(8192),out(Result{}.size());
     Buffer<uint8_t> scratch(gr_workspace_bytes(shape));
     GrWorkspace ws;
@@ -81,12 +81,13 @@ int test(const char* path) {
             return *w;
         };
         const auto* norm=static_cast<const float*>(get("norm").data);
-        const auto* down=static_cast<const uint16_t*>(get("down").data);
+        const auto& down=get("down");
         if(test_down) {
             const auto& view=prefix=="blk.0.hc_attn_" ? views.attn_down : views.ffn_down;
             if(view.type!=8 || view.row_bytes*view.output_rows!=q8_bytes)
                 throw std::runtime_error(prefix+"down requires Q8_0 to test packed down");
-            check(cudaMemcpy(down_q8.p,view.data,q8_bytes,cudaMemcpyHostToDevice));
+            if(!down.native_data || down.native_type!=8)
+                throw std::runtime_error(prefix+"packed Q8_0 view missing");
         }
         const auto* inject=static_cast<const uint16_t*>(get("inject").data);
         const auto& up=get("up");
@@ -102,9 +103,9 @@ int test(const char* path) {
         for (float& x:residual) x=sample(rng);
         check(cudaMemcpy(input.p,residual.data(),sizeof(residual),cudaMemcpyHostToDevice));
         auto launch=[&](bool packed) {
-            gr_read(input.p,norm,down,static_cast<const uint16_t*>(up.data),inject,1e-6f,
+            gr_read(input.p,norm,static_cast<const uint16_t*>(down.data),static_cast<const uint16_t*>(up.data),inject,1e-6f,
                     shape,ws,out.p,out.p+2048,nullptr,packed?up.native_data:nullptr,
-                    packed && test_down?down_q8.p:nullptr,up.native_type);
+                    packed && test_down?down.native_data:nullptr,up.native_type);
         };
         auto run=[&](bool packed) {
             Result values;
@@ -123,6 +124,10 @@ int test(const char* path) {
                 check(cudaMemcpy(expected.data(),ws.lq,sizeof(expected),cudaMemcpyDeviceToHost));
             // During decode the cache can own the expansion buffer.
             layer->bind_hc_up_scratch(nullptr);
+            if(test_down) {
+                layer->bind_hc_down_scratch(nullptr);
+                if(down.data) throw std::runtime_error(prefix+"stale down view after loan");
+            }
             const auto direct=run(true);
             if(test_down && !fp32) {
                 check(cudaMemcpy(actual.data(),ws.lq,sizeof(actual),cudaMemcpyDeviceToHost));
@@ -145,6 +150,10 @@ int test(const char* path) {
                 std::cout<<" packed_us="<<ms*1000/400;
             }
             layer->bind_hc_up_scratch(up_scratch.p);
+            if(test_down) {
+                layer->bind_hc_down_scratch(down_scratch.p);
+                if(!down.data) throw std::runtime_error(prefix+"down scratch rebind failed");
+            }
             compare(ref,direct);
             const char* q6_row=std::getenv("STRATA_QWEN4_HC_Q6_ROW");
             if(up.native_type==14 && q6_row && std::strcmp(q6_row,"1")==0 &&

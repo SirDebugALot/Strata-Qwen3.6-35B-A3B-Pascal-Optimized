@@ -918,7 +918,7 @@ __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
 }
 
 #if !defined(__HIPCC__)
-// Qwen4 Q6_K, 2048 inputs per row. A warp reads each 210-byte block in
+// Qwen4 Q6_K, 512 or 2048 inputs per row. A warp reads each 210-byte block in
 // two aligned transactions at the instruction level (32 and 21 dwords).
 // An odd block starts two bytes before its nominal base. Each even block
 // reads two bytes from the paired odd block, so neither edge crosses a
@@ -965,7 +965,7 @@ __launch_bounds__(Rows * WARP, 1)
 __global__ void qwen4_q6_rows(const Q6KBlock* __restrict__ weights,
                               const Q81Block* __restrict__ input,
                               float* __restrict__ out, int n_out) {
-    static_assert(Width == 2048 || Width == 4096);
+    static_assert(Width == 512 || Width == 2048 || Width == 4096);
     constexpr int blocks = Width / QK;
     constexpr int vectors = Width / Q8K * sizeof(Q81Block) / sizeof(uint4);
     __shared__ uint4 tile[vectors];
@@ -988,7 +988,7 @@ __global__ void qwen4_q6_rows(const Q6KBlock* __restrict__ weights,
             // keeps the same alignment for all of its partial sums.
 #if !defined(__HIPCC__)
             if constexpr (Packet) {
-                static_assert(AlignedPairs && Width == 2048);
+                static_assert(AlignedPairs && (Width == 512 || Width == 2048));
                 const auto* row_words = reinterpret_cast<const uint32_t*>(w);
                 if ((group & 1) == 0)
                     partial += q6_q8_packet<false>(row_words, k, x + k * 8, lane);
@@ -3087,7 +3087,7 @@ void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
 
 void native_q6_k_mmvq_rows(const void* weights, const void* x_q8_1, float* y,
                            int n_in, int n_out, int rows_per_block, void* stream) {
-    if ((n_in != 2048 && n_in != 4096) || n_out <= 0 ||
+    if ((n_in != 512 && n_in != 2048 && n_in != 4096) || n_out <= 0 ||
         (rows_per_block != 4 && rows_per_block != 8) ||
         (reinterpret_cast<std::uintptr_t>(x_q8_1) & 15))
         throw std::invalid_argument("invalid Q6_K decode dimensions or Q8_1 alignment");
@@ -3105,6 +3105,23 @@ void native_q6_k_mmvq_rows(const void* weights, const void* x_q8_1, float* y,
         return v && std::strcmp(v, "1") == 0;
     }();
     const bool pairs = aligned && !(reinterpret_cast<std::uintptr_t>(weights) & 3);
+    if (n_in == 512) {
+        // The shared down matrix has exactly two Q6 blocks per row. Keep
+        // the small-K kernel's two ordered partials in one warp rather
+        // than reducing them through shared memory with two idle warps.
+#if !defined(__HIPCC__)
+        if (!(reinterpret_cast<std::uintptr_t>(weights) & 3)) {
+            if (rows_per_block == 8) qwen4_q6_rows<8,512,true,true><<<blocks,threads,0,s>>>(w,x,y,n_out);
+            else qwen4_q6_rows<4,512,true,true><<<blocks,threads,0,s>>>(w,x,y,n_out);
+        } else
+#endif
+        {
+            if (rows_per_block == 8) qwen4_q6_rows<8,512><<<blocks,threads,0,s>>>(w,x,y,n_out);
+            else qwen4_q6_rows<4,512><<<blocks,threads,0,s>>>(w,x,y,n_out);
+        }
+        launch_check();
+        return;
+    }
 #if !defined(__HIPCC__)
     static const int packet = [] {
         const char* v = std::getenv("STRATA_QWEN4_Q6K_PACKET");
@@ -3152,9 +3169,23 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
         const char* option = std::getenv("STRATA_QWEN4_Q6K_ROWS");
         return option && !std::strcmp(option, "8") ? 8 : option && !std::strcmp(option, "4") ? 4 : 0;
     }();
+    static const int shared_rows = [] {
+        const char* v = std::getenv("STRATA_QWEN4_Q6K_SHAPE_ROWS");
+        if (v && !std::strcmp(v, "auto")) return -1;
+        return v && !std::strcmp(v, "1") ? 8 : v && !std::strcmp(v, "4") ? 4 : 0;
+    }();
+    // On SM61 the short down projection and wider QSA output prefer
+    // four rows per CTA, while the adjacent gate/up pair prefers eight.
+    if (shared_rows && ncols == 1 && ((n_in == 2048 && n_out == 1024) || (n_in == 512 && n_out == 2048)) &&
+        !(reinterpret_cast<std::uintptr_t>(x_q8_1) & 15)) {
+        const int batch = shared_rows < 0 ? (n_in == 512 ? 4 : 8) : shared_rows;
+        native_q6_k_mmvq_rows(weights, x_q8_1, y, n_in, n_out, batch, stream);
+        return;
+    }
     if (rows && ncols == 1 && ((n_in == 2048 && (n_out == 248320 || n_out == 8192 || n_out == 512)) ||
                               (n_in == 4096 && n_out == 2048)) && !(reinterpret_cast<std::uintptr_t>(x_q8_1) & 15)) {
-        native_q6_k_mmvq_rows(weights, x_q8_1, y, n_in, n_out, rows, stream);
+        const int batch = shared_rows < 0 && n_in == 4096 ? 4 : rows;
+        native_q6_k_mmvq_rows(weights, x_q8_1, y, n_in, n_out, batch, stream);
         return;
     }
 #endif

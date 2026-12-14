@@ -32,6 +32,7 @@
 
 #include <cmath>
 #include <climits>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <cstdlib>
@@ -413,14 +414,27 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     // gate and up projections, then silu(gate) * up in place in `gate`
     if (native_gate || native_up)
         native_quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, stream);
-    if (native_gate)
-        native_mmvq(native->gate_type, native->gate_data, native->q8_1, gate, (int) n_embd, (int) n_ff, 1, stream);
-    else
-        gemv(gate_form, gate_codes, gate_scales, gate_off, x_q8_0, x_q8k, gate, n_embd, n_ff);
-    if (native_up)
-        native_mmvq(native->up_type, native->up_data, native->q8_1, up, (int) n_embd, (int) n_ff, 1, stream);
-    else
-        gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
+    static const bool pair_q6 = [] {
+        const char* v = std::getenv("STRATA_QWEN4_Q6K_SHAPE_ROWS");
+        return v && (!std::strcmp(v, "auto") || !std::strcmp(v, "1") || !std::strcmp(v, "4"));
+    }();
+    // For adjacent native Q6_K weights, the two projections are one
+    // 1024-row matrix. The existing scratch holds both outputs in order.
+    if (pair_q6 && native_gate && native_up && native->gate_type == 14 && native->up_type == 14 &&
+        n_embd == 2048 && n_ff == 512 && up == gate + n_ff &&
+        reinterpret_cast<std::uintptr_t>(native->up_data) == reinterpret_cast<std::uintptr_t>(native->gate_data) +
+            native_mmvq_weight_bytes(14, 2048, 512)) {
+        native_mmvq(14, native->gate_data, native->q8_1, gate, 2048, 1024, 1, stream);
+    } else {
+        if (native_gate)
+            native_mmvq(native->gate_type, native->gate_data, native->q8_1, gate, (int) n_embd, (int) n_ff, 1, stream);
+        else
+            gemv(gate_form, gate_codes, gate_scales, gate_off, x_q8_0, x_q8k, gate, n_embd, n_ff);
+        if (native_up)
+            native_mmvq(native->up_type, native->up_data, native->q8_1, up, (int) n_embd, (int) n_ff, 1, stream);
+        else
+            gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
+    }
     if (native_projection)
         native_swiglu_kernel<<<g_ff, THREADS, 0, (cudaStream_t) stream>>>(gate, up, gate, (int) n_ff);
     else

@@ -6,6 +6,23 @@
 
 namespace strata::runtime {
 
+// Three independent, contiguous scratch regions. The output head is
+// restored before sampling, so none may hold residuals or logits.
+struct Qwen4PromptLoan {
+    size_t parts=0, gate=0, packed=0;
+    size_t bytes() const { return parts+gate+packed; }
+    static Qwen4PromptLoan fit(size_t budget,size_t parts,size_t gate,size_t packed) {
+        Qwen4PromptLoan best{};
+        // Check every subset since the largest buffer may not fit.
+        for(unsigned mask=1;mask<8;++mask) {
+            Qwen4PromptLoan p{mask&1 ? parts : 0, mask&2 ? gate : 0, mask&4 ? packed : 0};
+            if(p.parts>budget || p.gate>budget-p.parts || p.packed>budget-p.parts-p.gate) continue;
+            if(p.bytes()>best.bytes()) best=p;
+        }
+        return best;
+    }
+};
+
 enum class Qwen4Display { Unknown, Active, Inactive };
 inline size_t qwen4_reserve_mib(Qwen4Display display, bool specified, int requested) {
     if (specified) {
@@ -51,22 +68,55 @@ struct Qwen4CachePlan {
         return mib == -1 ? bytes : std::min(bytes, memory_mib_bytes(mib));
     }
     static size_t prompt_room(size_t available, size_t reserve, size_t reclaim=0) {
-        const size_t guard=std::max(reserve,size_t(96)*memory_mib);
+        // Allow for CUDA allocation granularity in addition to the user's
+        // reserve. The 4K-row MMQ arena cost ~40 MiB above its tensor plan.
+        const size_t guard=std::max(checked_memory_sum(reserve,48*memory_mib),size_t(96)*memory_mib);
         const size_t room=available-std::min(available,guard);
         return room-std::min(room,reclaim);
     }
+    // A resident layer needs one INT8 pool. Before the first spill there is
+    // no staging cost. During growth the previous layer allocation survives
+    // until its replacement is copied, before the prompt workspace goes live.
+    static size_t gpu_kv_layers(size_t room, size_t current, size_t pool,
+                                size_t prior, size_t preferred_workspace, size_t staged_workspace) {
+        if(!pool || !current) return current;
+        const auto fit=[&](size_t arena) {
+            const size_t transient=std::max(prior,arena);
+            return room>transient?std::min(current,(room-transient)/pool):size_t(0);
+        };
+        // A useful smaller tile is preferable to moving KV out of VRAM.
+        // Once spill is necessary, budget the full requested tile with staging.
+        if(fit(preferred_workspace)==current) return current;
+        return fit(staged_workspace);
+    }
     // A wider GGUF can fit with a smaller prompt workspace. Leave the
     // configured maximum untouched for later turns. Prefer a full tile, then
-    // 128-row multiples, and finally smaller tiles for a tight device.
+    // 1K multiples on large cards, 128-row multiples below 4K and finally
+    // smaller tiles. The workspace can shrink at a head-loan boundary, so
+    // do not assume the byte estimate is monotonic.
     template<class Estimate>
     static int fit_rows(int requested, int minimum, size_t available, Estimate bytes) {
         if (requested<=minimum || bytes(requested)<=available) return requested;
         int n=requested;
         while (n>minimum) {
-            n=std::max(minimum,n>128 ? ((n-1)/128)*128 : n/2);
+            const int step=n>4096?1024:128;
+            n=std::max(minimum,n>128 ? ((n-1)/step)*step : n/2);
             if (bytes(n)<=available) return n;
         }
         return minimum;
+    }
+    // A 1K stride can miss the last 128-row increment that removes an
+    // entire trip through the model. Keep the coarse tile otherwise. Probe
+    // all intermediate sizes since the head loan is discontinuous.
+    template<class Estimate>
+    static int fit_passes(int unread, int requested, int coarse, size_t available, Estimate bytes) {
+        if(coarse<4096 || requested<=coarse || unread<=coarse) return coarse;
+        const auto passes=[&](int n){ return (unread-1)/n+1; };
+        int best=coarse;
+        for(int n=coarse+128; n<requested && n<coarse+1024; n+=128) {
+            if(passes(n)<passes(best) && bytes(n)<=available) best=n;
+        }
+        return best;
     }
     // Free VRAM already excludes the resident pages. Reclaim a prospective
     // workspace's shortfall once, not again on every sample of WDDM free bytes.

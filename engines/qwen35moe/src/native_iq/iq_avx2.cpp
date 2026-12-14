@@ -463,6 +463,24 @@ template <> struct Fmt32<222> : CompactFmt32<22> {};
 template <> struct Fmt32<321> : CompactFmt32<121> {};
 template <> struct Fmt32<322> : CompactFmt32<122> {};
 
+// Each IQ3_XXS dword carries four 7-bit even-sign codes, followed by the scale.
+// Spread all 32 codes at once and recover the high bit with two register LUTs.
+// This removes the eight 64-bit sign gathers in a 256-weight block.
+STRATA_COMPACT_INLINE __m256i qwen4_even_sign_bytes(const uint8_t* p) {
+    const auto words = _mm256_loadu_si256((const __m256i*)p);
+    // Select [0..13] and [14..27] into bits [0..13] of successive words.
+    const auto pairs = _mm256_blend_epi16(words, _mm256_slli_epi32(words, 2), 0xaa);
+    const auto bytes = _mm256_blendv_epi8(pairs, _mm256_slli_epi16(pairs, 1), _mm256_set1_epi16(-256));
+    const auto codes = _mm256_and_si256(bytes, _mm256_set1_epi8(127));
+    constexpr char bit = static_cast<char>(0x80);
+    const auto parity = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(0,bit,bit,0,bit,0,0,bit,bit,0,0,bit,0,bit,bit,0));
+    // The low nibble shuffle can use codes directly because bit 7 is clear.
+    const auto high = _mm256_and_si256(_mm256_srli_epi16(codes, 4), _mm256_set1_epi8(7));
+    return _mm256_or_si256(codes, _mm256_xor_si256(_mm256_shuffle_epi8(parity, codes),
+                                                   _mm256_shuffle_epi8(parity, high)));
+}
+
 // Qwen4 NT=1 decode. Keep the eight sub-blocks independent until integer reduction.
 // All indices are compile-time offsets so MSVC can fold the shift counts and memory
 // operands without a temporary array or an inner loop. Float scaling is unchanged.
@@ -492,6 +510,19 @@ STRATA_COMPACT_INLINE __m256i qwen4_dot32(const uint8_t* b, const int8_t* y, __m
         g = _mm256_i32gather_epi32((const int*) iq3s_grid, _mm256_cvtepu16_epi32(idx), 4);
         sgn = sgn_vec_at(b + 74 + 4 * H);
         sc = scale_vec(scale_vecs.s32[(b[106 + H / 2] >> (4 * (H & 1))) & 15]);
+    } else if constexpr (TY == 118) {
+        const auto q = _mm_loadl_epi64((const __m128i*) (b + 2 + 8 * H));
+        g = _mm256_i32gather_epi32((const int*) iq3xxs_grid, _mm256_cvtepu8_epi32(q), 4);
+        // For this format the per-block vector holds the unpacked sign bytes.
+        const auto signs = _mm256_permute2x128_si256(scales, scales, H < 4 ? 0x00 : 0x11);
+        constexpr int k = 4 * (H & 3);
+        const auto spread = _mm256_shuffle_epi8(signs, _mm256_setr_epi64x(
+            0x0101010101010101LL*k, 0x0101010101010101LL*(k+1),
+            0x0101010101010101LL*(k+2), 0x0101010101010101LL*(k+3)));
+        // VPSIGNB needs only the sign. 127 + any single bit is negative.
+        const auto mask = _mm256_set1_epi64x((long long) 0x8040201008040201ull);
+        sgn = _mm256_add_epi8(_mm256_and_si256(spread, mask), _mm256_set1_epi8(127));
+        sc = sc32(2 * (int)(b[69 + 4 * H] >> 4) + 1);
     } else {
         static_assert(TY == 18, "expected IQ3_XXS");
         Fmt32<118>::decode(b, H / 2, H & 1, g, sgn, sc);
@@ -512,6 +543,7 @@ static void qwen4_single_iq_rows(const uint8_t* w, size_t row_bytes, int blocks,
             rows_ahead(b, pf);
             const auto* x = y[i].nat;
             __m256i scales = _mm256_setzero_si256();
+            if constexpr (TY == 118) scales = qwen4_even_sign_bytes(b + 66);
             if constexpr (TY == 23 && VectorScales) {
                 // Unpack all eight signed 6-bit IQ4_XS scales together. Each dword then
                 // holds the same signed 16-bit value twice for the VPMADDWD broadcast.
@@ -797,7 +829,14 @@ void iq256_qwen4_rows(int type, const uint8_t* w, size_t row_bytes, int n, const
     if (enabled && nt == 1) {
         const auto* y = static_cast<const sq::Q8K*>(act[0]);
         switch (type) {
-            case 18: return qwen4_single_iq_rows<18>(w, row_bytes, n / QK_K, y, out[0], r0, r1);
+            case 18: {
+                static const bool vector_signs = [] {
+                    const char* v = std::getenv("STRATA_QWEN4_IQ3XXS_SIGNS");
+                    return v && std::strcmp(v, "1") == 0;
+                }();
+                if (vector_signs) return qwen4_single_iq_rows<118>(w, row_bytes, n / QK_K, y, out[0], r0, r1);
+                return qwen4_single_iq_rows<18>(w, row_bytes, n / QK_K, y, out[0], r0, r1);
+            }
             case 21: return qwen4_single_iq_rows<21>(w, row_bytes, n / QK_K, y, out[0], r0, r1);
             case 23: {
                 static const bool vector_scales = [] {

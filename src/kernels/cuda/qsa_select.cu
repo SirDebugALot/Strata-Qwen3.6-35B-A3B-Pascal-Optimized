@@ -345,7 +345,7 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     return r;
 }
 
-template<int TK_T, int TK_PER>
+template<int TK_T, int TK_PER, bool WarpScan = (TK_T == 256)>
 __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __restrict__ scores,
                                                               const int32_t* __restrict__ steps, int64_t max_blocks,
                                                               int64_t cap, int32_t* __restrict__ ids) {
@@ -390,8 +390,8 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
             hist[0][t] = s;
         }
         __syncthreads();
-        if constexpr (TK_T == 256) {
-            // Eight warps suffice for shorter lists of blocks.
+        if constexpr (WarpScan) {
+            // The folded histogram always has 256 bins, independent of TK_T.
             // Warp zero scans the histogram high to low in 32 groups of
             // eight digits. Only the group containing the threshold writes.
             if (warp == 0) {
@@ -462,6 +462,132 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
 }
 
 
+// Long prefill has enough independent queries for one CTA per score row.
+// Use three coalesced passes over complete blocks instead of retaining up to
+// 33 strided keys per thread. Each histogram counts cells, including the
+// incomplete final block. The threshold stays a full 32-bit order_key.
+constexpr int RADIX_THREADS = 512;
+constexpr int RADIX_BINS = 4096;
+constexpr int REFINE_BINS = 1024;
+constexpr int CANDIDATES = RADIX_BINS - REFINE_BINS;
+struct Digit { int value, above, weight; };
+
+template<int Bins>
+__device__ __forceinline__ void pick_digit(const int* hist, int above, int width,
+                                          int* scan, Digit& result) {
+    constexpr int per = Bins/RADIX_THREADS;
+    const int hi = Bins-1-threadIdx.x*per;
+    int sum = 0;
+#pragma unroll
+    for (int j=0; j<per; ++j) sum += hist[hi-j];
+    int total;
+    int before = above + block_excl_scan(sum,scan,total);
+    if (before<width && before+sum>=width) {
+        int d = hi;
+        while (d>hi-per+1 && before+hist[d]<width) before += hist[d--];
+        result = {d,before,hist[d]};
+    }
+    __syncthreads();
+}
+
+__global__ void __launch_bounds__(RADIX_THREADS)
+block_topk_radix_kernel(const float* __restrict__ scores,const int32_t* __restrict__ steps,
+                        int64_t pitch,int64_t cap,int32_t* __restrict__ ids) {
+    const int t=threadIdx.x, lane=t&31;
+    const int32_t* st=steps+blockIdx.x*kStepCount;
+    const int cells=st[kStepNKv], blocks=st[kStepNBid], width=st[kStepWidth];
+    int32_t* out=ids+blockIdx.x*cap;
+    if (cells<=width) {
+        for (int j=t; j<cells; j+=RADIX_THREADS) out[j]=j;
+        return;
+    }
+    const float* sc=scores+blockIdx.x*pitch;
+    const int tail=cells-blocks*R;
+    const uint32_t last=tail ? order_key(sc[blocks]) : 0u;
+    __shared__ int hist[RADIX_BINS], scan[33], count;
+    __shared__ Digit digit;
+    for (int j=t; j<RADIX_BINS; j+=RADIX_THREADS) hist[j]=0;
+    if (t==0) count=0;
+    __syncthreads();
+    for (int b=t; b<blocks; b+=RADIX_THREADS)
+        atomicAdd(hist+(order_key(sc[b])>>20),R);
+    if (t==0 && tail) atomicAdd(hist+(last>>20),tail);
+    __syncthreads();
+    pick_digit<RADIX_BINS>(hist,0,width,scan,digit);
+    uint32_t prefix=uint32_t(digit.value)<<20;
+    int above=digit.above;
+    // The coarse bucket's weight bounds its number of complete blocks.
+    // For concentrated scores (including all ties) use an extra coalesced
+    // load rather than truncating the set or sending the row back to CPU.
+    const bool compact=digit.weight<=R*CANDIDATES;
+    int* candidates=hist+REFINE_BINS;
+#pragma unroll
+    for (int shift=10; shift>=0; shift-=10) {
+        for (int j=t; j<REFINE_BINS; j+=RADIX_THREADS) hist[j]=0;
+        __syncthreads();
+        const bool from_shared=compact && shift==0;
+        const int size=from_shared ? count : blocks;
+        for (int b=t; b<size; b+=RADIX_THREADS) {
+            const uint32_t k=from_shared ? uint32_t(candidates[b]) : order_key(sc[b]);
+            if (((k^prefix)>>(shift+10))!=0) continue;
+            if (compact && shift==10) candidates[atomicAdd(&count,1)]=int(k);
+            atomicAdd(hist+((k>>shift)&1023),R);
+        }
+        if (t==0 && tail && ((last^prefix)>>(shift+10))==0)
+            atomicAdd(hist+((last>>shift)&1023),tail);
+        __syncthreads();
+        pick_digit<REFINE_BINS>(hist,above,width,scan,digit);
+        prefix |= uint32_t(digit.value)<<shift;
+        above=digit.above;
+    }
+
+    // Reuse the histogram for one greater/equal ballot pair per 32
+    // adjacent blocks. The final scan operates in ascending index order.
+    constexpr int groups=(DECODE_THREADS*DECODE_KEYS+31)/32;
+    constexpr int per=(groups+RADIX_THREADS-1)/RADIX_THREADS;
+    static_assert(2*groups<=RADIX_BINS && groups*32<65536);
+    const int n=(blocks+31)/32;
+    for (int i=t/32; i<n; i+=RADIX_THREADS/32) {
+        const int b=i*32+lane;
+        const uint32_t k=b<blocks ? order_key(sc[b]) : 0u;
+        const unsigned gt=__ballot_sync(0xffffffffu,b<blocks && k>prefix);
+        const unsigned eq=__ballot_sync(0xffffffffu,b<blocks && k==prefix);
+        if (!lane) { hist[2*i]=int(gt); hist[2*i+1]=int(eq); }
+    }
+    __syncthreads();
+    const int begin=per*t, end=min(begin+per,n);
+    int counts=0;
+    // Equal blocks fit the low 16 bits. Strictly greater blocks are
+    // bounded by the 2051-cell selection width, so neither field carries.
+    for (int i=begin; i<end; ++i)
+        counts+=(__popc(hist[2*i])<<16)+__popc(hist[2*i+1]);
+    int total;
+    const int prior=block_excl_scan(counts,scan,total);
+    const int budget=width-above;
+    const int eq_before=(prior&65535)*R;
+    int left=max(0,budget-eq_before);
+    int pos=(prior>>16)*R+min(budget,eq_before);
+    for (int i=begin; i<end; ++i) {
+        const unsigned high=hist[2*i], equal=hist[2*i+1];
+        unsigned mask=high | (left ? equal : 0u);
+        while (mask) {
+            const int bit=__ffs(mask)-1;
+            const bool tied=(equal&(1u<<bit))!=0;
+            const int take=tied ? min(left,R) : R;
+            for (int j=0; j<take; ++j) out[pos++]=(i*32+bit)*R+j;
+            mask &= mask-1;
+            if (tied) left-=take;
+            if (!left) mask &= high;
+        }
+    }
+    // The incomplete block is always last in cell order, including when
+    // its key ties the threshold. Give it exactly the remaining cells.
+    if (t==0) {
+        const int full=(total>>16)*R+min(budget,(total&65535)*R);
+        for (int j=0; j<width-full; ++j) out[full+j]=blocks*R+j;
+    }
+}
+
 // Block scores with every key block read ONCE for all of a call's queries (block_scores_kernel's grid is
 // (max_blocks / 8) x nq: ~24,600 mostly-idle blocks per layer at a decode window, each key re-read per query).  A fixed
 // grid strides over the blocks; per (block, query) the same arithmetic in the same order as block_scores_kernel.
@@ -518,6 +644,95 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(co
         }
     }
 }
+// A row of the indexer is four independent dot products followed by
+// ReLU and a sum. A subgroup keeps one full key in registers. Its lanes
+// reproduce the old 32-lane XOR tree, starting with the exact same float4
+// products. At Lanes=4 the 16, 8 and 4 exchanges become local additions.
+// Each shared query fragment broadcasts to eight subgroups in a warp.
+__device__ __forceinline__ float score_fragment(float4 k, float4 q) {
+    return k.x*q.x + k.y*q.y + k.z*q.z + k.w*q.w;
+}
+
+template<int Lanes>
+__global__ void __launch_bounds__(SCORE_WARPS * 32)
+block_scores_strip_kernel(const float4* __restrict__ pooled, const float4* __restrict__ dead,
+                          const float4* __restrict__ q_idx, const int32_t* __restrict__ steps,
+                          int count, int64_t pitch, int reach, float* __restrict__ out) {
+    static_assert(Lanes == 2 || Lanes == 4);
+    constexpr int Strips = 32/Lanes, KeysPerWarp = 32/Lanes;
+    constexpr int Query = IDX_HEADS * (IDX_DIM/4);
+    const int first = blockIdx.y * MQ;
+    const int nq = min(MQ, count-first);
+    const int t = threadIdx.x;
+    const int global = blockIdx.x * blockDim.x + t;
+    const int threads = gridDim.x * blockDim.x;
+    out += first*pitch;
+    __shared__ float4 qs[MQ * Query];
+    __shared__ int nkv[MQ];
+    for (int i=t; i<nq*Query; i+=SCORE_WARPS*32)
+        qs[i] = q_idx[first*Query+i];
+    if (t<nq) nkv[t] = steps[(first+t)*kStepCount + kStepNKv];
+    __syncthreads();
+
+    // Round the common completed prefix down to a full warp. All lanes
+    // participate in every shuffle even on a partial final query tile.
+    int common = reach;
+    for (int i=0; i<nq; ++i) common = min(common, nkv[i]/R);
+    common -= common % KeysPerWarp;
+    const int sub = t & (Lanes-1);
+    for (int b=global/Lanes; b<common; b+=threads/Lanes) {
+        float4 key[Strips];
+#pragma unroll
+        for (int j=0; j<Strips; ++j)
+            key[j] = pooled[b*32+j*Lanes+sub];
+#pragma unroll 1
+        for (int qi=0; qi<nq; ++qi) {
+            float score=0.f;
+#pragma unroll
+            for (int h=0; h<IDX_HEADS; ++h) {
+                const float4* q=qs+qi*Query+h*32+sub;
+                float d[Strips/2];
+#pragma unroll
+                for (int j=0; j<Strips/2; ++j)
+                    d[j] = score_fragment(key[j],q[j*Lanes]) +
+                           score_fragment(key[j+Strips/2],q[j*Lanes+16]);
+                if constexpr (Lanes==2) {
+#pragma unroll
+                    for (int j=0; j<4; ++j) d[j] += d[j+4];
+                }
+                float v=(d[0]+d[2])+(d[1]+d[3]);
+#pragma unroll
+                for (int o=Lanes/2; o; o>>=1)
+                    v += __shfl_xor_sync(0xffffffffu,v,o);
+                score += v>0.f ? v : 0.f;
+            }
+            if (!sub) out[qi*pitch+b] = score;
+        }
+    }
+
+    // Only a few blocks near the causal frontier need the full-warp
+    // path. At n_bid the pooled key can be absent or from a future row.
+    const int lane = t&31;
+    for (int b=common+global/32; b<reach; b+=threads/32) {
+        for (int qi=0; qi<nq; ++qi) {
+            const int n_bid=nkv[qi]/R;
+            if (b>n_bid) continue;
+            const float4 key = b==n_bid ? dead[lane] : pooled[b*32+lane];
+            float score=0.f;
+#pragma unroll
+            for (int h=0; h<IDX_HEADS; ++h) {
+                float d=score_fragment(key,qs[qi*Query+h*32+lane]);
+#pragma unroll
+                for (int o=16; o; o>>=1) d+=__shfl_xor_sync(0xffffffffu,d,o);
+                score+=d>0.f ? d : 0.f;
+            }
+            if (!lane) {
+                if (b==n_bid && nkv[qi]%R) score+=1e9f;
+                out[qi*pitch+b]=score;
+            }
+        }
+    }
+}
 }  // namespace
 
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
@@ -529,6 +744,26 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     }
     // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid (C-1)
     static const bool multi = [] { const char* v = std::getenv("STRATA_SCORES_MULTI"); return v == nullptr || std::atoi(v) != 0; }();
+    const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+    static const int strip = [] {
+        const char* v = std::getenv("STRATA_QWEN4_QSA_STRIP_SCORE");
+        return v && (v[0]=='1' || v[0]=='2') && !v[1] ? v[0]-'0' : 0;
+    }();
+    if (multi && strip && active_blocks > 0 && reach > 4097 && reach <= 0x03ffffff && nq > 1) {
+        const dim3 tiles(96, (unsigned)((nq + MQ - 1) / MQ));
+        const auto* keys = reinterpret_cast<const float4*>(pooled);
+        const auto* tail = reinterpret_cast<const float4*>(dead);
+        const auto* query = reinterpret_cast<const float4*>(q_idx);
+        if (strip==1)
+            block_scores_strip_kernel<4><<<tiles,SCORE_WARPS*32,0,(cudaStream_t)stream>>>(
+                keys,tail,query,steps,(int)nq,max_blocks,(int)reach,scores);
+        else
+            block_scores_strip_kernel<2><<<tiles,SCORE_WARPS*32,0,(cudaStream_t)stream>>>(
+                keys,tail,query,steps,(int)nq,max_blocks,(int)reach,scores);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores strip: %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
     if (multi && nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
         // A single query stages 2 KiB instead of 16 KiB. 96 CTAs cover
         // 768 blocks on the first pass, then stride over longer contexts.
@@ -543,7 +778,6 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores multi: %s\n", cudaGetErrorString(e)); std::exit(1); }
         return;
     }
-    const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const dim3 grid((unsigned) ((reach + SCORE_WARPS - 1) / SCORE_WARPS), (unsigned) nq);
     block_scores_kernel<<<grid, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, max_blocks,
                                                                               scores);
@@ -625,6 +859,14 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         const auto* v=std::getenv("STRATA_QWEN4_QSA_COMPACT_TOPK");
         return v && v[0]=='1' && !v[1];
     }();
+    static const bool long_prefill=[] {
+        const char* v=std::getenv("STRATA_QWEN4_QSA_LONG_TOPK");
+        return v && v[0]=='1' && !v[1];
+    }();
+    static const bool radix_prefill=[] {
+        const char* v=std::getenv("STRATA_QWEN4_QSA_RADIX_TOPK");
+        return v && v[0]=='1' && !v[1];
+    }();
     // Decode allocates max_cells / 4 + 2 score slots (4098 at 16K).
     // The register capacity, not the prefill cutoff, bounds this variant.
     const bool scalar=nq==1 && scalar_selection_enabled();
@@ -632,6 +874,16 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         block_topk_reg_kernel<256,8><<<(unsigned)nq,256,0,(cudaStream_t)stream>>>(scores, steps, max_blocks, cap, ids);
     else if ((scalar && max_blocks<=256*17) || (compact && nq>=8 && max_blocks<=4097))
         block_topk_reg_kernel<256,17><<<(unsigned)nq,256,0,(cudaStream_t)stream>>>(scores, steps, max_blocks, cap, ids);
+    else if (radix_prefill && nq>MQ && max_blocks>=16384)
+        block_topk_radix_kernel<<<(unsigned)nq,RADIX_THREADS,0,(cudaStream_t)stream>>>(scores,steps,max_blocks,cap,ids);
+    else if (long_prefill && nq>MQ && max_blocks>4097 && max_blocks<=512*33) {
+        // Two 512-thread blocks need the same histogram storage as one
+        // 1024-thread CTA. Keep register capacity sufficient for the tail.
+        if (max_blocks<=512*17)
+            block_topk_reg_kernel<512,17,true><<<(unsigned)nq,512,0,(cudaStream_t)stream>>>(scores, steps, max_blocks, cap, ids);
+        else
+            block_topk_reg_kernel<512,33,true><<<(unsigned)nq,512,0,(cudaStream_t)stream>>>(scores, steps, max_blocks, cap, ids);
+    }
     else
         block_topk_reg_kernel<DECODE_THREADS,DECODE_KEYS><<<(unsigned)nq,DECODE_THREADS,0,(cudaStream_t)stream>>>(scores, steps, max_blocks, cap, ids);
     const cudaError_t e = cudaGetLastError();

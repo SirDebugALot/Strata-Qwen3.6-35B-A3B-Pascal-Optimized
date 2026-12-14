@@ -96,10 +96,10 @@ void gdn_step_sequence(float* state, const float* qkv, const float* gate, const 
 void gdn_step_sequence_chunk32(float* state, const float* qkv, const float* gate, const float* beta,
                                float* output, int tokens, const GdnShapes& shape,
                                float* gcum, float* A, float* P, void* stream);
-// Qwen4 32 heads x 128 channels. Emits one MMQ D4 block per head,
-// in [head,token] order. Only valid for a Q6_K output projection.
+// Qwen4 32 heads x 128 channels. One MMQ block per head in [head,token]
+// order. Use D4 for Q6_K and DS4 (scale and sum) for Q5_K.
 void gdn_out_norm_q8(const float* o, const float* z, const float* norm, void* q8,
-                     int tokens, float eps, void* stream);
+                     int tokens, float eps, void* stream, bool ds4=false);
 void gdn_out_norm_sequence(const float* o, const float* z, const float* ssm_norm, float* y,
                            int tokens, int64_t h_v, int64_t S, float epsilon, void* stream);
 

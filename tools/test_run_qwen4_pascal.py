@@ -54,7 +54,10 @@ class Qwen4PascalLauncher(unittest.TestCase):
                 first = self.shards(self.root, quant)[0]
                 cfg = self.export(self.root / f"{quant}.json", model=first)
                 self.assertEqual(cfg["model_name"], f"Qwen4-35B-A3B-{quant}")
-                self.assertEqual(cfg["args"], ["--model", str(first), *preset["args"]])
+                args = ["--model", str(first), *preset["args"]]
+                if quant == "UD-IQ3_S":
+                    args[args.index("--prompt-batch") + 1] = "16384"
+                self.assertEqual(cfg["args"], args)
                 expected = preset["env"].copy()
                 if quant == "UD-IQ3_S":
                     expected.update({
@@ -68,6 +71,12 @@ class Qwen4PascalLauncher(unittest.TestCase):
                         "STRATA_QWEN4_Q5K_HEADER": "1",
                         "STRATA_QWEN4_Q6K_PACKET": "2",
                         "STRATA_QWEN4_KV_GROW": "4096",
+                        "STRATA_QWEN4_COMPACT_PREFILL": "1",
+                        "STRATA_QWEN4_HOST_KV": "1",
+                        "STRATA_QWEN4_PROMPT_HEAD_LOAN": "1",
+                        "STRATA_QWEN4_QSA_STRIP_SCORE": "2",
+                        "STRATA_QWEN4_QSA_LONG_TOPK": "1",
+                        "STRATA_QWEN4_QSA_RADIX_TOPK": "1",
                         "STRATA_QWEN4_QSA_WARP_MERGE": "1",
                         "STRATA_QWEN4_VECTOR_QUANT_DECODE": "1",
                         "STRATA_QWEN4_KICK_HIT_FENCE": "1",
@@ -75,7 +84,7 @@ class Qwen4PascalLauncher(unittest.TestCase):
                         "STRATA_QWEN4_GDN_WARP_STATE": "1",
                         "STRATA_QWEN4_HC_Q6_VEC": "3",
                         "STRATA_QWEN4_DIRECT_PACKED_HC_DOWN": "1",
-                        "STRATA_QWEN4_HC_Q8_VEC": "5",
+                        "STRATA_QWEN4_HC_Q8_VEC": "6",
                         "STRATA_QWEN4_QSA_SCALAR_SELECT": "1",
                         "STRATA_QWEN4_OVERLAP_ADMISSION": "1",
                         "STRATA_QWEN4_CACHE_ADAPT_DECAY": "0.9165",
@@ -103,12 +112,39 @@ class Qwen4PascalLauncher(unittest.TestCase):
                         "STRATA_QWEN4_GATE_FIRST": "1",
                         "STRATA_QWEN4_OVERLAP_DOWN_PACK": "1",
                         "STRATA_QWEN4_QSA_DECODE_KEYS": "1",
+                        "STRATA_QWEN4_GDN_PAIR_READ": "1",
+                        "STRATA_QWEN4_QSA_PROB4": "1",
+                        "STRATA_QWEN4_QSA_VSCALE": "1",
+                        "STRATA_QWEN4_GDN_PAIR_SOLVE": "1",
+                        "STRATA_QWEN4_QSA_REDUCE4": "1",
+                        "STRATA_QWEN4_QSA_VALUE_PAIR": "1",
+                        "STRATA_QWEN4_IQ3XXS_SIGNS": "1",
+                        "STRATA_QWEN4_FIT_PASSES": "1",
+                        "STRATA_QWEN4_PHASE_ARENA": "1",
+                        "STRATA_QWEN4_LAYER_UPLOAD_FENCE": "1",
+                        "STRATA_QWEN4_KV_RECYCLE": "1",
+                        "STRATA_QWEN4_SHORT_RESUME": "1",
+                        "STRATA_QWEN4_Q6K_SHAPE_ROWS": "auto",
+                        "STRATA_QWEN4_QSA_MERGE_Q8": "1",
+                        "STRATA_QWEN4_SHARED_SWIGLU_Q8": "1",
+                        "STRATA_QWEN4_GDN_NORM_Q8": "1",
                     })
                 self.assertEqual(cfg["env"], expected)
         cfg = self.export(self.root / "default.json")
         self.assertEqual(cfg["args"][1], str(self.default))
         self.assertEqual(cfg["model_name"], preset["model_name"])
         self.assertEqual(cfg["env"], preset["env"])
+
+    def test_prompt_tile_limit_and_long_context(self):
+        model = self.shards(self.root, "UD-IQ3_S")[0]
+        cfg = self.export(self.root / "long.json", "--prompt-batch", "1536", "--max-context", "131072", model=model)
+        args = cfg["args"]
+        self.assertEqual(args[args.index("--prompt-batch") + 1], "1536")
+        self.assertEqual(args[args.index("--max-context") + 1], "131072")
+        self.assertEqual(args[args.index("--cache-mb") + 1], "-1")
+        for option, value in (("--prompt-batch", "16385"), ("--max-context", "0")):
+            with patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit):
+                self.export(self.root / "bad.json", option, value, model=model)
 
     def test_directory_single_model_and_ambiguity(self):
         folder = self.root / "other quants"

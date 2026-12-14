@@ -396,7 +396,7 @@ __device__ __forceinline__ float hc_weight(float weight) {
 
 // Four original lanes per thread. Code pairs stay 16-bit aligned even
 // on Q8_0 rows whose 34-byte blocks cannot use a 32-bit load.
-template<bool Fast=false>
+template<bool Fast=false,bool Packet=false>
 __global__ void gr_down_q8_vec4(const uint16_t* __restrict__ xq,const void* __restrict__ down,
                                 int hc,uint16_t* __restrict__ lq) {
     const int tid=threadIdx.x,lane=tid%8;
@@ -408,13 +408,31 @@ __global__ void gr_down_q8_vec4(const uint16_t* __restrict__ xq,const void* __re
 #pragma unroll 4
     for(int j=0;j<8192/THREADS;++j) {
         const auto* block=blocks+j*WARPS*17;
-        const unsigned raw=*block;
+        unsigned raw,codes=0;
+        if constexpr(Packet) {
+            // Two 34-byte blocks occupy exactly 17 aligned words. Each
+            // half-warp fetches words 1..16 and broadcasts the scale word
+            // (0 or 8) within each 8-lane group. Only the first block's
+            // bytes straddle words. Its last pair ends in word 8, so no
+            // extra read is needed even at the end of the final row.
+            const auto* words=reinterpret_cast<const unsigned*>(block-(tid&8?17:0));
+            const unsigned head=words[tid&8];
+            const unsigned body=words[1+(tid&15)];
+            const unsigned prev=__shfl_up_sync(0xffffffffu,body,1,8);
+            const unsigned first=lane ? prev : head;
+            raw=(tid&8) ? head>>16 : head&0xffffu;
+            codes=(tid&8) ? body : (first>>16)|(body<<16);
+        } else raw=*block;
         if constexpr(Fast) peak=max(peak,raw&0x7fffu);
         const float d=__half2float(__ushort_as_half(raw));
         const uint2 a=x[tid+j*(THREADS/4)];
 #pragma unroll
         for(int k=0;k<2;++k) {
-            const char2 pair=reinterpret_cast<const char2*>(block+1)[2*lane+k];
+            char2 pair;
+            if constexpr(Packet) {
+                pair.x=static_cast<signed char>(codes>>(16*k));
+                pair.y=static_cast<signed char>(codes>>(16*k+8));
+            } else pair=reinterpret_cast<const char2*>(block+1)[2*lane+k];
             const uint32_t ax=k?a.y:a.x;
             sums[2*k]  +=__uint_as_float(ax<<16)*hc_weight<Fast>(d*pair.x);
             sums[2*k+1]+=__uint_as_float(ax&0xffff0000u)*hc_weight<Fast>(d*pair.y);
@@ -998,6 +1016,7 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
     }();
     static const int q8_vec=[] {
         const char* v=std::getenv("STRATA_QWEN4_HC_Q8_VEC");
+        if(v && std::strcmp(v,"6")==0) return 6;
         if(v && std::strcmp(v,"5")==0) return 5;
         if(v && std::strcmp(v,"2")==0) return 2;
         if(v && std::strcmp(v,"3")==0) return 3;
@@ -1034,7 +1053,10 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
     } else {
         gr_norm_kernel<false><<<hc, THREADS, 0, st>>>(R, w_norm, eps, n_embd, ws.xn, ws.xq);
         if(packed_q8_down && q8_vec && hc_dim==8192 && !(reinterpret_cast<uintptr_t>(ws.xq)&3u)) {
-            if(q8_vec==5 && !(reinterpret_cast<uintptr_t>(ws.xq)&7u))
+            if(q8_vec==6 && !(reinterpret_cast<uintptr_t>(ws.xq)&7u) &&
+               !(reinterpret_cast<uintptr_t>(packed_q8_down)&3u))
+                gr_down_q8_vec4<true,true><<<hc_lr,THREADS/4,0,st>>>(ws.xq,packed_q8_down,hc,ws.lq);
+            else if(q8_vec>=5 && !(reinterpret_cast<uintptr_t>(ws.xq)&7u))
                 gr_down_q8_vec4<true><<<hc_lr,THREADS/4,0,st>>>(ws.xq,packed_q8_down,hc,ws.lq);
             else if(q8_vec==4 && !(reinterpret_cast<uintptr_t>(ws.xq)&7u))
                 gr_down_q8_vec4<false><<<hc_lr,THREADS/4,0,st>>>(ws.xq,packed_q8_down,hc,ws.lq);
