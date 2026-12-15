@@ -1,12 +1,22 @@
 # Strata Pascal Optimized — Qwen4 and Qwen3.6 35B-A3B
 
+**[Download v0.2.8 for Windows x64, Pascal SM 6.1](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/download/qwen4-v0.2.8/Strata-Qwen-Pascal-v0.2.8-windows-x64-sm61.zip)** · [SHA-256](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/download/qwen4-v0.2.8/Strata-Qwen-Pascal-v0.2.8-windows-x64-sm61.zip.sha256) · [Release notes](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.8)
+
+**To start the server, extract the entire ZIP into a new folder and double-click `START-HERE.bat`.**
+
+| Menu | Model | What to select |
+| --- | --- | --- |
+| **1** | Qwen4 UD-IQ3_S (recommended) | A folder for both Unsloth shards. Setup verifies existing files and downloads missing ones (29.81 GB total). |
+| **2** | Existing Qwen4 GGUF | The file or the first shard, with all shards in the same folder. |
+| **3** | Existing Qwen3.6 MTP GGUF | Your local MTP model file. |
+
+Choose your Pascal GPU. For Qwen4, `START-HERE.bat` measures PCIe bandwidth on that card. The engine limits expert uploads on slower links and sizes the cache to available VRAM. You can also profile frequently used experts. The launcher saves your choices for the next launch. When the console says `ready`, open [local chat](http://127.0.0.1:8005/). [Windows setup](BINARY-RELEASE.md) · [Build from source](#build-and-run-qwen4-on-windows)
+
 **Qwen4 on a 4 GB GTX 1050 Ti Mobile now reaches 24.08 tok/s on Python and 19.48 tok/s on English news at 16K.** With two MTP drafts, decode improved by **35.5%** and **15.9%**, respectively, over the same build with Prompt Lookup. The prompts contained 15,834 and 15,830 tokens.
 
 **32K on 4 GB** reached **20.93 tok/s on news and 23.55 tok/s on Python** with MTP. At **64K**, Prompt Lookup kept all ten KV layers on the GPU and delivered **16.23 and 16.61 tok/s**, respectively. The earlier [128K test](#long-context-on-4-gb-of-vram) processed 130,541 news tokens at 228.30 tok/s.
 
-**[Build and run Qwen4](#build-and-run-qwen4-on-windows)** · [4K–64K results](#mtp-on-and-off-from-4k-to-64k) · [Compared with llama.cpp](#8-bit-kv-comparison-with-llamacpp-b13171) · [128K results](#long-context-on-4-gb-of-vram) · [Other quants](#additional-qwen4-benchmarks-by-quantization) · [Qwen3.6](#qwen36-benchmark-and-setup)
-
-**[Download v0.2.6 with MTP for Windows x64, Pascal SM 6.1](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/download/qwen4-v0.2.6/Strata-Qwen-Pascal-v0.2.6-windows-x64-sm61.zip)** · [SHA-256](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/download/qwen4-v0.2.6/Strata-Qwen-Pascal-v0.2.6-windows-x64-sm61.zip.sha256) · [Release notes](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.6) · [Setup instructions](BINARY-RELEASE.md)
+**[GPU selection and automatic cache settings](docs/qwen4-pcie.md)** · [4K–64K results](#mtp-on-and-off-from-4k-to-64k) · [Compared with llama.cpp](#8-bit-kv-comparison-with-llamacpp-b13171) · [128K results](#long-context-on-4-gb-of-vram) · [Other quants](#additional-qwen4-benchmarks-by-quantization) · [Qwen3.6](#qwen36-benchmark-and-setup)
 
 One native `strata-engine.exe` runs both Qwen4 and Qwen3.6 35B-A3B. It selects the model family from the GGUF metadata. The Qwen4 engine fits the prompt batch to free VRAM, then returns workspace to the GPU expert cache for generation. AVX2 CPU workers handle misses while the GPU runs resident experts.
 
@@ -33,7 +43,7 @@ We tested [Unsloth Qwen4-35B-A3B UD-IQ3_S](#build-and-run-qwen4-on-windows), bot
 
 **When does MTP help?** Generating code at 16K took **85.47 s** with MTP versus **88.58 s** without it, including prefill. The news summary took **74.80 s** versus **72.84 s**. MTP sped up generation in both tasks, but preparing the draft block delayed the first token. The coding responses both reached 512 tokens. The summaries stopped at 224 and 219 tokens, respectively.
 
-The v0.2.6 launcher favors decode speed through **32K** on UD-IQ3_S. Above 32K it defaults to Prompt Lookup. At 64K, MTP moved seven KV layers to system RAM on this GPU. Use `--mtp-drafts 0` to prioritize prompt reuse during chat, or `--mtp-drafts 2` to try MTP at a larger context on your own GPU.
+At 64K, forcing MTP moved seven KV layers to system RAM on this 4 GB GPU. Since v0.2.7 the UD-IQ3_S launcher and benchmark choose the decoding mode by available VRAM at startup. A larger GPU can use MTP at 64K or 128K if the memory budget permits. See [how to measure your GPU](docs/qwen4-portable-benchmark.md).
 
 [First-token latency, output checks, cache use and reproduction](docs/qwen4-mtp-benchmark.md) · [All 20 measurements](bench/results/qwen4-mtp-pascal-20261214.csv) · [Earlier v0.2.5 results](docs/qwen4-pascal-benchmark.md)
 
@@ -73,9 +83,13 @@ The earlier 128K summary confused the final route ID with the number of routes. 
 
 ## Build and run Qwen4 on Windows
 
-The [v0.2.6 Windows ZIP](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.6) includes the unified engine, MTP launcher and CUDA runtime libraries. Extract it to a writable directory, run `SETUP-RUNTIME.bat` once and use the `RUN-QWEN4-PASCAL.bat` command below with your model path. Skip the build step. When upgrading, extract into a new directory and regenerate saved configurations.
+**Recommended server launcher** — double-click [START-HERE.bat](START-HERE.bat) in the extracted Windows release or source tree. Run `START-HERE.bat --setup` to change your saved model, GPU or expert profile. In a source checkout, option **4** also opens the original setup. The [Windows ZIP](https://github.com/SirDebugALot/Strata-Qwen3.6-35B-A3B-Pascal-Optimized/releases/tag/qwen4-v0.2.8) includes the engine and CUDA runtime libraries. Source users need Visual Studio C++ and CUDA Toolkit 12.x for the first build. [Setup requirements and cache policy](docs/qwen4-pcie.md)
 
-Download both Unsloth GGUF shards from the benchmark revision and keep them in the same directory. Together they use 29.81 GB of disk space. The 4 GB figure refers to GPU memory. The benchmark machine has 48 GB of system RAM.
+For Qwen4, use `START-HERE.bat` on every launch to measure the selected card's PCIe link. The manual `RUN-QWEN4-PASCAL.bat` command below skips that measurement. You can supply a measured host-to-GPU rate with `--pcie-mbps N` in decimal MB/s.
+
+**Benchmarks** — run [BENCHMARK-QWEN4-PASCAL.bat](BENCHMARK-QWEN4-PASCAL.bat) directly. It measures PCIe independently and needs no server setup. Use `--model-dir` for an existing UD-IQ3_S folder. [Benchmark instructions](docs/qwen4-portable-benchmark.md)
+
+**Manual model download** — if you skip option **1**, download both Unsloth GGUF shards from the benchmark revision and keep them in the same directory. Together they use 29.81 GB of disk space. The 4 GB figure refers to GPU memory. The GTX 1050 Ti benchmark machine has 48 GB of system RAM.
 
 - [`Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf)
 - [`Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf)
@@ -84,7 +98,7 @@ The [Qwen4 benchmark](docs/qwen4-pascal-benchmark.md) lists the verified SHA-256
 
 For **other Qwen4 quantizations**, see the [additional benchmarks and exact GGUF downloads](#additional-qwen4-benchmarks-by-quantization). Pass the first shard or the single GGUF to the launcher. In a folder with several variants, the launcher prefers UD-IQ2_XXS. Specify a filename to select another quant.
 
-Use Windows 10 or 11, an AVX2-capable CPU and Python 3.10 or newer. **To build from source**, open the Visual Studio 2022 x64 Native Tools Command Prompt with CUDA Toolkit 12.9, Git, CMake and Ninja on `PATH` and run these commands from the repository root.
+Use Windows 10 or 11, an AVX2-capable CPU and Python 3.10 or newer. **For a manual source build**, open the Visual Studio 2022 x64 Native Tools Command Prompt with CUDA Toolkit 12.9, Git, CMake and Ninja on `PATH` and run these commands from the repository root.
 
 ```bat
 BUILD-PASCAL-SM61.bat
@@ -98,10 +112,10 @@ The launcher applies [UD-IQ3_S settings](tools/run_qwen4_pascal.py) on top of th
 
 **Choosing a decoding mode**
 
-- For **UD-IQ3_S through 32K**, the launcher uses the in-file MTP block with two drafts per step. It disables Prompt Lookup and keeps MTP active throughout the request.
+- **UD-IQ3_S** defaults to `--mtp-drafts auto`. After loading weights and draft state, the engine checks available CUDA memory against the remaining cost of all ten KV layers at the configured context. Prefill and decode have separate workspace budgets. Decode also allows for up to one routed set of experts per layer, subject to the cache cap. If both phases fit, it uses two drafts. Otherwise it starts with Prompt Lookup. The engine log records the choice under `Qwen4 MTP auto`.
 - For **multi-turn chat**, append `--mtp-drafts 0`. This restores Prompt Lookup and permits conversation prefix reuse with compatible KV placement. MTP currently reprocesses the conversation on every turn.
-- For **longer contexts or other quants**, the default is Prompt Lookup. Append `--mtp-drafts 2` to request two drafts explicitly.
-- Regenerate saved JSON with the new launcher to get the new settings. Selecting a different maximum context in an exported JSON does not rerun the launcher's preset selection.
+- **Other quants** still default to Prompt Lookup. Explicit `--mtp-drafts 0`, `1`, `2` and `3` bypass the memory decision. The automatic mode estimates placement, so results can vary by task and GPU. To compare manually, run `BENCHMARK-QWEN4-PASCAL.bat --contexts 65536 --compare-mtp`.
+- Regenerate saved JSON with the new launcher and use the matching engine. The automatic decision runs on the machine that loads the model, even if the JSON was exported elsewhere. See [the memory calculation and tests](docs/qwen4-mtp-auto.md).
 
 To change the default 16K context, append `--max-context 32768`, `--max-context 65536` or `--max-context 131072` to the launcher command. Leave `--prompt-batch` unset for automatic sizing up to 16,384 rows on UD-IQ3_S. The context limit includes both input and output tokens.
 

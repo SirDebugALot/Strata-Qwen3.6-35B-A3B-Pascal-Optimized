@@ -1,14 +1,20 @@
 # Strata for Qwen4 and Qwen3.6 on Windows x64
 
-Both launchers use **`build-sm61-unified\strata-engine.exe`**. The engine reads the GGUF architecture to select the model implementation. Each launcher supplies the appropriate Pascal settings. Model weights are a separate download.
+**Start the server with `START-HERE.bat`.** Extract the full v0.2.8 ZIP into a new writable folder first. Keep the two cuBLAS DLLs beside the engine. Model weights are a separate download.
 
-## Set up once
+1. Double-click **START-HERE.bat**. Choose **1** to download or verify both Unsloth Qwen4 UD-IQ3_S shards, **2** to use an existing Qwen4 GGUF, or **3** for a local Qwen3.6 MTP GGUF. Select the first file for a split model.
+2. Choose a compatible Pascal GPU. For Qwen4, the launcher measures PCIe bandwidth and offers one-time expert profiling. Press Enter to skip profiling.
+3. Wait for `ready`, then open [local chat](http://127.0.0.1:8005/). Leave the console open while chatting. Press Ctrl+C to stop the server.
 
-For full releases containing **START-HERE.bat**, extract the whole ZIP and double-click that file. The [server setup](docs/qwen4-pcie.md) remembers your model, GPU and optional Qwen4 expert profile. The full package includes cuBLAS and uses a private Python environment. The manual instructions below also apply to older full packages.
+Double-click **START-HERE.bat** again to reuse the saved model and GPU. Qwen4 measures the link again on each launch. Use `START-HERE.bat --setup` to change the saved choices. [GPU selection and automatic cache settings](docs/qwen4-pcie.md)
 
-The compact [benchmark kit](docs/qwen4-portable-benchmark.md) has its own entry point, **BENCHMARK-QWEN4-PASCAL.bat**. It includes Python and can obtain matching cuBLAS libraries on first use. You can reuse an existing UD-IQ3_S folder with `--model-dir`.
+For benchmarks, run **BENCHMARK-QWEN4-PASCAL.bat** directly. The [benchmark runner](docs/qwen4-portable-benchmark.md) can reuse an existing UD-IQ3_S folder with `--model-dir`.
+
+## Requirements and manual setup
 
 Use Windows 10 or 11, an AVX2-capable CPU, a Pascal `sm_61` GPU such as the GTX 1050 Ti and a CUDA 12.9-compatible NVIDIA driver. The benchmark laptop had 4 GB of VRAM and 48 GB of system RAM. We recommend at least 32 GB of system RAM and an SSD.
+
+The guided setup handles the following steps. If you prefer the manual launchers, both use `build-sm61-unified\strata-engine.exe`. The manual Qwen4 command skips the PCIe probe. Append `--pcie-mbps N` to supply the measured host-to-GPU rate in decimal MB/s.
 
 1. Extract the entire ZIP into a writable location. Keep the two cuBLAS DLLs beside the executable. The archive includes the runtime libraries, so you can skip installing the CUDA Toolkit.
 2. Install 64-bit Python 3.10 or newer with the Windows Python launcher (`py`).
@@ -27,7 +33,7 @@ RUN-QWEN4-PASCAL.bat "D:\models\UD-IQ3_S\Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.g
 
 Open [local chat on port 8005](http://127.0.0.1:8005/) after the ready message. The [launcher](tools/run_qwen4_pascal.py) applies quant-specific settings to the [16K preset](presets/qwen4-pascal-iq2-xxs.json). UD-IQ3_S uses INT8 KV in 4,096-token steps and an adaptive GPU expert cache. See the [tested model hashes](docs/qwen4-pascal-benchmark.md#exact-model-files).
 
-**Automatic MTP in v0.2.7.** The launcher defaults to `--mtp-drafts auto`. On UD-IQ3_S, it selects two drafts if the engine can budget for full-context GPU KV, prompt processing, verification and expert caching. It uses Prompt Lookup on tighter budgets and other quants. The v0.2.6 ZIP used a fixed 32K cutoff. When upgrading, extract into a separate directory and regenerate saved configurations.
+**Automatic MTP since v0.2.7.** The launcher defaults to `--mtp-drafts auto`. On UD-IQ3_S, it selects two drafts if the engine can budget for full-context GPU KV, prompt processing, verification and expert caching. It uses Prompt Lookup on tighter budgets and other quants. The v0.2.6 ZIP used a fixed 32K cutoff. When upgrading, extract into a separate directory and regenerate saved configurations.
 
 **Benchmark your card.** Run `BENCHMARK-QWEN4-PASCAL.bat` for 16K through 128K. See the [benchmark guide](docs/qwen4-portable-benchmark.md) for downloads, forced-mode comparisons and the shareable report.
 
