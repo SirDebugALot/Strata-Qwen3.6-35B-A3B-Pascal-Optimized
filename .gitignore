@@ -55,6 +55,8 @@ build-vision.bat
 /.local-data/
 /runtime/
 /benchmark-results/
+/*.gguf.strata.part
+/Strata-Qwen-Pascal-*-windows-x64-sm61.zip*
 /qwen4-35b-a3b-server.json
 /qwen4-35b-a3b-iq2-server.json
 /qwen4-35b-a3b-gsq-iq2-s-server.json

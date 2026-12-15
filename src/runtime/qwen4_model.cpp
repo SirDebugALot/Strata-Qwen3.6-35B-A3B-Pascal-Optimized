@@ -14,6 +14,8 @@
 #include "strata/runtime/qwen4_tensor_views.hpp"
 #include "strata/runtime/qwen4_expert_transfer.hpp"
 #include "strata/runtime/qwen4_cache_plan.hpp"
+#include "strata/runtime/qwen4_pcie.hpp"
+#include "strata/runtime/qwen4_expert_profile.hpp"
 #include "qwen4_host_kv.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -147,6 +149,9 @@ void convert_q8k(const void* src,int blocks,sq::Q8K* dst,bool natural_only=false
 struct CudaAllocationFailure : std::runtime_error {
     CudaAllocationFailure() : std::runtime_error(cudaGetErrorString(cudaErrorMemoryAllocation)) {}
 };
+// Only the startup placement probe may request a clean lookup retry.
+struct MtpPlacementFailure { const char* reason; };
+enum class MtpStartup { Manual, Trial, Lookup };
 void ck(cudaError_t e) {
     if(e==cudaErrorMemoryAllocation) throw CudaAllocationFailure();
     if(e!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
@@ -323,6 +328,9 @@ class Qwen4Model final : public ModelExecutor {
     // Count routes before admitting weights. On a cache smaller than the model,
     // one-shot experts should not displace an expert that the router revisits.
     std::array<float,40*256> expert_frequency_{};
+    std::unique_ptr<Qwen4ExpertProfile> route_capture_,route_seed_;
+    std::string route_output_;
+    bool capturing_decode_=false;
     // All 40 trunk layers' dense weights, loaded once. Streaming them per token
     // re-uploads ~2.1 GiB over PCIe and redoes the Q8_0->BF16 HC conversions on
     // every step; residency removes that cost when the card can hold them.
@@ -376,6 +384,12 @@ class Qwen4Model final : public ModelExecutor {
         return stride && cache_layer_bytes_[layer]==stride*Qwen4CachePlan::experts;
     }
     uint16_t cache_min_hits_=2;
+    Qwen4PcieBudget link_{};
+    int prompt_end_=0,carry_per_layer_=0;
+    size_t carry_bytes_=0,link_uploaded_=0,link_swapped_=0,link_deferred_=0;
+    std::chrono::steady_clock::time_point link_tick_{};
+    std::vector<int> link_candidates_;
+    std::array<bool,40*256> link_queued_{};
     uint64_t cache_clock_=0, cache_hits_=0, cache_misses_=0;
     bool cache_per_layer_=false;
     const char* cache_stop_reason_="none";
@@ -3026,7 +3040,7 @@ class Qwen4Model final : public ModelExecutor {
         std::array<int,256> active{};
         int nactive=0;
         for(int e=0;e<256;++e) if(count[e+1]) active[nactive++]=e;
-        if(seed_decode_cache_) {
+        if(seed_decode_cache_ || link_.paced()) {
             auto& tally=prompt_route_counts_[layer];
             if(seed_recent_rows_>0) {
                 // Keep recent tiles relevant when a prompt crosses a workspace boundary.
@@ -3036,6 +3050,20 @@ class Qwen4Model final : public ModelExecutor {
                 for(int t=std::max(0,T-seed_recent_rows_);t<T;++t)
                     for(int slot=0;slot<8;++slot) ++tally[route(t,slot)];
             } else for(int e=0;e<256;++e) tally[e]+=count[e+1];
+        }
+        // Only the last substantial prompt tile, including prompts followed
+        // by a tiny chat checkpoint suffix. Never seed from draft/replay rows.
+        const int tail=prompt_end_-pos_-T;
+        const bool carry=carry_per_layer_ && T>=128 && tail>=0 && tail<128 &&
+            !in_decode_phase_ && !probe_mode_ && !fully_cached && cache_plan_.stride[layer];
+        std::array<bool,256> keep_on_device{};
+        if(carry) {
+            auto hot=active;
+            const int keep=std::min(nactive,carry_per_layer_);
+            std::partial_sort(hot.begin(),hot.begin()+keep,hot.begin()+nactive,
+                [&](int a,int b){return count[a+1]==count[b+1]?a<b:count[a+1]>count[b+1];});
+            for(int i=0;i<keep;++i)
+                if(count[hot[i]+1]>=2 && !lookup(layer,hot[i],false)) keep_on_device[hot[i]]=true;
         }
         const char* order=std::getenv("STRATA_QWEN4_MMQ_BALANCED_GROUPS");
         if(order && (std::strcmp(order,"1")==0 || std::strcmp(order,"2")==0)) {
@@ -3282,7 +3310,16 @@ class Qwen4Model final : public ModelExecutor {
                 strata::core::stage_mark_end(layer,42,stream_);
                 strata::core::stage_mark_begin(layer,41,mmq_copy_stream_);
             }
+            const auto retain_group=[&] {
+                for(int q=0;q<group.n;++q) {
+                    const int e=active[group.first_expert+q];
+                    if(!keep_on_device[e]) continue;
+                    cache_expert(views,layer,e,reserve_bytes_+32*memory_mib,
+                        bank_gu+size_t(q)*gu_stride,bank_down+size_t(q)*down_stride);
+                }
+            };
             upload_group(true,!split_mmq_transfer_);
+            if(carry && !split_mmq_transfer_) retain_group();
             ck(cudaEventRecord(mmq_ready_[bank],mmq_copy_stream_));
             if(defer_down) {
                 // Submit gate/up DMA before the pool reads the independent down
@@ -3301,6 +3338,7 @@ class Qwen4Model final : public ModelExecutor {
             if(split_mmq_transfer_) {
                 if(early_mmq_gu_bank_ && g>=2) ck(cudaStreamWaitEvent(mmq_copy_stream_,mmq_consumed_[bank],0));
                 upload_group(false,true);
+                if(carry) retain_group();
             }
             if(detail) {
                 strata::core::stage_mark_end(layer,41,mmq_copy_stream_);
@@ -4494,6 +4532,7 @@ class Qwen4Model final : public ModelExecutor {
         const auto commit_routes=[&](int t) {
             for(int l=0;l<40;++l) {
                 const auto& ids=verify_route_ids[t*40+l];
+                if(capturing_decode_) route_capture_->record(l,ids);
                 for(int i=0;i<8;++i) {
                     const int expert=ids[i];
                     if(expert<0 || expert>=256) throw std::runtime_error("Qwen4 committed verifier route is out of range");
@@ -4504,7 +4543,7 @@ class Qwen4Model final : public ModelExecutor {
                     const bool resident=lookup(l,expert)!=nullptr;
                     const bool hit=light ? (hit_masks[t*40+l]&(1u<<i))!=0 : resident;
                     if(hit) ++cache_hits_; else ++cache_misses_;
-                    if(!resident) cache_expert(expert_views_[l],l,expert);
+                    if(!resident) admit_expert(expert_views_[l],l,expert);
                 }
             }
         };
@@ -4728,6 +4767,10 @@ class Qwen4Model final : public ModelExecutor {
         if (cache_stream_) cudaStreamSynchronize(cache_stream_);
         if (cache_upload_stream_) cudaStreamSynchronize(cache_upload_stream_);
         if (mmq_copy_stream_) cudaStreamSynchronize(mmq_copy_stream_);
+        if(link_.mbps || vram_trace_) std::fprintf(stderr,
+            "Qwen4 PCIe cache: carry_D2D=%.2f MiB admit_H2D=%.2f MiB swap_H2D=%.2f MiB deferred=%llu\n",
+            carry_bytes_/1048576.,link_uploaded_/1048576.,link_swapped_/1048576.,
+            static_cast<unsigned long long>(link_deferred_));
         host_kv_.reset();
         if(prompt_routes_ready_) cudaEventDestroy(prompt_routes_ready_);
         prompt_routes_ready_=nullptr;
@@ -4844,8 +4887,55 @@ class Qwen4Model final : public ModelExecutor {
         if(touch) entry.used=++cache_clock_;
         return &entry;
     }
+    // Queue only committed routes. The previous window's hottest misses can
+    // upload concurrently with the next draft, without blocking the CPU on a
+    // pinned slot or changing placement part way through a verification.
+    void admit_expert(const Qwen4ExpertViews& views,int layer,int expert) {
+        if(!link_.paced()) { cache_expert(views,layer,expert); return; }
+        if(!in_decode_phase_ || !cache_limit_ || (cache_full_ && !page_slack_)) return;
+        const int key=layer*256+expert;
+        if(!link_queued_[key] && expert_frequency_[key]>=cache_min_hits_ && cache_plan_.stride[layer]) {
+            link_candidates_.push_back(key);
+            link_queued_[key]=true;
+        }
+    }
+    void schedule_expert_uploads(int remaining) {
+        const auto now=std::chrono::steady_clock::now();
+        link_.refill(link_tick_==std::chrono::steady_clock::time_point{} ? 0. :
+            std::chrono::duration<double,std::milli>(now-link_tick_).count(),remaining);
+        link_tick_=now;
+        if(link_candidates_.empty()) return;
+        const auto heat=[&](int key) {
+            // Prefer observed decode reuse per byte. Use prompt popularity
+            // as a bounded hint so a long prompt cannot dominate the decode.
+            const auto recent=prompt_route_counts_[key/256][key%256];
+            return (expert_frequency_[key]+std::min(0.75f,recent/32.f))/
+                   static_cast<float>(cache_plan_.stride[key/256]);
+        };
+        const size_t top=std::min(link_candidates_.size(),size_t(cache_stage_count_*2));
+        std::partial_sort(link_candidates_.begin(),link_candidates_.begin()+top,link_candidates_.end(),
+            [&](int a,int b){const auto x=heat(a),y=heat(b); return x==y?a<b:x>y;});
+        size_t added=0;
+        for(size_t i=0;i<top && added<size_t(cache_stage_count_);++i) {
+            const int key=link_candidates_[i],layer=key/256,id=key%256;
+            if(cache_plan_.stride[layer]>link_.credit || cache_index_[key]>=0) continue;
+            const size_t before=cache_bytes_;
+            cache_expert(expert_views_[layer],layer,id);
+            if(cache_bytes_>before) {
+                const size_t bytes=cache_bytes_-before;
+                link_.credit-=bytes;
+                ++added;
+            }
+        }
+        // A skipped candidate must be routed again to compete. Never keep
+        // a backlog of transfers after the user has stopped generating.
+        link_deferred_+=link_candidates_.size()-added;
+        for(int key:link_candidates_) link_queued_[key]=false;
+        link_candidates_.clear();
+    }
     void cache_expert(const Qwen4ExpertViews& views,int layer,int expert,
-                      std::optional<size_t> preload_floor=std::nullopt) {
+                      std::optional<size_t> preload_floor=std::nullopt,
+                      const uint8_t* bank_gu=nullptr,const uint8_t* bank_down=nullptr) {
         if(!cache_limit_ || (cache_full_ && !page_slack_)) return;
         if(layer<0 || layer>=40 || expert<0 || expert>=256 || !cache_plan_.stride[layer]) return;
         if(lookup(layer,expert)) return;
@@ -4856,7 +4946,7 @@ class Qwen4Model final : public ModelExecutor {
         // arrival-ordered fill can exhaust a small cache in early layers and
         // leave later layers permanently CPU-only. This mirrors Strata's
         // measured per-layer admission policy; retain a global opt-out for A/B.
-        if(cache_per_layer_ && !preload_floor) {
+        if(cache_per_layer_ && (!preload_floor || bank_gu)) {
             const size_t layer_index=static_cast<size_t>(layer);
             const size_t layer_limit=cache_limit_/40+(layer_index<cache_limit_%40?1:0);
             if(cache_layer_bytes_[layer_index]+layout.bytes>layer_limit) return;
@@ -4951,7 +5041,7 @@ class Qwen4Model final : public ModelExecutor {
             page_slack_+=page->capacity*page->stride;
         }
         int stage_slot=-1;
-        for(int n=0;n<cache_stage_count_;++n) {
+        for(int n=0;!bank_gu && n<cache_stage_count_;++n) {
             const int candidate=(cache_staging_next_+n)%cache_stage_count_;
             if(!cache_staging_busy_[static_cast<size_t>(candidate)]) { stage_slot=candidate; break; }
             const cudaError_t status=cudaEventQuery(cache_staging_free_[static_cast<size_t>(candidate)]);
@@ -4962,12 +5052,13 @@ class Qwen4Model final : public ModelExecutor {
             }
             if(status!=cudaErrorNotReady) ck(status);
         }
-        if(stage_slot<0) {
+        if(!bank_gu && stage_slot<0) {
+            if(link_.paced() && !preload_floor) return;
             stage_slot=cache_staging_next_;
             ck(cudaEventSynchronize(cache_staging_free_[static_cast<size_t>(stage_slot)]));
             cache_staging_busy_[static_cast<size_t>(stage_slot)]=false;
         }
-        cache_staging_next_=(stage_slot+1)%cache_stage_count_;
+        if(!bank_gu) cache_staging_next_=(stage_slot+1)%cache_stage_count_;
         void* p=page ? static_cast<uint8_t*>(page->base)+page->count*page->stride : nullptr;
         const cudaError_t allocation_status=page ? cudaSuccess : cudaMalloc(&p,layout.bytes);
         if(allocation_status!=cudaSuccess) {
@@ -4975,18 +5066,31 @@ class Qwen4Model final : public ModelExecutor {
             cache_stop_free_bytes_=free; cache_stop_cuda_error_=static_cast<int>(allocation_status); return;
         }
         try {
-            void* staging=cache_staging_slots_[static_cast<size_t>(stage_slot)];
-            if(stage_qwen4_expert(staging,cache_staging_bytes_,views,expert)!=layout.bytes) throw std::runtime_error("Qwen4 cache layout mismatch");
-            ck(upload_expert(p,layout.bytes,staging,layout.bytes,cache_upload_stream_));
-            ck(cudaEventRecord(cache_staging_free_[static_cast<size_t>(stage_slot)],cache_upload_stream_));
-            record_cache_upload(layer);
-            cache_staging_busy_[static_cast<size_t>(stage_slot)]=true;
+            if(bank_gu) {
+                // Own the bytes before either MMQ staging bank is recycled.
+                // Both copies precede the normal MMQ consumer fence.
+                auto* dst=static_cast<uint8_t*>(p);
+                ck(cudaMemcpyAsync(dst,bank_gu,layout.down_off,cudaMemcpyDeviceToDevice,mmq_copy_stream_));
+                ck(cudaMemcpyAsync(dst+layout.down_off,bank_down,layout.bytes-layout.down_off,
+                                   cudaMemcpyDeviceToDevice,mmq_copy_stream_));
+                carry_bytes_+=layout.bytes;
+                auto& freq=expert_frequency_[size_t(layer)*256+expert];
+                freq=std::max(freq,float(cache_min_hits_));
+            } else {
+                void* staging=cache_staging_slots_[static_cast<size_t>(stage_slot)];
+                if(stage_qwen4_expert(staging,cache_staging_bytes_,views,expert)!=layout.bytes) throw std::runtime_error("Qwen4 cache layout mismatch");
+                ck(upload_expert(p,layout.bytes,staging,layout.bytes,cache_upload_stream_));
+                if(!preload_floor) link_uploaded_+=layout.bytes;
+                ck(cudaEventRecord(cache_staging_free_[static_cast<size_t>(stage_slot)],cache_upload_stream_));
+                record_cache_upload(layer);
+                cache_staging_busy_[static_cast<size_t>(stage_slot)]=true;
+            }
             const int32_t index=static_cast<int32_t>(cache_.size());
             cache_.push_back({layer,expert,layout.bytes,p,++cache_clock_,page});
             if(page) { ++page->count; page_slack_-=page->stride; }
             cache_index_[static_cast<size_t>(layer)*256+static_cast<size_t>(expert)]=index;
             cache_bytes_+=layout.bytes; cache_layer_bytes_[static_cast<size_t>(layer)]+=layout.bytes;
-        } catch(...) { (void)cudaStreamSynchronize(cache_upload_stream_); if(!page) cudaFree(p); throw; }
+        } catch(...) { (void)cudaStreamSynchronize(bank_gu?mmq_copy_stream_:cache_upload_stream_); if(!page) cudaFree(p); throw; }
     }
     void record_cache_upload(int layer) {
         const int slot=layer_upload_fence_?layer:0;
@@ -5038,8 +5142,29 @@ class Qwen4Model final : public ModelExecutor {
             std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(),
             complete?"complete":"partial, keeping adaptive cache");
     }
+    void preload_profile(size_t free_bytes) {
+        if(!route_seed_ || !cache_requested_ || !cache_.empty()) return;
+        // Protect a usable prompt workspace. Normal cache eviction can also
+        // reclaim these slots when the first actual prompt needs more space.
+        const size_t floor=reserve_bytes_+window_cuda_bytes(std::min(prompt_tile_,512))+64*memory_mib;
+        const size_t budget=std::min(cache_limit_/3,free_bytes>floor?free_bytes-floor:0);
+        std::array<int,40> slots{};
+        for(const int key:route_seed_->ranked(cache_plan_.stride)) {
+            const int l=key/256,e=key%256;
+            if(slots[l]>=16 || cache_bytes_+cache_plan_.stride[l]>budget) continue;
+            cache_expert(expert_views_[l],l,e,floor);
+            if(!lookup(l,e,false)) continue;
+            ++slots[l];
+            // The profile supplies a weak prior, never a permanent pin.
+            expert_frequency_[key]=float(cache_min_hits_)+
+                4.f*float(route_seed_->counts[key])/float(route_seed_->rows);
+        }
+        finish_cache_uploads();
+        std::fprintf(stderr,"Qwen4 profile preload: rows=%u resident=%zu payload=%.2f MiB budget=%.2f MiB\n",
+            route_seed_->rows,cache_.size(),cache_bytes_/1048576.,budget/1048576.);
+    }
     void seed_experts_from_prompt() {
-        if(!seed_decode_cache_ || !cache_limit_ || !cache_.empty() || probe_mode_ || mtp_enabled_) return;
+        if(link_.paced() || !seed_decode_cache_ || !cache_limit_ || !cache_.empty() || probe_mode_ || mtp_enabled_) return;
         for(int layer=0;layer<40;++layer) {
             const auto& counts=prompt_route_counts_[layer];
             std::array<int,256> ids{};
@@ -5133,6 +5258,14 @@ class Qwen4Model final : public ModelExecutor {
     void adapt_expert_cache() {
         if(!cache_adapt_ || !cache_requested_ || !cache_full_ || cache_.empty() || cache_.size()==cache_plan_.count) return;
         if(++cache_adapt_steps_%cache_adapt_every_!=0) return;
+        if(link_.paced()) {
+            if(!link_.credit) return;
+            if(cache_uploads_pending_) {
+                const auto state=cudaEventQuery(cache_upload_done_);
+                if(state==cudaErrorNotReady) return;
+                ck(state);
+            }
+        }
         if(cache_uploads_pending_) ck(cudaEventSynchronize(cache_upload_done_));
         for(auto& frequency:expert_frequency_) frequency*=cache_adapt_decay_;
         ++cache_adapt_rounds_;
@@ -5210,6 +5343,7 @@ class Qwen4Model final : public ModelExecutor {
             const auto& views=expert_views_[static_cast<size_t>(layer)];
             const auto layout=strata::kernels::native_expert_layout(views.gate.type,views.down.type,2048,512);
             if(layout.bytes!=entry.bytes || layout.bytes>cache_staging_bytes_) break;
+            if(link_.paced() && entry.bytes>link_.credit) break;
             int stage_slot=-1;
             for(int n=0;n<cache_stage_count_;++n) {
                 const int candidate=(cache_staging_next_+n)%cache_stage_count_;
@@ -5223,6 +5357,7 @@ class Qwen4Model final : public ModelExecutor {
                 if(status!=cudaErrorNotReady) ck(status);
             }
             if(stage_slot<0) {
+                if(link_.paced()) break;
                 stage_slot=cache_staging_next_;
                 ck(cudaEventSynchronize(cache_staging_free_[static_cast<size_t>(stage_slot)]));
                 cache_staging_busy_[static_cast<size_t>(stage_slot)]=false;
@@ -5232,6 +5367,8 @@ class Qwen4Model final : public ModelExecutor {
             if(stage_qwen4_expert(staging,cache_staging_bytes_,views,best_expert)!=entry.bytes)
                 throw std::runtime_error("Qwen4 adaptive cache layout mismatch");
             ck(upload_expert(entry.device,entry.bytes,staging,entry.bytes,cache_upload_stream_));
+            if(link_.paced()) link_.credit-=entry.bytes;
+            link_swapped_+=entry.bytes;
             ck(cudaEventRecord(cache_staging_free_[static_cast<size_t>(stage_slot)],cache_upload_stream_));
             record_cache_upload(layer);
             cache_staging_busy_[static_cast<size_t>(stage_slot)]=true;
@@ -5807,7 +5944,7 @@ class Qwen4Model final : public ModelExecutor {
             }
             if(pending_count) {
                 for(int n=0;n<pending_count;++n)
-                    cache_expert(expert_views_[layer-1],layer-1,pending[n]);
+                    admit_expert(expert_views_[layer-1],layer-1,pending[n]);
                 pending_count=0;
                 lap(t_cache);
             }
@@ -5834,6 +5971,7 @@ class Qwen4Model final : public ModelExecutor {
             std::array<void*,8> hits{};
             std::array<int,8> cpu_misses{};
             int cpu_miss_count=0;
+            if(capturing_decode_) route_capture_->record(layer,ids);
             if(cache_requested_) for(int i=0;i<8;++i) {
                 if(ids[i]<0 || ids[i]>=256) throw std::runtime_error("Qwen4 router expert out of range");
                 auto& frequency=expert_frequency_[size_t(layer)*256+size_t(ids[i])];
@@ -5928,7 +6066,7 @@ class Qwen4Model final : public ModelExecutor {
             if(cache_limit_ && (!cache_full_ || page_slack_)) {
                 for(int i=0;i<8;++i) if(!hits[i]) {
                     if(defer_admission && layer<39) pending[pending_count++]=ids[i];
-                    else cache_expert(views,layer,ids[i]);
+                    else admit_expert(views,layer,ids[i]);
                 }
             }
             lap(t_cache);
@@ -6019,9 +6157,20 @@ class Qwen4Model final : public ModelExecutor {
             fuse_hidden_quant_?"gu-last-chunk-quant":"separate-quant-wave",fast_cpu_?"strata-avx":"ggml-cpu");
     }
 public:
-    explicit Qwen4Model(const Options& o) : model_(strata::GgufModel::open(o.model)), ple_(model_), context_(o.context),
+    explicit Qwen4Model(const Options& o, MtpStartup startup) : model_(strata::GgufModel::open(o.model)), ple_(model_), context_(o.context),
         embed_(2048),residual_(8192),mixed_(2048),parts_(8*2048),logits_(248320) {
         try {
+            if(!o.profile.empty()) {
+                std::ifstream input(o.profile,std::ios::binary);
+                if(!input) throw std::runtime_error("Cannot open Qwen4 expert profile "+o.profile);
+                route_seed_=std::make_unique<Qwen4ExpertProfile>();
+                route_seed_->read(input);
+            }
+            if(!o.profile_save.empty()) {
+                if(!o.cache_mib) throw std::invalid_argument("Qwen4 route capture requires the expert cache");
+                route_output_=o.profile_save;
+                route_capture_=std::make_unique<Qwen4ExpertProfile>();
+            }
             g_.n_embd=2048; g_.n_layers=40; g_.qsa_interval=4; g_.ssm_state_size=128; g_.ssm_k_heads=16;
             g_.ssm_v_heads=32; g_.ssm_d_conv=4; g_.ssm_conv_channels=8192; g_.ssm_value_dim=4096;
             g_.n_head=16; g_.n_head_kv=2; g_.head_dim=256; g_.hc=4; g_.hc_lr=256;
@@ -6034,7 +6183,18 @@ public:
             strata::core::qsa_set_kv_int8(o.kv_q8);
             strata::core::qsa_set_kv_q4(false);
             strata::core::qsa_set_kv_hybrid(false);
-            const auto flag=[](const char* name){ const char* e=std::getenv(name); return e && std::string(e)=="1"; };
+            const bool trial=startup==MtpStartup::Trial, lookup=startup==MtpStartup::Lookup;
+            // Retry with the normal lookup preset. Never mutate the process
+            // environment or leave speculative workspaces in the new executor.
+            const auto flag=[lookup](const char* name) {
+                if(lookup) {
+                    const std::string_view key(name);
+                    if(key=="STRATA_QWEN4_PROMPT_LOOKUP") return true;
+                    if((key.starts_with("STRATA_QWEN4_MTP") && key!="STRATA_QWEN4_MTP_ADAPT_VERIFIED") ||
+                       key.starts_with("STRATA_QWEN4_VERIFY_") || key=="STRATA_QWEN4_PAIR_IQ_ROWS") return false;
+                }
+                const char* e=std::getenv(name); return e && std::strcmp(e,"1")==0;
+            };
             const auto enabled=[&](const char* name){ return !std::getenv(name) || flag(name); };
             verify_head_=enabled("STRATA_QWEN4_VERIFY_HEAD");
             verify_gdn_=enabled("STRATA_QWEN4_VERIFY_GDN");
@@ -6059,7 +6219,7 @@ public:
             verify_overlap_probe_=flag("STRATA_QWEN4_VERIFY_OVERLAP_PROBE");
             verify_timing_=flag("STRATA_QWEN4_VERIFY_STAGES") && flag("STRATA_QWEN4_VERIFY_GROUP");
             if(verify_timing_) for(auto& ev:verify_head_events_) ck(cudaEventCreate(&ev));
-            if(const char* v=std::getenv("STRATA_QWEN4_VERIFY_CHUNKS")) verify_chunks_=std::clamp(std::atoi(v),0,16);
+            if(const char* v=std::getenv("STRATA_QWEN4_VERIFY_CHUNKS"); v && !lookup) verify_chunks_=std::clamp(std::atoi(v),0,16);
             verify_ssm_=flag("STRATA_QWEN4_VERIFY_SSM");
             verify_qsa_=flag("STRATA_QWEN4_VERIFY_QSA");
             verify_hc_=flag("STRATA_QWEN4_VERIFY_HC");
@@ -6166,8 +6326,15 @@ public:
                 if(value>=1 && value<=16) mmq_pack_workers_=static_cast<int>(value);
             }
             seed_decode_cache_=flag("STRATA_QWEN4_SEED_DECODE_CACHE");
+            if(const char* rate=std::getenv("STRATA_QWEN4_PCIE_MBPS")) {
+                link_.mbps=Qwen4PcieBudget::parse(rate);
+                if(link_.mbps) std::fprintf(stderr,"Qwen4 PCIe: H2D=%d MB/s cache_transfers=%s\n",
+                    link_.mbps,link_.paced()?"paced":"normal");
+            }
+            if(link_.paced()) link_candidates_.reserve(1280);
             if(const char* setting=std::getenv("STRATA_QWEN4_SEED_RECENT_ROWS"))
                 seed_recent_rows_=std::clamp(std::atoi(setting),0,2048);
+            else if(link_.paced()) seed_recent_rows_=256;
             if(const char* setting=std::getenv("STRATA_QWEN4_SEED_EXPERTS_PER_LAYER"))
                 seed_experts_per_layer_=std::clamp(std::atoi(setting),1,32);
             if(const char* e=std::getenv("STRATA_QWEN4_CACHE_ADAPT_EVERY")) {
@@ -6189,10 +6356,7 @@ public:
             mtp_profile_=flag("STRATA_QWEN4_MTP_PROFILE");
             mtp_coupled_=flag("STRATA_QWEN4_MTP_COUPLED");
             gumbel_sampling_=flag("STRATA_QWEN4_GUMBEL_SAMPLE");
-            // The in-file MTP tail (blk.40 nextn) is loaded when explicitly requested. Diagnostics
-            // preserve scalar output. Speculation is a separate explicit experiment until its
-            // layer-major target verifier passes token-stream parity.
-            if(const char* e=std::getenv("STRATA_QWEN4_MTP_DRAFTS")) {
+            if(const char* e=std::getenv("STRATA_QWEN4_MTP_DRAFTS"); e && !lookup) {
                 const long v=std::strtol(e,nullptr,10);
                 if(v>=1 && v<=3) mtp_draft_depth_=static_cast<int>(v);
             }
@@ -6202,6 +6366,7 @@ public:
             if(mtp_enabled_) {
                 const auto* nextn=model_.meta().get("qwen4exp.nextn_predict_layers");
                 if(!nextn || !nextn->is_num() || nextn->u!=1) {
+                    if(trial) throw MtpPlacementFailure{"no-mtp-block"};
                     if(!o.draft_model.empty())
                         throw std::invalid_argument("Qwen4 MTP requested but the GGUF has no nextn block");
                     mtp_enabled_=mtp_spec_=false;
@@ -6225,7 +6390,9 @@ public:
                 }
                 lookahead_=true;
             }
-            warm_expert_pages();
+            // The trial may be discarded. Do not read 14 GiB of CPU experts
+            // twice when a large context needs the lookup executor.
+            if(!trial) warm_expert_pages();
             if(flag("STRATA_QWEN4_HOST_PREPACK")) prepare_host_gu();
             if(const char* validate=std::getenv("STRATA_QWEN4_VALIDATE_MTP_LOAD");
                validate && std::string(validate)=="1") {
@@ -6444,12 +6611,31 @@ public:
             size_t free_pre=0,total_pre=0; ck(cudaMemGetInfo(&free_pre,&total_pre));
             layers_resident_=try_resident_layers();
             size_t free_bytes=0,total_bytes=0; ck(cudaMemGetInfo(&free_bytes,&total_bytes));
+            size_t kv_growth=0, prior_pool=0;
+            if(trial) {
+                if(!layers_resident_) throw MtpPlacementFailure{"nonresident-dense"};
+                if(kv_increment_) {
+                    prior_pool=strata::core::qsa_elastic_pool_bytes(g_,kv_capacity_);
+                    const size_t full=strata::core::qsa_elastic_pool_bytes(g_,context_);
+                    for(size_t i=0;i<qsa_.size();++i)
+                        kv_growth=checked_memory_sum(kv_growth,full-prior_pool);
+                }
+                // Avoid even loading the draft tail if KV alone cannot fit.
+                const size_t min_free=checked_memory_sum(kv_growth,strata::core::qsa_state_bytes(g_,context_,true));
+                if(free_bytes<min_free) throw MtpPlacementFailure{"kv-capacity"};
+            }
             if(profile_) std::fprintf(stderr,"VRAM residency: free_before=%zu MiB free_after=%zu MiB dense=%zu MiB resident=%s\n",
                 free_pre/1048576,free_bytes/1048576,(free_pre-free_bytes)/1048576,layers_resident_?"yes":"no");
             if(mtp_enabled_) {
                 // Dense tail only: the MTP block's 256 routed experts stay in the mapped GGUF and
                 // are read by the CPU pool, exactly like the trunk's.
-                mtp_layer_=strata::core::Qwen4LayerWeights::load_qsa(model_,40);
+                try {
+                    mtp_layer_=strata::core::Qwen4LayerWeights::load_qsa(model_,40);
+                } catch(const std::runtime_error&) {
+                    if(trial && cudaGetLastError()==cudaErrorMemoryAllocation)
+                        throw MtpPlacementFailure{"draft-allocation"};
+                    throw;
+                }
                 mtp_layer_->attach_mtp_head(globals_->table());
                 auto host_f32=[&](const char* name)->const float* {
                     size_t shard=0; const auto* t=model_.find(name,&shard);
@@ -6653,7 +6839,7 @@ public:
                 ck(cudaStreamCreateWithFlags(&cache_stream_,cudaStreamNonBlocking));
                 ck(cudaEventCreateWithFlags(&cache_branch_ready_,cudaEventDisableTiming));
                 ck(cudaStreamCreateWithFlags(&cache_upload_stream_,cudaStreamNonBlocking));
-                layer_upload_fence_=flag("STRATA_QWEN4_LAYER_UPLOAD_FENCE");
+                layer_upload_fence_=link_.paced() || flag("STRATA_QWEN4_LAYER_UPLOAD_FENCE");
                 const int fences=layer_upload_fence_?40:1;
                 for(int i=0;i<fences;++i)
                     ck(cudaEventCreateWithFlags(&cache_upload_events_[i],cudaEventDisableTiming));
@@ -6757,11 +6943,29 @@ public:
                     std::fprintf(stderr,"Qwen4 prefill: auto MMQ group 32 -> 16 to free prompt workspace\n");
                 }
             }
+            if(trial) {
+                // Same minimum useful tile as ensure_qsa_capacity(). Budget the
+                // generic verifier including rollback before the lighter pipeline
+                // becomes eligible, never the entire prefill batch at decode.
+                const size_t floor=std::min(cache_requested_,cache_plan_.bytes/256*8);
+                const auto fit=Qwen4CachePlan::mtp_fit(kv_growth,prior_pool,
+                    window_cuda_bytes(std::min(prompt_tile_,2048)),window_cuda_bytes(win_),reserve_bytes_,floor);
+                std::fprintf(stderr,"Qwen4 MTP budget: free=%.2f kv_growth=%.2f prompt_need=%.2f "
+                    "decode_need=%.2f expert_floor=%.2f MiB\n",cache_free/1048576.,fit.growth/1048576.,
+                    fit.prompt/1048576.,fit.decode/1048576.,floor/1048576.);
+                if(!fit.fits(cache_free)) throw MtpPlacementFailure{
+                    fit.prompt>cache_free?"prefill-and-kv":"verification-and-cache"};
+                warm_expert_pages();
+                // Other processes can claim VRAM while we fault in the model.
+                ck(cudaMemGetInfo(&cache_free,&cache_total));
+                if(!fit.fits(cache_free)) throw MtpPlacementFailure{"vram-changed"};
+            }
             cache_limit_=cache_prefill_limit_=cache_overcommit_ ? cache_requested_ :
                 Qwen4CachePlan::budget(cache_requested_,0,cache_free,reserve_bytes_);
             // Do not fill memory that the first large prompt will immediately reclaim.
             if(cache_limit_ && cache_limit_>=cache_plan_.bytes)
                 preload_experts("load",window_cuda_bytes(window_capacity_));
+            if(route_seed_) preload_profile(cache_free);
             std::fprintf(stderr,"Qwen4 expert cache: mode=%s free=%zu/%zu MiB reserve=%zu MiB limit=%zu MiB "
                                 "eligible=%zu/10240 packed=%.2f MiB resident=%zu display=%s reserve_policy=%s%s\n",
                 automatic?"auto":cache_mib?"capped":"off",cache_free/memory_mib,cache_total/memory_mib,
@@ -6773,7 +6977,7 @@ public:
                       << "cache up to " << cache_limit_/1048576 << " MiB, " << o.threads
                       << " CPU threads, " << (cache_per_layer_ ? "per-layer cache admission, " : "global cache admission, ")
                       << (gumbel_sampling_ ? "Gumbel-max sampling, " : "")
-                      << (mtp_spec_ ? "MTP speculation (explicit experimental), " :
+                      << (mtp_spec_ ? "MTP speculation, " :
                                               mtp_enabled_ ? "MTP draft diagnostics, " : "")
                       << "prefill tile " << prompt_tile_ << " (verify window " << win_
                       << ", GPU MMQ experts " << (batch_gpu_mmq_?"on":"off")
@@ -6875,6 +7079,16 @@ public:
         prompt_checkpoint_pos_=pos_;
     }
     void begin_prompt(int unread) override {
+        capturing_decode_=false;
+        if(link_.paced()) {
+            prompt_end_=pos_+unread;
+            carry_per_layer_=0;
+            link_.credit=0;
+            link_tick_={};
+            link_candidates_.clear();
+            link_queued_.fill(false);
+            for(auto& counts:prompt_route_counts_) counts.fill(0);
+        }
         return_extra_vram();
         const auto start=std::chrono::steady_clock::now();
         lookup_stats_={}; ordinary_ms_=0; avoided_=0;
@@ -6973,6 +7187,11 @@ public:
             // A short prompt can fit alongside the entire cache even when
             // the maximum configured tile would not have fit at load time.
             if(!retry && cache_requested_) preload_experts("prefill",0);
+            if(link_.paced() && !retry && cache_requested_ && cache_limit_>reserved_cache() &&
+               cache_slab_ && batch_gpu_mmq_ && unread>=128) {
+                const auto row=std::accumulate(cache_plan_.stride.begin(),cache_plan_.stride.end(),size_t(0));
+                carry_per_layer_=Qwen4PcieBudget::carry_per_layer(cache_limit_-reserved_cache(),row);
+            }
         }
         if(prefill_profile_) std::fprintf(stderr,"Qwen4 workspace setup: %zu device allocations, %.2f ms\n",
             window_allocations_.size(),std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
@@ -7339,6 +7558,8 @@ public:
         return result;
     }
     std::vector<int32_t> step(int32_t token,const Sampling& s,std::mt19937_64& rng,const std::vector<int32_t>& stops,int remaining) override {
+        capturing_decode_=bool(route_capture_);
+        if(link_.paced() && cache_requested_) schedule_expert_uploads(remaining);
         if(prompt_lookup_ && !gumbel_sampling_) {
             auto batch=lookup_step(token,s,rng,stops,remaining);
             if(!batch.empty()) return batch;
@@ -7558,8 +7779,30 @@ public:
     }
     Counters counters() const override { return {cache_hits_,cache_misses_,mtp_total_steps_,mtp_total_hits_}; }
     int cached_experts() const override { return static_cast<int>(cache_.size()); }
-    void save_profile() override {}
+    void save_profile() override {
+        if(route_capture_) route_capture_->save_new(route_output_);
+    }
 };
 }
-std::unique_ptr<ModelExecutor> make_qwen4(const Options& o,RuntimeContext&) { return std::make_unique<Qwen4Model>(o); }
+std::unique_ptr<ModelExecutor> make_qwen4(const Options& o,RuntimeContext&) {
+    const char* mode=std::getenv("STRATA_QWEN4_MTP_AUTO");
+    const char* depth=std::getenv("STRATA_QWEN4_MTP_DRAFTS");
+    if(!mode || std::strcmp(mode,"1") || !depth || std::strcmp(depth,"2") || !o.draft_model.empty())
+        return std::make_unique<Qwen4Model>(o,MtpStartup::Manual);
+    const char* reason=nullptr;
+    try {
+        auto engine=std::make_unique<Qwen4Model>(o,MtpStartup::Trial);
+        std::fprintf(stderr,"Qwen4 MTP auto: selected=mtp2 context=%d reason=fits\n",o.context);
+        return engine;
+    } catch(const MtpPlacementFailure& miss) {
+        reason=miss.reason;
+    } catch(const CudaAllocationFailure&) {
+        (void)cudaGetLastError();
+        reason="allocation";
+    }
+    // Construction unwinds all trial resources before the one allowed retry.
+    auto engine=std::make_unique<Qwen4Model>(o,MtpStartup::Lookup);
+    std::fprintf(stderr,"Qwen4 MTP auto: selected=lookup context=%d reason=%s\n",o.context,reason);
+    return engine;
+}
 }

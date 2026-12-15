@@ -46,13 +46,25 @@ class Qwen4PascalLauncher(unittest.TestCase):
         self.assertIn(message, err.getvalue())
         self.assertFalse(path.exists())
 
+    def test_pcie_measurement(self):
+        with patch.dict(launcher.os.environ, {"CUDA_VISIBLE_DEVICES": "GPU-test",
+                                             "STRATA_QWEN4_PCIE_MBPS": "383"}):
+            env = self.export(self.root / "measured.json")["env"]
+            self.assertEqual(env["STRATA_QWEN4_PCIE_MBPS"], "383")
+            self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "GPU-test")
+            env = self.export(self.root / "off.json", "--pcie-mbps", "0")["env"]
+            self.assertEqual(env["STRATA_QWEN4_PCIE_MBPS"], "0")
+
     def test_implicit_iq3_s_drafts(self):
         model = self.shards(self.root, "UD-IQ3_S")[0]
-        for ctx, depth in ((None, 2), (4096, 2), (8192, 2), (16384, 2), (32768, 2), (32769, 0), (65536, 0), (131072, 0)):
+        for ctx in (None, 4096, 8192, 16384, 32768, 32769, 65536, 131072):
             with self.subTest(context=ctx):
                 args = ["--max-context", str(ctx)] if ctx else []
                 auto = self.export(self.root / f"auto-{ctx}.json", *args, model=model)
-                manual = self.export(self.root / f"manual-{ctx}.json", *args, "--mtp-drafts", str(depth), model=model)
+                explicit = self.export(self.root / f"explicit-{ctx}.json", *args, "--mtp-drafts", "auto", model=model)
+                self.assertEqual(auto, explicit)
+                self.assertEqual(auto["env"].pop("STRATA_QWEN4_MTP_AUTO"), "1")
+                manual = self.export(self.root / f"manual-{ctx}.json", *args, "--mtp-drafts", "2", model=model)
                 self.assertEqual(auto, manual)
         override = self.export(self.root / "long-mtp.json", "--max-context", "131072", "--mtp-drafts", "2", model=model)
         self.assertEqual(override["env"]["STRATA_QWEN4_MTP_DRAFTS"], "2")
@@ -63,6 +75,7 @@ class Qwen4PascalLauncher(unittest.TestCase):
             with self.subTest(depth=depth):
                 cfg = self.export(self.root / f"mtp-{depth}.json", "--mtp-drafts", str(depth), model=first)
                 env = cfg["env"]
+                self.assertNotIn("STRATA_QWEN4_MTP_AUTO", env)
                 self.assertEqual(env["STRATA_QWEN4_PROMPT_LOOKUP"], "0" if depth else "1")
                 self.assertEqual(env.get("STRATA_QWEN4_MTP_SPEC", "0"), "1" if depth else "0")
                 if depth:

@@ -95,6 +95,21 @@ struct Qwen4CachePlan {
         const size_t room=available-std::min(available,guard);
         return room-std::min(room,reclaim);
     }
+    // Sample after permanent allocations (including the draft state). Only
+    // future KV growth is outstanding. A replacement pool, the prompt tile
+    // and the verifier do not coexist. Leave one token's routed expert set
+    // in the decode budget when caching is enabled, respecting a smaller cap.
+    struct MtpFit {
+        size_t growth, prompt, decode;
+        bool fits(size_t free) const { return free >= std::max(prompt,decode); }
+    };
+    static MtpFit mtp_fit(size_t growth, size_t previous_pool, size_t prompt_workspace,
+                          size_t verification, size_t reserve, size_t expert_floor) {
+        const size_t guard=std::max(checked_memory_sum(reserve,48*memory_mib),96*memory_mib);
+        const size_t prompt=checked_memory_sum(guard,std::max(previous_pool,prompt_workspace));
+        const size_t decode=checked_memory_sum(reserve,checked_memory_sum(verification,expert_floor));
+        return {growth,checked_memory_sum(growth,prompt),checked_memory_sum(growth,decode)};
+    }
     // A resident layer needs one INT8 pool. Before the first spill there is
     // no staging cost. During growth the previous layer allocation survives
     // until its replacement is copied, before the prompt workspace goes live.

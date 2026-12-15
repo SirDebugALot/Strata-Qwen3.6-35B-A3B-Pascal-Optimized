@@ -155,7 +155,7 @@ int main(int argc, char** argv) {
                           "Qwen4 --max-vram: probe physical VRAM for extra resident decode experts\n"
                           "Qwen4 --vram-reserve-mib: manual CUDA headroom (auto credits WDDM headroom)\n"
                           "--qwen36-pascal: use the published Qwen3.6 Pascal cache policy\n"
-                          "--profile-save FILE: resume and save Qwen3.6 routing counts separately from the seed\n"
+                          "--profile-save FILE: resume Qwen3.6 counts or create a new native Qwen4 Q4EP profile\n"
                           "--no-adapt --dump-logits FILE: Qwen3.6 cache training and first-token diagnostics\n"
                           "--stage-mib N --stage-ahead N --kv-grow --global-kv-q8 (Qwen4 QSA KV: INT8, opt-in) --swa-phase-loan\n"
                           "--mtp-probabilistic --no-graphs --tokens IDS --tokens-file FILE --max-new N --serve --eos-ids IDS\n"

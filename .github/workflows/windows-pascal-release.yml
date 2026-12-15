@@ -80,7 +80,13 @@ jobs:
           ctest --test-dir build-sm61-unified -R '^test_(model_metadata|unified_runtime)$' --no-tests=error --output-on-failure
           python -m pip install -r requirements-runtime.txt
           python -m unittest discover -s tools -p "test_run*pascal*.py"
+          python -m unittest discover -s tools -p "test_start_here.py"
+          python -m unittest discover -s tools -p "test_pascal_bootstrap.py"
+          python -m unittest discover -s tools -p "test_qwen4_calibrate.py"
+          python -m unittest discover -s tools -p "test_qwen4_gpu.py"
           python -m unittest discover -s tools -p "test_qwen4_verify.py"
+          python -m unittest discover -s tools -p "test_bench_qwen4_portable.py"
+          python -m unittest discover -s tools -p "test_*qwen4_benchmark*.py"
           python -m unittest discover -s tools -p "test_setup_qwen36*.py"
 
       - name: Package portable Windows release
@@ -109,6 +115,7 @@ jobs:
           python -m venv .venv
           & .\.venv\Scripts\python.exe -m pip install -r requirements-runtime.txt
           & .\.venv\Scripts\python.exe serve\server.py --help
+          & .\BENCHMARK-QWEN4-PASCAL.bat --help
           # Config-only launcher tests require file names but read no weights.
           foreach ($part in '00001','00002') {
             New-Item -ItemType File "Qwen4-35B-A3B-UD-IQ2_XXS-$part-of-00002.gguf" | Out-Null

@@ -54,7 +54,7 @@ def select_model(path: Path) -> tuple[Path, str]:
     return path, name
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path, help="Qwen4-35B-A3B GGUF, first shard or directory "
                         "(prefers UD-IQ2_XXS when multiple quants are present)")
@@ -73,8 +73,9 @@ def main():
     parser.add_argument("--prompt-batch", type=int, metavar="ROWS",
                         help="Upper bound for a prompt tile. The engine fits each request to free VRAM.")
     parser.add_argument("--max-context", type=int, metavar="TOKENS", help="Context limit including generated tokens.")
-    parser.add_argument("--mtp-drafts", type=int, choices=(0, 1, 2, 3),
-                        help="In-file MTP drafts. Defaults to 2 for UD-IQ3_S up to 32K, otherwise 0. "
+    parser.add_argument("--mtp-drafts", choices=("auto", "0", "1", "2", "3"), default="auto",
+                        help="Default auto selects two drafts for UD-IQ3_S when full-context KV, "
+                             "prefill and verification fit in free VRAM. Other quants use Prompt Lookup. "
                              "Use 0 for Prompt Lookup and conversation prefix caching.")
     parser.add_argument("--mtp-dynamic", action="store_true",
                         help="Test draft depths up to --mtp-drafts and choose by time per returned token.")
@@ -82,7 +83,16 @@ def main():
                         help="Force full rollback snapshots (~63 MiB per extra row). IQ3_S uses a compact journal by default.")
     parser.add_argument("--port", type=int)
     parser.add_argument("--no-open", action="store_true")
+    parser.add_argument("--expert-profile", type=Path, help="Q4EP profile learned by START-HERE for this Qwen4 model")
+    parser.add_argument("--pcie-mbps", type=int, metavar="MB_PER_SEC",
+                        help="Measured host-to-GPU MB/s for adaptive expert transfers. "
+                             "START-HERE measures this automatically. 0 disables pacing.")
     parser.add_argument("--write-config", type=Path, help="save a ready-to-use server JSON and exit")
+    return parser
+
+
+def main():
+    parser = build_parser()
     opts = parser.parse_args()
     if opts.prompt_batch is not None and not 1 <= opts.prompt_batch <= 16384:
         parser.error("--prompt-batch must be between 1 and 16384.")
@@ -103,13 +113,28 @@ def main():
         parser.error(f"Strata engine missing at {exe}. Run BUILD-PASCAL-SM61.bat first.")
 
     cfg = json.loads(PRESET.read_text(encoding="utf-8"))
+    rate = opts.pcie_mbps
+    if rate is None:
+        measured = os.environ.get("STRATA_QWEN4_PCIE_MBPS", "")
+        if measured.isascii() and measured.isdigit() and len(measured) <= 7:
+            rate = int(measured)
+    if rate is not None:
+        if not 0 <= rate <= 1_000_000:
+            parser.error("--pcie-mbps must be between 0 and 1000000 (decimal MB/s).")
+        cfg["env"]["STRATA_QWEN4_PCIE_MBPS"] = str(rate)
+    # Bind a saved measurement to the same physical adapter, even if
+    # CUDA's ordinal order differs when this config is used again.
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    if visible.startswith("GPU-") and "," not in visible:
+        cfg["env"]["CUDA_VISIBLE_DEVICES"] = visible
     cfg["model_name"] = model_name
     iq3_s = model_name.upper() == "QWEN4-35B-A3B-UD-IQ3_S"
-    context = opts.max_context or int(cfg["args"][cfg["args"].index("--max-context") + 1])
-    # The MTP block allocates separate history for the full context. Keep
-    # the tested long-context and other quant profiles unless explicitly set.
-    if opts.mtp_drafts is None:
-        opts.mtp_drafts = 2 if iq3_s and context <= 32768 else 0
+    # Defer placement to the selected CUDA device, including in exported JSON.
+    # Adaptive depth and manual snapshots are explicit experiments.
+    automatic = opts.mtp_drafts == "auto"
+    opts.mtp_drafts = (2 if iq3_s else 0) if automatic else int(opts.mtp_drafts)
+    if automatic and iq3_s and not (opts.mtp_dynamic or opts.mtp_prefix):
+        cfg["env"]["STRATA_QWEN4_MTP_AUTO"] = "1"
     if (opts.mtp_dynamic or opts.mtp_prefix) and opts.mtp_drafts < 2:
         parser.error("--mtp-dynamic and --mtp-prefix require --mtp-drafts 2 or 3.")
     if iq3_s:
@@ -260,6 +285,10 @@ def main():
     if opts.vram_reserve_mib is not None:
         cfg["args"] += ["--vram-reserve-mib", str(opts.vram_reserve_mib)]
     cfg["args"] = ["--model", str(model), *cfg["args"]]
+    if opts.expert_profile:
+        if not opts.expert_profile.is_file():
+            parser.error(f"Expert profile is missing: {opts.expert_profile}")
+        cfg["args"] += ["--expert-profile", str(opts.expert_profile.resolve())]
     cfg["exe"] = str(exe)
     cfg["cwd"] = str(ROOT)
     if opts.port is not None:

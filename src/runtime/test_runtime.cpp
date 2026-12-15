@@ -6,6 +6,9 @@
 #include "strata/runtime/speculative_round.hpp"
 #include "strata/runtime/memory_budget.hpp"
 #include "strata/runtime/qwen4_cache_plan.hpp"
+#include "strata/runtime/qwen4_pcie.hpp"
+#include "strata/runtime/qwen4_expert_profile.hpp"
+#include <sstream>
 #include "strata/runtime/draft_chain.hpp"
 #include <iostream>
 #include <stdexcept>
@@ -91,6 +94,43 @@ std::unique_ptr<ModelExecutor> make_gemma(const Options&, RuntimeContext& runtim
 }
 }
 static void test_qwen4_cache_plan() {
+    {
+        Qwen4ExpertProfile example;
+        for(int t=0;t<3;++t) for(int l=0;l<40;++l)
+            example.record(l,{1,2,3,4,5,6,7,8+t});
+        example.validate();
+        std::array<size_t,40> stride{};
+        stride[1]=200; stride[12]=100;
+        const auto order=example.ranked(stride);
+        check(order.size()==14 && order.front()==12*256+1 && order.back()==256+7,
+              "expert rank respects bytes, supported layers and repeat use");
+        const uint32_t header[]={Qwen4ExpertProfile::magic,1,40,256,3};
+        std::string raw(reinterpret_cast<const char*>(header),sizeof(header));
+        raw.append(reinterpret_cast<const char*>(example.counts.data()),sizeof(example.counts));
+        std::istringstream valid(raw);
+        Qwen4ExpertProfile decoded;
+        decoded.read(valid);
+        check(decoded.rows==3 && decoded.counts==example.counts,"Q4EP round trip");
+        for(auto blob:{raw.substr(0,20),raw+"!",std::string("STRP")+raw.substr(4)}) {
+            std::istringstream bad(blob);
+            bool rejected=false;
+            try { decoded.read(bad); } catch(const std::runtime_error&) { rejected=true; }
+            check(rejected,"reject wrong or incomplete Qwen4 profile");
+        }
+    }
+    using Budget=Qwen4PcieBudget;
+    check(Budget::parse("400")==400 && Budget::parse("-1")==0 && Budget::parse("12x")==0 &&
+          !Budget{}.paced() && !Budget{1600}.paced() && Budget{400}.paced(),"PCIe mode selection");
+    Budget link{400};
+    link.refill(50.,512);
+    check(link.credit==6000000,"long decode credit");
+    link.refill(100000.,512);
+    check(link.credit==9600000,"bound idle-time credit");
+    link.refill(50.,8);
+    check(!link.credit,"skip late cold uploads");
+    link.refill(50.,32);
+    check(link.credit==2000000 && Budget::carry_per_layer(63*Budget::mib,1)==0 &&
+          Budget::carry_per_layer(512*Budget::mib,56*Budget::mib)==8,"short decode and prefill headroom");
     const auto partial=Qwen4PromptLoan::fit(397,384,192,108);
     const auto combined=Qwen4PromptLoan::fit(397,448,224,126);
     check(partial.parts==384 && partial.bytes()==384 && combined.parts==0 &&
@@ -164,6 +204,19 @@ static void test_qwen4_cache_plan() {
           plan.fit_rows(4096,8,584*M,compact)==4096 &&
           plan.fit_rows(1024,8,4096*M,compact)==1024,
           "automatic prompt tile size and explicit upper bound");
+    // Replay the 4 GB IQ3_S free-memory readings with representative phase
+    // costs. A larger device can select MTP even at 128K. The same device
+    // under load must make a different choice without any SKU-specific rule.
+    const auto fit32=plan.mtp_fit(289*M,5*M,554*M,180*M,16*M,463*M);
+    const auto fit64=plan.mtp_fit(619*M,5*M,554*M,180*M,16*M,463*M);
+    const auto fit128=plan.mtp_fit(1279*M,5*M,554*M,180*M,16*M,463*M);
+    check(fit32.fits(1203*M) && !fit64.fits(1105*M) && fit64.fits(2100*M) &&
+          !fit128.fits(1750*M) && fit128.fits(2400*M),"MTP auto tracks free VRAM and context");
+    check(fit32.fits(948*M) && !fit32.fits(948*M-1) &&
+          !plan.mtp_fit(289*M,5*M,554*M,180*M,512*M,463*M).fits(1203*M) &&
+          plan.mtp_fit(0,0,200*M,180*M,0,0).fits(296*M) &&
+          !plan.mtp_fit(1,100,1,0,0,0).fits(96*M+100),
+          "MTP auto uses peak phase, explicit reserve, existing KV and old pool");
     // Synthetic UD-IQ3_S 128K budgets. Hold non-KV allocations constant to
     // exercise headless and display GPUs without relying on a product name.
     for(size_t gib: {4,6,8,12,24}) {

@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableExtensions
+setlocal EnableExtensions DisableDelayedExpansion
 set "STRATA_PAUSE_AT_END=1"
 if "%STRATA_NO_PAUSE%"=="1" set "STRATA_PAUSE_AT_END=0"
 set "STRATA_NO_PAUSE=1"
@@ -22,15 +22,23 @@ if /i "%~1"=="--unified" goto :tools
 :tools
 set "NVCC="
 set "NINJA="
+set "CMAKE="
 where cmake >nul 2>nul || (echo ERROR: CMake is required on PATH.& set "STRATA_EXIT=1"& goto :finish)
 where ninja >nul 2>nul || (echo ERROR: Ninja is required on PATH.& set "STRATA_EXIT=1"& goto :finish)
 where nvcc >nul 2>nul || (echo ERROR: CUDA Toolkit 12.x with nvcc is required on PATH.& set "STRATA_EXIT=1"& goto :finish)
 for /f "delims=" %%I in ('where nvcc') do if not defined NVCC set "NVCC=%%I"
 for /f "delims=" %%I in ('where ninja') do if not defined NINJA set "NINJA=%%I"
+for /f "delims=" %%I in ('where cmake') do if not defined CMAKE set "CMAKE=%%I"
 for %%I in ("%NVCC%\..\..") do set "CUDA_ROOT=%%~fI"
 
 where cl >nul 2>nul
 if not errorlevel 1 goto :compiler_ready
+rem The source installer may already have located a CUDA-compatible toolset.
+if defined STRATA_VCVARS_X64 (
+  call "%STRATA_VCVARS_X64%"
+  if errorlevel 1 goto :failed
+  goto :compiler_ready
+)
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 if not exist "%VSWHERE%" (
   echo ERROR: Visual Studio 2022 Build Tools with Desktop C++ is required.
@@ -79,7 +87,7 @@ if not exist "%LLAMA_DIR%\ggml\src\ggml-cuda\mmq.cuh" (
   set "STRATA_EXIT=1"
   goto :finish
 )
-cmake -S "%~dp0engines\strata" -B "%BUILD_DIR%" -G Ninja ^
+"%CMAKE%" -S "%~dp0engines\strata" -B "%BUILD_DIR%" -G Ninja ^
   -DCMAKE_BUILD_TYPE=Release ^
   -DCMAKE_TRY_COMPILE_CONFIGURATION=Release ^
   -DCMAKE_CUDA_ARCHITECTURES=61 ^
@@ -89,7 +97,7 @@ cmake -S "%~dp0engines\strata" -B "%BUILD_DIR%" -G Ninja ^
   -DSTRATA_LLAMA_CPP_SOURCE_DIR:PATH="" ^
   -DSG_LLAMA_DIR="%LLAMA_DIR%"
 if errorlevel 1 goto :failed
-cmake --build "%BUILD_DIR%" --target strata-engine --parallel 3
+"%CMAKE%" --build "%BUILD_DIR%" --target strata-engine --parallel 3
 if errorlevel 1 goto :failed
 echo.
 echo Built Qwen3.6 and Qwen4 engine: "%BUILD_DIR%\strata-engine.exe"

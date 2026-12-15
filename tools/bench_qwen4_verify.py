@@ -213,7 +213,7 @@ def main():
     for key in list(os.environ):
         if key.startswith(prefix):
             del os.environ[key]
-    options = dict(PROMPT_LOOKUP=str(int(o.mode == "lookup")), MTP="0", MTP_SPEC="0",
+    options = dict(PROMPT_LOOKUP=str(int(o.mode == "lookup")), MTP="0", MTP_SPEC="0", MTP_AUTO="0",
                    MTP_DRAFTS="1", MTP_DIAG="0", MTP_COUPLED="0", MTP_AUTO_DISABLE="0")
     if o.mode.startswith("mtp"):
         options.update(MTP_SPEC="1", MTP_DRAFTS=o.mode[-1], MTP_COUPLED="1", MTP_COMPACT_WORKSPACE="1",

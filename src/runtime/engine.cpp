@@ -18,9 +18,12 @@ Engine::Engine(const Options& options) : options_(options), architecture_(model_
         throw std::invalid_argument("--max-vram requires native Qwen4");
     if (options_.qwen4_max_vram && (options_.reserve_explicit || !options_.cache_mib))
         throw std::invalid_argument("--max-vram conflicts with --vram-reserve-mib and --cache-mb 0");
-    if ((options_.qwen36_pascal || options_.no_adapt || !options_.profile_save.empty() ||
+    if (!options_.profile_save.empty() && architecture_ != "qwen35moe" &&
+        !(architecture_=="qwen4exp" && options_.qwen4_backend=="native"))
+        throw std::invalid_argument("--profile-save requires native Qwen4 or Qwen3.6");
+    if ((options_.qwen36_pascal || options_.no_adapt ||
          !options_.dump_logits.empty()) && architecture_ != "qwen35moe")
-        throw std::invalid_argument("--qwen36-pascal, --profile-save, --no-adapt and --dump-logits require a qwen35moe GGUF");
+        throw std::invalid_argument("--qwen36-pascal, --no-adapt and --dump-logits require a qwen35moe GGUF");
     if (options_.qwen36_pascal && !options_.optimized)
         throw std::invalid_argument("--qwen36-pascal conflicts with --no-model-presets");
     if (options_.cuda_stage_profile) {

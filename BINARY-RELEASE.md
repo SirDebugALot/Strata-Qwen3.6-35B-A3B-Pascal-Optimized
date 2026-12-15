@@ -4,6 +4,10 @@ Both launchers use **`build-sm61-unified\strata-engine.exe`**. The engine reads 
 
 ## Set up once
 
+For full releases containing **START-HERE.bat**, extract the whole ZIP and double-click that file. The [server setup](docs/qwen4-pcie.md) remembers your model, GPU and optional Qwen4 expert profile. The full package includes cuBLAS and uses a private Python environment. The manual instructions below also apply to older full packages.
+
+The compact [benchmark kit](docs/qwen4-portable-benchmark.md) has its own entry point, **BENCHMARK-QWEN4-PASCAL.bat**. It includes Python and can obtain matching cuBLAS libraries on first use. You can reuse an existing UD-IQ3_S folder with `--model-dir`.
+
 Use Windows 10 or 11, an AVX2-capable CPU, a Pascal `sm_61` GPU such as the GTX 1050 Ti and a CUDA 12.9-compatible NVIDIA driver. The benchmark laptop had 4 GB of VRAM and 48 GB of system RAM. We recommend at least 32 GB of system RAM and an SSD.
 
 1. Extract the entire ZIP into a writable location. Keep the two cuBLAS DLLs beside the executable. The archive includes the runtime libraries, so you can skip installing the CUDA Toolkit.
@@ -23,7 +27,9 @@ RUN-QWEN4-PASCAL.bat "D:\models\UD-IQ3_S\Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.g
 
 Open [local chat on port 8005](http://127.0.0.1:8005/) after the ready message. The [launcher](tools/run_qwen4_pascal.py) applies quant-specific settings to the [16K preset](presets/qwen4-pascal-iq2-xxs.json). UD-IQ3_S uses INT8 KV in 4,096-token steps and an adaptive GPU expert cache. See the [tested model hashes](docs/qwen4-pascal-benchmark.md#exact-model-files).
 
-**New in v0.2.6.** The launcher enables two MTP drafts by default for UD-IQ3_S through 32K. Other quants and longer contexts use Prompt Lookup. If you are upgrading, extract the new ZIP into a separate directory and regenerate any saved configuration.
+**Automatic MTP in v0.2.7.** The launcher defaults to `--mtp-drafts auto`. On UD-IQ3_S, it selects two drafts if the engine can budget for full-context GPU KV, prompt processing, verification and expert caching. It uses Prompt Lookup on tighter budgets and other quants. The v0.2.6 ZIP used a fixed 32K cutoff. When upgrading, extract into a separate directory and regenerate saved configurations.
+
+**Benchmark your card.** Run `BENCHMARK-QWEN4-PASCAL.bat` for 16K through 128K. See the [benchmark guide](docs/qwen4-portable-benchmark.md) for downloads, forced-mode comparisons and the shareable report.
 
 Append `--mtp-drafts 0` for multi-turn chat. This allows the engine to reuse matching conversation prefixes when KV placement permits. MTP prepares the draft block for the full input on each turn. Use `--mtp-drafts 2` to request the [measured MTP configuration](docs/qwen4-mtp-benchmark.md) explicitly.
 
